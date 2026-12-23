@@ -174,6 +174,7 @@ pub struct SessionRow {
     pub target_meta_json: String,
     pub updated_at: i64,
     pub expires_at: i64,
+    pub final_volume_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +185,7 @@ pub struct PostProcessJob {
     pub filename: String,
     pub is_media_photo: bool,
     pub is_media_library: bool,
+    pub move_to_volume_id: Option<String>,
     pub actor_username: String,
 }
 
@@ -256,7 +258,7 @@ impl UploadManager {
                  chunk_size, COALESCE(total_chunks, 1), received_bytes, temp_path, expected_sha256, \
                  COALESCE(visibility, 'shared'), fingerprint, COALESCE(state, 'uploading'), \
                  COALESCE(target_kind, 'drive'), COALESCE(target_meta_json, '{}'), \
-                 COALESCE(updated_at, created_at), expires_at \
+                 COALESCE(updated_at, created_at), expires_at, final_volume_id \
                  FROM upload_sessions WHERE id = ?",
                 params![upload_id],
                 |r| {
@@ -279,6 +281,7 @@ impl UploadManager {
                         target_meta_json: r.get(15)?,
                         updated_at: r.get(16)?,
                         expires_at: r.get(17)?,
+                        final_volume_id: r.get(18)?,
                     })
                 },
             )
@@ -402,6 +405,11 @@ impl UploadManager {
             (req.total_size + chunk_size - 1) / chunk_size
         };
 
+        // Per-user storage quota enforcement (admins unlimited; 0 = unlimited)
+        if let Err(msg) = self.storage.check_user_quota(user_id, is_admin, req.total_size) {
+            return Err(UploadErr::PayloadTooLarge(msg));
+        }
+
         let pref = if req.volume_id == "auto" || req.volume_id.is_empty() {
             None
         } else {
@@ -416,7 +424,18 @@ impl UploadManager {
             .storage
             .select_volume(need_space, pref, &vpath)
             .map_err(UploadErr::BadRequest)?;
-        let vid = vol["id"].as_str().unwrap_or("").to_string();
+        let selected_vid = vol["id"].as_str().unwrap_or("").to_string();
+        // Fast-stage optimization: stage archive writes on fast hot volume (internal 150 MB/s),
+        // then move asynchronously to archive (microSD 33.6 MB/s) after HTTP 200 ACK!
+        let (vid, final_vid): (String, Option<String>) = if self.cfg.upload.fast_stage_hot && target_kind != "whatsapp" {
+            if let Some(hot_vid) = self.storage.hot_stage_volume_for(&selected_vid, need_space) {
+                (hot_vid, Some(selected_vid))
+            } else {
+                (selected_vid, None)
+            }
+        } else {
+            (selected_vid, None)
+        };
 
         let staging_dir = self
             .storage
@@ -437,16 +456,17 @@ impl UploadManager {
         self.db
             .lock()
             .execute(
-                "INSERT INTO upload_sessions (id, user_id, owner_id, virtual_path, volume_id, total_size, chunk_size, \
+                "INSERT INTO upload_sessions (id, user_id, owner_id, virtual_path, volume_id, final_volume_id, total_size, chunk_size, \
                  total_chunks, received_bytes, temp_path, expected_sha256, visibility, fingerprint, state, \
                  target_kind, target_meta_json, created_at, updated_at, expires_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?)",
                 params![
                     uid,
                     user_id,
                     user_id,
                     vpath,
                     vid,
+                    final_vid,
                     req.total_size,
                     chunk_size,
                     total_chunks,
@@ -801,6 +821,7 @@ impl UploadManager {
             "target_kind": s.target_kind,
             "file": rec,
             "fast_ack": true,
+            "move_to_volume_id": s.final_volume_id,
         }))
     }
 

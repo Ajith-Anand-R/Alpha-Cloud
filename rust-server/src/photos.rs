@@ -327,6 +327,41 @@ impl PhotoManager {
         let p = safe_join_root(&self.thumbs_dir, &rel).ok()?;
         if p.is_file() { Some(p) } else { None }
     }
+
+    /// Auto-organize photos/videos under `/Photos` or `/Camera` into `/Photos/YYYY/MM/` using EXIF `taken_at`.
+    pub fn organize_by_date(&self) -> Value {
+        let rows: Vec<(String, String, i64)> = self
+            .db
+            .lock()
+            .prepare(
+                "SELECT f.id, f.virtual_path, COALESCE(p.taken_at, f.updated_at) FROM files f \
+                 LEFT JOIN photos p ON p.file_id = f.id \
+                 WHERE f.is_dir=0 AND f.is_trashed=0 \
+                 AND (f.virtual_path LIKE '/Photos/%' OR f.virtual_path LIKE '/Camera/%')",
+            )
+            .and_then(|mut s| {
+                let rs = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                Ok(rs.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+
+        let mut moved = 0i64;
+        let mut skipped = 0i64;
+        for (fid, vpath, ts) in rows {
+            if !is_media_name(&vpath) { continue; }
+            let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0) else { skipped += 1; continue; };
+            let target_dir = format!("/Photos/{}", dt.format("%Y/%m"));
+            if vpath.starts_with(&format!("{target_dir}/")) { skipped += 1; continue; }
+            if self.storage.ensure_dir(&target_dir, "auto").is_ok()
+                && self.storage.rename_or_move(&fid, None, Some(&target_dir)).is_ok()
+            {
+                moved += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        json!({ "ok": true, "moved": moved, "skipped": skipped })
+    }
 }
 
 #[cfg(test)]

@@ -36,6 +36,8 @@ pub struct UploadConfig {
     pub orphan_max_age_hours: i64,
     #[serde(default = "default_staging_on_target")]
     pub staging_on_target_volume: bool,
+    #[serde(default = "default_fast_stage_hot")]
+    pub fast_stage_hot: bool,
 }
 impl Default for UploadConfig {
     fn default() -> Self {
@@ -45,6 +47,7 @@ impl Default for UploadConfig {
             session_ttl_hours: default_upload_ttl_hours(),
             orphan_max_age_hours: default_orphan_age_hours(),
             staging_on_target_volume: default_staging_on_target(),
+            fast_stage_hot: default_fast_stage_hot(),
         }
     }
 }
@@ -53,6 +56,7 @@ fn default_upload_default_chunk_mb() -> usize { 8 }
 fn default_upload_ttl_hours() -> i64 { 72 }
 fn default_orphan_age_hours() -> i64 { 24 }
 fn default_staging_on_target() -> bool { true }
+fn default_fast_stage_hot() -> bool { true }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaConfig {

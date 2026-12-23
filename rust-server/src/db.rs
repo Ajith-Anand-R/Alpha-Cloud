@@ -391,6 +391,21 @@ CREATE TABLE IF NOT EXISTS upload_chunks (
     received_at INTEGER NOT NULL,
     PRIMARY KEY (upload_id, chunk_index)
 );
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, media_id)
+);
 "#;
 
 #[derive(Clone)]
@@ -501,8 +516,19 @@ fn run_migrations(conn: &Connection) {
         ("target_kind", "ALTER TABLE upload_sessions ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'drive'"),
         ("target_meta_json", "ALTER TABLE upload_sessions ADD COLUMN target_meta_json TEXT NOT NULL DEFAULT '{}'"),
         ("updated_at", "ALTER TABLE upload_sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"),
+        ("final_volume_id", "ALTER TABLE upload_sessions ADD COLUMN final_volume_id TEXT"),
     ] {
         if !has_column(conn, "upload_sessions", col) {
+            let _ = conn.execute(ddl, []);
+        }
+    }
+    // v6: Per-user quotas & TOTP 2FA columns
+    for (col, ddl) in [
+        ("quota_bytes", "ALTER TABLE users ADD COLUMN quota_bytes INTEGER NOT NULL DEFAULT 0"),
+        ("totp_secret", "ALTER TABLE users ADD COLUMN totp_secret TEXT"),
+        ("totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !has_column(conn, "users", col) {
             let _ = conn.execute(ddl, []);
         }
     }

@@ -1028,15 +1028,23 @@ async function submitAuth() {
       needsSetup = false;
       toast('Admin account created', 'ok');
     }
+    const totpCode = (document.getElementById('authTotp')?.value || '').trim();
     const res = await api('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: u, password: p }),
+      body: JSON.stringify(totpCode ? { username: u, password: p, totp_code: totpCode } : { username: u, password: p }),
     });
+    const tw = document.getElementById('authTotpWrap');
+    if (tw) tw.classList.add('hidden');
+    if (document.getElementById('authTotp')) document.getElementById('authTotp').value = '';
     csrfToken = res.csrf_token || '';
     if (res.sync_seq) recordSeq(res.sync_seq);
     enterDashboard(res.user);
   } catch (e) {
+    if (e.message && /two-factor|authenticator|6-digit/i.test(e.message)) {
+      const tw = document.getElementById('authTotpWrap');
+      if (tw) { tw.classList.remove('hidden'); document.getElementById('authTotp')?.focus(); }
+    }
     errEl.textContent = e.message;
   } finally {
     btn.disabled = false;
@@ -1200,6 +1208,7 @@ function switchTab(tab, opts = {}) {
     if (el) el.textContent = me ? me.device_name : 'This Device';
     loadJobsPanel();
     loadTmdbSetting();
+    if (window.V6UI) window.V6UI.loadSettingsCards();
   }
 }
 
@@ -1726,6 +1735,7 @@ function renderFiles(items, inTrash) {
 
     return `<div class="file-card" role="button" tabindex="0" onclick="${openAction}" onkeydown="if(event.key==='Enter'){${openAction};}">
       <div class="file-card-preview">
+        <input type="checkbox" class="drive-sel-chk" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="position:absolute;top:8px;left:8px;width:20px;height:20px;z-index:2;accent-color:var(--brand);" onclick="event.stopPropagation(); V6UI.toggleSelect('${esc(f.id)}', this.checked)" />
         ${previewHtml}
         ${f.is_favorite ? `<span class="file-card-fav" aria-label="Favorite">${iconSvg('star', 'ic ic-xs')}</span>` : ''}
         <button type="button" class="file-card-more" onclick="event.stopPropagation(); openFileActions('${esc(f.id)}')" aria-label="More actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>

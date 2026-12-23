@@ -892,6 +892,7 @@ impl MediaManager {
             let master_s = master.to_string_lossy().to_string();
             let phys_s = phys.to_string_lossy().to_string();
 
+            let out_dir_c = out_dir.clone();
             let res = tokio::task::spawn_blocking(move || {
                 // Attempt hardware MediaCodec first (if present), fallback cleanly to libx264 ultrafast
                 let attempts: Vec<(&str, &str)> = if use_hw {
@@ -914,9 +915,11 @@ impl MediaManager {
                         "-hls_segment_filename", &seg_pat,
                         "-f", "hls", &master_s,
                     ]);
+                    let seg0 = out_dir_c.join("seg_0000.ts");
+                    let has_seg = fs::metadata(&seg0).map(|m| m.len() > 1024).unwrap_or(false);
                     match cmd.status() {
-                        Ok(s) if s.success() && Path::new(&master_s).is_file() => return Ok(enc.to_string()),
-                        Ok(s) => last_err = format!("{enc} exited with {s}"),
+                        Ok(s) if s.success() && Path::new(&master_s).is_file() && has_seg => return Ok(enc.to_string()),
+                        Ok(s) => last_err = format!("{enc} exited with {s} (empty output)"),
                         Err(e) => last_err = format!("{enc} error: {e}"),
                     }
                 }
@@ -937,6 +940,168 @@ impl MediaManager {
             }
         });
         Ok(jid)
+    }
+
+    pub fn update_meta(&self, media_id: &str, title: Option<&str>, year: Option<i64>, overview: Option<&str>) -> Result<Value, String> {
+        let mut updated = false;
+        let conn = self.db.lock();
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            let st = t.to_ascii_lowercase();
+            conn.execute("UPDATE media_items SET title=?, sort_title=? WHERE id=?", params![t, st, media_id]).map_err(|e| e.to_string())?;
+            let _ = conn.execute("UPDATE search_fts SET title=? WHERE entity_type='media' AND entity_id=?", params![t, media_id]);
+            updated = true;
+        }
+        if let Some(y) = year {
+            conn.execute("UPDATE media_items SET year=? WHERE id=?", params![y, media_id]).map_err(|e| e.to_string())?;
+            updated = true;
+        }
+        if let Some(ov) = overview {
+            conn.execute("UPDATE media_items SET overview=? WHERE id=?", params![ov.trim(), media_id]).map_err(|e| e.to_string())?;
+            updated = true;
+        }
+        if !updated {
+            return Err("No fields to update".into());
+        }
+        Ok(json!({ "ok": true, "id": media_id }))
+    }
+
+    pub fn save_custom_poster(&self, media_id: &str, bytes: &[u8]) -> Result<Value, String> {
+        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+            return Err("Poster must be 1 byte to 8 MiB".into());
+        }
+        let img = image::load_from_memory(bytes).map_err(|e| format!("Invalid image: {e}"))?;
+        let resized = img.thumbnail(600, 900);
+        let dst_name = format!("{media_id}.jpg");
+        let dst = self.posters_dir.join(&dst_name);
+        resized.to_rgb8().save(&dst).map_err(|e| format!("Failed saving poster: {e}"))?;
+        self.db.lock().execute("UPDATE media_items SET poster_path=? WHERE id=?", params![dst_name, media_id]).map_err(|e| e.to_string())?;
+        Ok(json!({ "ok": true, "poster": dst_name }))
+    }
+
+    pub fn add_uploaded_subtitle(&self, media_id: &str, lang: &str, label: &str, filename: &str, raw_text: &str) -> Result<Value, String> {
+        let vtt = if filename.to_ascii_lowercase().ends_with(".vtt") || raw_text.trim_start().starts_with("WEBVTT") {
+            raw_text.to_string()
+        } else {
+            srt_to_vtt(raw_text)
+        };
+        let sub_id = format!("up_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let dst_name = format!("{sub_id}.vtt");
+        let dst = self.subs_dir.join(&dst_name);
+        fs::write(&dst, vtt.as_bytes()).map_err(|e| format!("Failed saving subtitle: {e}"))?;
+        let clean_lang = if lang.trim().is_empty() { "en" } else { lang.trim() };
+        let clean_lbl = if label.trim().is_empty() { clean_lang } else { label.trim() };
+        self.db
+            .lock()
+            .execute(
+                "INSERT INTO media_subtitles (id, media_id, lang, label, source, stream_index, file_path, format, is_default) \
+                 VALUES (?, ?, ?, ?, 'sidecar', NULL, ?, 'vtt', 0)",
+                params![sub_id, media_id, clean_lang, clean_lbl, dst_name],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "ok": true, "id": sub_id, "lang": clean_lang, "label": clean_lbl }))
+    }
+
+    pub fn list_playlists(&self, user_id: i64) -> Vec<Value> {
+        let conn = self.db.lock();
+        let pls: Vec<(String, String, i64)> = conn
+            .prepare("SELECT id, name, created_at FROM playlists WHERE user_id=? ORDER BY created_at DESC")
+            .and_then(|mut s| {
+                let rs = s.query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                Ok(rs.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        pls.into_iter()
+            .map(|(pid, name, cat)| {
+                let tracks: Vec<Value> = conn
+                    .prepare(
+                        "SELECT m.id, m.title, m.artist, m.album, m.duration_s FROM playlist_items pi \
+                         JOIN media_items m ON m.id = pi.media_id \
+                         WHERE pi.playlist_id=? ORDER BY pi.position ASC, pi.added_at ASC",
+                    )
+                    .and_then(|mut s| {
+                        let rs = s.query_map(params![pid], |r| {
+                            Ok(json!({
+                                "id": r.get::<_, String>(0)?,
+                                "title": r.get::<_, String>(1)?,
+                                "artist": r.get::<_, Option<String>>(2)?,
+                                "album": r.get::<_, Option<String>>(3)?,
+                                "duration_s": r.get::<_, Option<f64>>(4)?,
+                            }))
+                        })?;
+                        Ok(rs.filter_map(Result::ok).collect())
+                    })
+                    .unwrap_or_default();
+                json!({ "id": pid, "name": name, "created_at": cat, "count": tracks.len(), "tracks": tracks })
+            })
+            .collect()
+    }
+
+    pub fn create_playlist(&self, user_id: i64, name: &str) -> Result<Value, String> {
+        let clean = name.trim();
+        if clean.is_empty() || clean.len() > 100 {
+            return Err("Playlist name must be 1..100 characters".into());
+        }
+        let pid = Uuid::new_v4().simple().to_string()[..16].to_string();
+        let now = now_ts();
+        self.db
+            .lock()
+            .execute("INSERT INTO playlists (id, user_id, name, created_at) VALUES (?, ?, ?, ?)", params![pid, user_id, clean, now])
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "id": pid, "name": clean, "created_at": now, "count": 0, "tracks": [] }))
+    }
+
+    pub fn delete_playlist(&self, user_id: i64, playlist_id: &str) -> Result<bool, String> {
+        let n = self
+            .db
+            .lock()
+            .execute("DELETE FROM playlists WHERE id=? AND user_id=?", params![playlist_id, user_id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn add_to_playlist(&self, user_id: i64, playlist_id: &str, media_id: &str) -> Result<Value, String> {
+        let owns: bool = self
+            .db
+            .lock()
+            .query_row("SELECT 1 FROM playlists WHERE id=? AND user_id=?", params![playlist_id, user_id], |r| r.get::<_, i64>(0))
+            .optional()
+            .unwrap_or(None)
+            .is_some();
+        if !owns {
+            return Err("Playlist not found".into());
+        }
+        let next_pos: i64 = self
+            .db
+            .lock()
+            .query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id=?", params![playlist_id], |r| r.get(0))
+            .unwrap_or(0);
+        self.db
+            .lock()
+            .execute(
+                "INSERT OR IGNORE INTO playlist_items (playlist_id, media_id, position, added_at) VALUES (?, ?, ?, ?)",
+                params![playlist_id, media_id, next_pos, now_ts()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "ok": true }))
+    }
+
+    pub fn remove_from_playlist(&self, user_id: i64, playlist_id: &str, media_id: &str) -> Result<bool, String> {
+        let owns: bool = self
+            .db
+            .lock()
+            .query_row("SELECT 1 FROM playlists WHERE id=? AND user_id=?", params![playlist_id, user_id], |r| r.get::<_, i64>(0))
+            .optional()
+            .unwrap_or(None)
+            .is_some();
+        if !owns {
+            return Err("Playlist not found".into());
+        }
+        let n = self
+            .db
+            .lock()
+            .execute("DELETE FROM playlist_items WHERE playlist_id=? AND media_id=?", params![playlist_id, media_id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 }
 

@@ -741,6 +741,106 @@ impl StorageManager {
         None
     }
 
+    pub fn user_used_bytes(&self, user_id: i64) -> i64 {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE owner_id = ? AND is_dir = 0 AND is_trashed = 0",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    }
+
+    pub fn user_quota_bytes(&self, user_id: i64) -> i64 {
+        self.db
+            .lock()
+            .query_row("SELECT COALESCE(quota_bytes, 0) FROM users WHERE id = ?", params![user_id], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn check_user_quota(&self, user_id: i64, is_admin: bool, incoming_bytes: i64) -> Result<(), String> {
+        if is_admin {
+            return Ok(());
+        }
+        let quota = self.user_quota_bytes(user_id);
+        if quota <= 0 {
+            return Ok(());
+        }
+        let used = self.user_used_bytes(user_id);
+        if used + incoming_bytes > quota {
+            return Err(format!(
+                "Storage quota exceeded ({:.1} / {:.1} GiB used)",
+                used as f64 / 1_073_741_824.0,
+                quota as f64 / 1_073_741_824.0
+            ));
+        }
+        Ok(())
+    }
+
+    /// If `target_vid` is a slower `archive` volume (e.g. microSD), pick a fast `hot` volume
+    /// (e.g. internal f2fs at 150 MB/s) when it has room, so uploads finish fast and move asynchronously.
+    pub fn hot_stage_volume_for(&self, target_vid: &str, size_bytes: i64) -> Option<String> {
+        let vols = self.refresh_volumes();
+        let target = vols.iter().find(|v| v["id"].as_str() == Some(target_vid))?;
+        if target["role"].as_str() != Some("archive") {
+            return None;
+        }
+        for v in &vols {
+            let vid = v["id"].as_str().unwrap_or("");
+            if vid == target_vid || v["online"].as_i64().unwrap_or(0) != 1 || v["writable"].as_i64().unwrap_or(0) != 1 {
+                continue;
+            }
+            if v["role"].as_str() == Some("hot") {
+                let free = v["free_bytes"].as_i64().unwrap_or(0);
+                let min_f = v["min_free_mb"].as_i64().unwrap_or(512) * 1024 * 1024;
+                if free - size_bytes > min_f {
+                    return Some(vid.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Background move from fast-staged `hot` volume to `archive` volume (e.g. internal -> microSD).
+    pub fn move_file_to_volume(&self, file_id: &str, target_vid: &str) -> Result<bool, String> {
+        let Some(rec) = self.get_file(file_id) else { return Ok(false); };
+        let src_vid = rec["volume_id"].as_str().unwrap_or("").to_string();
+        if src_vid == target_vid || rec["is_dir"].as_i64().unwrap_or(0) == 1 {
+            return Ok(false);
+        }
+        let rel = rec["rel_path"].as_str().unwrap_or("").to_string();
+        let sz = rec["size_bytes"].as_i64().unwrap_or(0);
+        let vols = self.refresh_volumes();
+        let Some(dst_vol) = vols.iter().find(|v| v["id"].as_str() == Some(target_vid) && v["online"].as_i64() == Some(1) && v["writable"].as_i64() == Some(1)) else {
+            return Ok(false);
+        };
+        let free = dst_vol["free_bytes"].as_i64().unwrap_or(0);
+        let min_f = dst_vol["min_free_mb"].as_i64().unwrap_or(512) * 1024 * 1024;
+        if free - sz < min_f {
+            return Ok(false);
+        }
+        let src_p = self.resolve_physical_path(&src_vid, &rel)?;
+        let dst_p = safe_join_root(Path::new(dst_vol["path"].as_str().unwrap_or("")), &rel)?;
+        if !src_p.is_file() {
+            return Ok(false);
+        }
+        if let Some(par) = dst_p.parent() {
+            let _ = fs::create_dir_all(par);
+        }
+        let tmp_dst = dst_p.with_extension("ac_moving");
+        fs::copy(&src_p, &tmp_dst).map_err(|e| format!("Archive copy failed: {e}"))?;
+        let copied_sz = fs::metadata(&tmp_dst).map(|m| m.len() as i64).unwrap_or(-1);
+        if copied_sz != sz {
+            let _ = fs::remove_file(&tmp_dst);
+            return Err("Archive move size mismatch".into());
+        }
+        fs::rename(&tmp_dst, &dst_p).map_err(|e| format!("Archive rename failed: {e}"))?;
+        let _ = self.db.lock().execute("UPDATE files SET volume_id=? WHERE id=?", params![target_vid, file_id]);
+        let _ = fs::remove_file(&src_p);
+        Ok(true)
+    }
+
     pub fn get_file(&self, file_id: &str) -> Option<Value> {
         let conn = self.db.lock();
         conn.query_row(
