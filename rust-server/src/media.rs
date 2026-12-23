@@ -1,0 +1,1004 @@
+use crate::config::AppConfig;
+use crate::db::{now_ts, Database};
+use crate::jobs::JobManager;
+use crate::security::safe_join_root;
+use crate::storage::StorageManager;
+use regex::Regex;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+static FFMPEG_CAPS: OnceLock<Value> = OnceLock::new();
+
+const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "m4v", "mov", "avi", "ts"];
+const AUDIO_EXTS: &[&str] = &["mp3", "flac", "m4a", "aac", "opus", "ogg", "wav"];
+const SUB_EXTS: &[&str] = &["vtt", "srt"];
+
+pub fn is_video_ext(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub fn is_audio_ext(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub fn probe_ffmpeg_capabilities() -> Value {
+    FFMPEG_CAPS
+        .get_or_init(|| {
+            let ffmpeg_ok = Command::new("ffmpeg")
+                .arg("-version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let ffprobe_ok = Command::new("ffprobe")
+                .arg("-version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let encoders_txt = if ffmpeg_ok {
+                Command::new("ffmpeg")
+                    .args(["-hide_banner", "-encoders"])
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            json!({
+                "ffmpeg": ffmpeg_ok,
+                "ffprobe": ffprobe_ok,
+                "h264_mediacodec": encoders_txt.contains("h264_mediacodec"),
+                "hevc_mediacodec": encoders_txt.contains("hevc_mediacodec"),
+                "libx264": encoders_txt.contains("libx264"),
+                "aac": encoders_txt.contains(" aac "),
+            })
+        })
+        .clone()
+}
+
+/// Pure-Rust SRT -> WebVTT converter (handles UTF-8 BOM, CRLF, comma->dot timestamps).
+pub fn srt_to_vtt(srt: &str) -> String {
+    let clean = srt.strip_prefix('\u{feff}').unwrap_or(srt).replace("\r\n", "\n").replace('\r', "\n");
+    let ts_re = Regex::new(r"^(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})(.*)$").unwrap();
+    let mut out = String::from("WEBVTT\n\n");
+    for line in clean.lines() {
+        if let Some(cap) = ts_re.captures(line.trim()) {
+            out.push_str(&format!("{}.{} --> {}.{}{}\n", &cap[1], &cap[2], &cap[3], &cap[4], &cap[5]));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedMediaMeta {
+    pub kind: String, // "movie" | "episode" | "track"
+    pub title: String,
+    pub year: Option<i64>,
+    pub show_title: Option<String>,
+    pub season_num: Option<i64>,
+    pub episode_num: Option<i64>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub track_num: Option<i64>,
+}
+
+fn clean_title(raw: &str) -> String {
+    let s = raw
+        .replace(['.', '_'], " ")
+        .replace("1080p", "")
+        .replace("2160p", "")
+        .replace("720p", "")
+        .replace("480p", "")
+        .replace("4K", "")
+        .replace("BluRay", "")
+        .replace("WEB-DL", "")
+        .replace("WEBRip", "")
+        .replace("HDRip", "")
+        .replace("x264", "")
+        .replace("x265", "")
+        .replace("HEVC", "")
+        .replace("AAC", "");
+    s.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(['-', ' ']).to_string()
+}
+
+pub fn parse_media_path(vpath: &str, name: &str) -> ParsedMediaMeta {
+    let lower_path = vpath.to_ascii_lowercase();
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+
+    // Music tracks
+    if is_audio_ext(name) || lower_path.starts_with("/music/") {
+        let parts: Vec<&str> = vpath.trim_matches('/').split('/').collect();
+        let (artist, album) = if parts.len() >= 4 {
+            (Some(parts[parts.len() - 3].to_string()), Some(parts[parts.len() - 2].to_string()))
+        } else if parts.len() == 3 {
+            (Some(parts[1].to_string()), None)
+        } else {
+            (None, None)
+        };
+        let track_re = Regex::new(r"^(\d{1,3})\s*[-._)]\s*(.+)$").unwrap();
+        let (track_num, title) = if let Some(cap) = track_re.captures(stem) {
+            (cap[1].parse::<i64>().ok(), cap[2].trim().to_string())
+        } else {
+            (None, clean_title(stem))
+        };
+        return ParsedMediaMeta {
+            kind: "track".into(),
+            title: if title.is_empty() { stem.to_string() } else { title },
+            year: None,
+            show_title: None,
+            season_num: None,
+            episode_num: None,
+            artist,
+            album,
+            track_num,
+        };
+    }
+
+    // Series episodes: S01E02 or 1x02
+    let ep_re = Regex::new(r"(?i)^(.*?)[\s._\-]*S(\d{1,2})E(\d{1,3})(?:[\s._\-]+(.*))?$").unwrap();
+    let alt_re = Regex::new(r"(?i)^(.*?)[\s._\-]*(\d{1,2})x(\d{1,3})(?:[\s._\-]+(.*))?$").unwrap();
+    if let Some(cap) = ep_re.captures(stem).or_else(|| alt_re.captures(stem)) {
+        let raw_show = clean_title(&cap[1]);
+        let season = cap[2].parse::<i64>().ok();
+        let episode = cap[3].parse::<i64>().ok();
+        let ep_title = cap.get(4).map(|m| clean_title(m.as_str())).unwrap_or_default();
+        // Fallback show title from parent folder if stem starts with S01E01
+        let show_title = if !raw_show.is_empty() {
+            raw_show
+        } else {
+            let parts: Vec<&str> = vpath.trim_matches('/').split('/').collect();
+            let mut candidate = "Series".to_string();
+            for p in parts.iter().rev().skip(1) {
+                if !p.to_ascii_lowercase().starts_with("season") && !p.eq_ignore_ascii_case("series") && !p.eq_ignore_ascii_case("tv") {
+                    candidate = clean_title(p);
+                    break;
+                }
+            }
+            candidate
+        };
+        let title = if !ep_title.is_empty() {
+            ep_title
+        } else {
+            format!("Episode {}", episode.unwrap_or(1))
+        };
+        return ParsedMediaMeta {
+            kind: "episode".into(),
+            title,
+            year: None,
+            show_title: Some(show_title),
+            season_num: season,
+            episode_num: episode,
+            artist: None,
+            album: None,
+            track_num: None,
+        };
+    }
+
+    // Movies: Title (Year) or Title.Year
+    let yr_re = Regex::new(r"^(.*?)[\s._(\-]+((?:19|20)\d{2})[\s.)\]]*.*$").unwrap();
+    if let Some(cap) = yr_re.captures(stem) {
+        let t = clean_title(&cap[1]);
+        let y = cap[2].parse::<i64>().ok();
+        if !t.is_empty() {
+            return ParsedMediaMeta {
+                kind: "movie".into(),
+                title: t,
+                year: y,
+                show_title: None,
+                season_num: None,
+                episode_num: None,
+                artist: None,
+                album: None,
+                track_num: None,
+            };
+        }
+    }
+
+    let t = clean_title(stem);
+    ParsedMediaMeta {
+        kind: "movie".into(),
+        title: if t.is_empty() { stem.to_string() } else { t },
+        year: None,
+        show_title: None,
+        season_num: None,
+        episode_num: None,
+        artist: None,
+        album: None,
+        track_num: None,
+    }
+}
+
+fn direct_play_compatible(container: &str, vcodec: Option<&str>, acodec: Option<&str>) -> bool {
+    let ext_ok = matches!(container, "mp4" | "m4v" | "webm" | "mov" | "mp3" | "m4a" | "aac" | "opus" | "ogg" | "flac" | "wav");
+    if !ext_ok {
+        return false;
+    }
+    if let Some(vc) = vcodec {
+        let v_ok = matches!(vc, "h264" | "vp8" | "vp9" | "av1" | "hevc");
+        if !v_ok {
+            return false;
+        }
+    }
+    if let Some(ac) = acodec {
+        let a_ok = matches!(ac, "aac" | "mp3" | "opus" | "vorbis" | "flac" | "pcm_s16le");
+        if !a_ok {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone)]
+pub struct MediaManager {
+    pub db: Database,
+    pub storage: StorageManager,
+    cfg: AppConfig,
+    pub posters_dir: PathBuf,
+    pub subs_dir: PathBuf,
+    pub hls_dir: PathBuf,
+}
+
+impl MediaManager {
+    pub fn new(db: Database, storage: StorageManager, cfg: &AppConfig) -> Self {
+        Self {
+            db,
+            storage,
+            cfg: cfg.clone(),
+            posters_dir: cfg.paths.posters.clone(),
+            subs_dir: cfg.paths.subs.clone(),
+            hls_dir: cfg.paths.hls.clone(),
+        }
+    }
+
+    pub fn effective_tmdb_key(&self) -> Option<String> {
+        if let Some(k) = self.db.get_setting("tmdb_api_key").filter(|s| !s.trim().is_empty()) {
+            return Some(k.trim().to_string());
+        }
+        if let Some(k) = self.cfg.media.tmdb_api_key.as_ref().filter(|s| !s.trim().is_empty()) {
+            return Some(k.trim().to_string());
+        }
+        if let Some(env_name) = self.cfg.media.tmdb_api_key_env.as_deref() {
+            if let Ok(v) = std::env::var(env_name) {
+                if !v.trim().is_empty() {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn run_ffprobe(&self, phys: &Path) -> Option<Value> {
+        let out = Command::new("ffprobe")
+            .args([
+                "-v", "error",
+                "-print_format", "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(phys)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&out.stdout).ok()
+    }
+
+    fn find_local_poster(&self, media_phys: &Path) -> Option<PathBuf> {
+        let dir = media_phys.parent()?;
+        let stem = media_phys.file_stem()?.to_string_lossy();
+        let candidates = [
+            format!("{stem}.jpg"),
+            format!("{stem}.png"),
+            format!("{stem}.webp"),
+            "poster.jpg".into(),
+            "poster.png".into(),
+            "cover.jpg".into(),
+            "cover.png".into(),
+            "folder.jpg".into(),
+        ];
+        for c in candidates {
+            let p = dir.join(c);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn extract_frame_poster(&self, media_id: &str, media_phys: &Path, duration_s: Option<f64>) -> Option<String> {
+        let out_name = format!("{media_id}.jpg");
+        let dst = self.posters_dir.join(&out_name);
+        if dst.is_file() {
+            return Some(out_name);
+        }
+        let seek_s = duration_s.map(|d| (d * 0.12).clamp(2.0, 90.0)).unwrap_or(5.0);
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-ss", &format!("{seek_s:.1}"), "-i"])
+            .arg(media_phys)
+            .args(["-frames:v", "1", "-vf", "scale='min(480,iw)':-2", "-q:v", "4"])
+            .arg(&dst)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok && dst.is_file() { Some(out_name) } else { None }
+    }
+
+    fn index_sidecar_subs(&self, media_id: &str, media_phys: &Path) {
+        let Some(dir) = media_phys.parent() else { return };
+        let Some(stem) = media_phys.file_stem().map(|s| s.to_string_lossy().to_string()) else { return };
+        let stem_low = stem.to_ascii_lowercase();
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_file() { continue; }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !SUB_EXTS.contains(&ext.as_str()) { continue; }
+            let fname = ent.file_name().to_string_lossy().to_string();
+            let f_low = fname.to_ascii_lowercase();
+            if !f_low.starts_with(&stem_low) { continue; }
+            // Infer language from `<stem>.en.srt`
+            let rest = f_low.strip_prefix(&stem_low).unwrap_or("").trim_start_matches('.');
+            let lang = rest.split('.').next().filter(|s| s.len() == 2 || s.len() == 3).unwrap_or("en");
+            let label = match lang {
+                "en" => "English",
+                "ta" => "Tamil",
+                "hi" => "Hindi",
+                "es" => "Spanish",
+                "fr" => "French",
+                "de" => "German",
+                "ja" => "Japanese",
+                other => other,
+            };
+            let sub_id = format!("sc_{}_{}", media_id, hex::encode(&fname.as_bytes()[..fname.len().min(6)]));
+            let _ = self.db.lock().execute(
+                "INSERT OR IGNORE INTO media_subtitles (id, media_id, lang, label, source, stream_index, file_path, format, is_default) \
+                 VALUES (?, ?, ?, ?, 'sidecar', NULL, ?, ?, ?)",
+                params![sub_id, media_id, lang, label, p.to_string_lossy(), ext, if lang == "en" { 1 } else { 0 }],
+            );
+        }
+    }
+
+    pub fn scan_library(&self, extract_posters: bool) -> Value {
+        let _ = self.storage.scan_existing_files();
+        let folders = self.cfg.media.library_folders.clone();
+        let candidates: Vec<(String, String, String, String, String)> = {
+            let conn = self.db.lock();
+            conn.prepare("SELECT id, virtual_path, name, volume_id, rel_path FROM files WHERE is_dir = 0 AND is_trashed = 0")
+                .and_then(|mut st| {
+                    let rs = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+                    Ok(rs.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default()
+        };
+
+        let mut added = 0i64;
+        let mut updated = 0i64;
+        for (fid, vpath, name, vid, rel) in candidates {
+            let is_vid = is_video_ext(&name);
+            let is_aud = is_audio_ext(&name);
+            if !is_vid && !is_aud {
+                continue;
+            }
+            let in_lib_folder = folders.iter().any(|f| vpath.to_ascii_lowercase().starts_with(&format!("{}/", f.trim_end_matches('/').to_ascii_lowercase())));
+            // Skip CCTV motion recordings inside Media Netflix shelves
+            if vpath.starts_with("/CCTV/") {
+                continue;
+            }
+            if !in_lib_folder && !is_aud && !vpath.starts_with("/Videos/") && !is_vid {
+                continue;
+            }
+            // Only index videos if inside /Movies, /Series, /Videos OR audio anywhere non-CCTV
+            let is_media_video = is_vid && (in_lib_folder || vpath.to_ascii_lowercase().starts_with("/videos/") || vpath.split('/').count() <= 3);
+            if is_vid && !is_media_video && !in_lib_folder {
+                continue;
+            }
+            let Ok(phys) = self.storage.resolve_physical_path(&vid, &rel) else { continue };
+            if !phys.is_file() { continue; }
+
+            let parsed = parse_media_path(&vpath, &name);
+            let existing_id: Option<String> = self
+                .db
+                .lock()
+                .query_row("SELECT id FROM media_items WHERE file_id = ?", params![fid], |r| r.get(0))
+                .optional()
+                .unwrap_or(None);
+            let mid = existing_id.clone().unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..16].to_string());
+
+            // Run ffprobe only for newly discovered items
+            let (mut duration_s, mut width, mut height, mut vcodec, mut acodec, mut bitrate_kbps) = (None, None, None, None, None, None);
+            let mut embedded_subs: Vec<(i64, String, String)> = Vec::new();
+            let ext = phys.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+
+            if existing_id.is_none() {
+                if let Some(probe) = self.run_ffprobe(&phys) {
+                    duration_s = probe["format"]["duration"].as_str().and_then(|s| s.parse::<f64>().ok());
+                    bitrate_kbps = probe["format"]["bit_rate"].as_str().and_then(|s| s.parse::<i64>().ok()).map(|b| b / 1000);
+                    if let Some(streams) = probe["streams"].as_array() {
+                        for st in streams {
+                            match st["codec_type"].as_str() {
+                                Some("video") if vcodec.is_none() => {
+                                    vcodec = st["codec_name"].as_str().map(|s| s.to_string());
+                                    width = st["width"].as_i64();
+                                    height = st["height"].as_i64();
+                                }
+                                Some("audio") if acodec.is_none() => {
+                                    acodec = st["codec_name"].as_str().map(|s| s.to_string());
+                                }
+                                Some("subtitle") => {
+                                    let cn = st["codec_name"].as_str().unwrap_or("");
+                                    if matches!(cn, "subrip" | "ass" | "ssa" | "webvtt" | "mov_text" | "text") {
+                                        let idx = st["index"].as_i64().unwrap_or(0);
+                                        let lang = st["tags"]["language"].as_str().unwrap_or("und").to_string();
+                                        let lbl = st["tags"]["title"].as_str().unwrap_or(&lang).to_string();
+                                        embedded_subs.push((idx, lang, lbl));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            let poster_path = if let Some(lp) = self.find_local_poster(&phys) {
+                let dst_name = format!("{mid}.jpg");
+                let dst = self.posters_dir.join(&dst_name);
+                if !dst.is_file() {
+                    let _ = fs::copy(&lp, &dst);
+                }
+                if dst.is_file() { Some(dst_name) } else { None }
+            } else if extract_posters && is_vid && existing_id.is_none() {
+                self.extract_frame_poster(&mid, &phys, duration_s)
+            } else {
+                None
+            };
+
+            let dp_ok = direct_play_compatible(&ext, vcodec.as_deref(), acodec.as_deref());
+            let sort_title = parsed.title.to_ascii_lowercase();
+            let now = now_ts();
+            let conn = self.db.lock();
+            if existing_id.is_some() {
+                if let Some(pp) = poster_path {
+                    let _ = conn.execute("UPDATE media_items SET poster_path = COALESCE(poster_path, ?) WHERE id = ?", params![pp, mid]);
+                }
+                updated += 1;
+            } else {
+                let _ = conn.execute(
+                    "INSERT INTO media_items (id, file_id, kind, title, sort_title, year, overview, show_title, season_num, episode_num, artist, album, track_num, duration_s, width, height, video_codec, audio_codec, container, bitrate_kbps, direct_play_ok, poster_path, added_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        mid, fid, parsed.kind, parsed.title, sort_title, parsed.year,
+                        parsed.show_title, parsed.season_num, parsed.episode_num,
+                        parsed.artist, parsed.album, parsed.track_num,
+                        duration_s, width, height, vcodec, acodec, ext, bitrate_kbps,
+                        if dp_ok { 1 } else { 0 }, poster_path, now
+                    ],
+                );
+                let fts_sub = parsed
+                    .show_title
+                    .as_deref()
+                    .or(parsed.artist.as_deref())
+                    .unwrap_or(&parsed.kind);
+                let _ = conn.execute(
+                    "INSERT INTO search_fts (entity_type, entity_id, title, subtitle) VALUES ('media', ?, ?, ?)",
+                    params![mid, parsed.title, fts_sub],
+                );
+                for (sidx, lang, lbl) in embedded_subs {
+                    let sid = format!("em_{mid}_{sidx}");
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO media_subtitles (id, media_id, lang, label, source, stream_index, file_path, format, is_default) \
+                         VALUES (?, ?, ?, ?, 'embedded', ?, NULL, 'vtt', 0)",
+                        params![sid, mid, lang, lbl, sidx],
+                    );
+                }
+                added += 1;
+            }
+            drop(conn);
+            if is_vid {
+                self.index_sidecar_subs(&mid, &phys);
+            }
+        }
+        json!({ "added": added, "updated": updated })
+    }
+
+    /// Optional TMDB enrichment (runs only when user explicitly configured a TMDB API key).
+    pub async fn enrich_tmdb(&self, media_id: &str) -> Result<Value, String> {
+        let Some(key) = self.effective_tmdb_key() else {
+            return Err("TMDB API key is not configured (optional feature in Settings)".into());
+        };
+        let (kind, title, year): (String, String, Option<i64>) = self
+            .db
+            .lock()
+            .query_row("SELECT kind, title, year FROM media_items WHERE id = ?", params![media_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|_| "Media item not found")?;
+        if kind == "track" {
+            return Err("TMDB applies to movies and series only".into());
+        }
+        let endpoint = if kind == "episode" { "search/tv" } else { "search/movie" };
+        let mut url = format!(
+            "https://api.themoviedb.org/3/{endpoint}?api_key={}&query={}",
+            urlencoding::encode(&key),
+            urlencoding::encode(&title)
+        );
+        if let Some(y) = year {
+            url.push_str(&format!("&year={y}"));
+        }
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+        let resp: Value = client.get(&url).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
+        let first = resp["results"].as_array().and_then(|a| a.first()).ok_or("No match found on TMDB")?;
+        let overview = first["overview"].as_str().unwrap_or("").to_string();
+        let tmdb_id = first["id"].as_i64();
+        let mut poster_file = None;
+        if let Some(pp) = first["poster_path"].as_str() {
+            let img_url = format!("https://image.tmdb.org/t/p/w500{pp}");
+            if let Ok(resp_img) = client.get(&img_url).send().await {
+                if let Ok(b) = resp_img.bytes().await {
+                    let fname = format!("{media_id}.jpg");
+                    let dst = self.posters_dir.join(&fname);
+                    if fs::write(&dst, &b).is_ok() {
+                        poster_file = Some(fname);
+                    }
+                }
+            }
+        }
+        let _ = self.db.lock().execute(
+            "UPDATE media_items SET overview=?, tmdb_id=?, poster_path=COALESCE(?, poster_path) WHERE id=?",
+            params![overview, tmdb_id, poster_file, media_id],
+        );
+        Ok(json!({ "ok": true, "tmdb_id": tmdb_id, "overview": overview, "poster_updated": poster_file.is_some() }))
+    }
+
+    pub fn home_payload(&self, user_id: i64) -> Value {
+        let conn = self.db.lock();
+        let fetch_item = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "file_id": r.get::<_, String>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "title": r.get::<_, String>(3)?,
+                "year": r.get::<_, Option<i64>>(4)?,
+                "overview": r.get::<_, String>(5)?,
+                "show_title": r.get::<_, Option<String>>(6)?,
+                "season_num": r.get::<_, Option<i64>>(7)?,
+                "episode_num": r.get::<_, Option<i64>>(8)?,
+                "artist": r.get::<_, Option<String>>(9)?,
+                "album": r.get::<_, Option<String>>(10)?,
+                "track_num": r.get::<_, Option<i64>>(11)?,
+                "duration_s": r.get::<_, Option<f64>>(12)?,
+                "width": r.get::<_, Option<i64>>(13)?,
+                "height": r.get::<_, Option<i64>>(14)?,
+                "video_codec": r.get::<_, Option<String>>(15)?,
+                "audio_codec": r.get::<_, Option<String>>(16)?,
+                "container": r.get::<_, Option<String>>(17)?,
+                "direct_play_ok": r.get::<_, i64>(18)? == 1,
+                "has_poster": r.get::<_, Option<String>>(19)?.is_some(),
+                "position_s": r.get::<_, Option<f64>>(20)?.unwrap_or(0.0),
+                "completed": r.get::<_, Option<i64>>(21)?.unwrap_or(0) == 1,
+                "in_watchlist": r.get::<_, Option<i64>>(22)?.unwrap_or(0) == 1,
+                "added_at": r.get::<_, i64>(23)?,
+            }))
+        };
+        let base_sql = "SELECT m.id, m.file_id, m.kind, m.title, m.year, m.overview, m.show_title, m.season_num, m.episode_num, \
+                        m.artist, m.album, m.track_num, m.duration_s, m.width, m.height, m.video_codec, m.audio_codec, m.container, \
+                        m.direct_play_ok, m.poster_path, wp.position_s, wp.completed, \
+                        (CASE WHEN wl.media_id IS NOT NULL THEN 1 ELSE 0 END) AS in_wl, m.added_at \
+                        FROM media_items m \
+                        JOIN files f ON f.id = m.file_id AND f.is_trashed = 0 \
+                        LEFT JOIN watch_progress wp ON wp.media_id = m.id AND wp.user_id = ? \
+                        LEFT JOIN watchlist wl ON wl.media_id = m.id AND wl.user_id = ? ";
+
+        let q_vec = |suffix: &str| -> Vec<Value> {
+            conn.prepare(&format!("{base_sql}{suffix}"))
+                .and_then(|mut st| {
+                    let rs = st.query_map(params![user_id, user_id], fetch_item)?;
+                    Ok(rs.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default()
+        };
+
+        let continue_watching = q_vec("WHERE wp.position_s > 5 AND COALESCE(wp.completed,0) = 0 ORDER BY wp.updated_at DESC LIMIT 16");
+        let my_watchlist = q_vec("WHERE wl.media_id IS NOT NULL ORDER BY wl.created_at DESC LIMIT 24");
+        let movies = q_vec("WHERE m.kind = 'movie' ORDER BY m.added_at DESC LIMIT 40");
+        let episodes = q_vec("WHERE m.kind = 'episode' ORDER BY m.show_title ASC, m.season_num ASC, m.episode_num ASC LIMIT 200");
+        let tracks = q_vec("WHERE m.kind = 'track' ORDER BY COALESCE(m.artist,''), COALESCE(m.album,''), COALESCE(m.track_num,999), m.title ASC LIMIT 200");
+        let recently_added = q_vec("WHERE m.kind IN ('movie','episode') ORDER BY m.added_at DESC LIMIT 20");
+        drop(conn);
+
+        // Group episodes into series cards (with nested seasons/episodes)
+        let mut series_map: BTreeMap<String, BTreeMap<i64, Vec<Value>>> = BTreeMap::new();
+        let mut series_meta: HashMap<String, (String, bool, Option<String>)> = HashMap::new();
+        for ep in &episodes {
+            let show = ep["show_title"].as_str().unwrap_or("Series").to_string();
+            let snum = ep["season_num"].as_i64().unwrap_or(1);
+            series_map.entry(show.clone()).or_default().entry(snum).or_default().push(ep.clone());
+            series_meta.entry(show).or_insert_with(|| {
+                (ep["id"].as_str().unwrap_or("").to_string(), ep["has_poster"].as_bool().unwrap_or(false), ep["overview"].as_str().map(|s| s.to_string()))
+            });
+        }
+        let series: Vec<Value> = series_map
+            .into_iter()
+            .map(|(show, seasons_map)| {
+                let (rep_id, has_poster, overview) = series_meta.remove(&show).unwrap_or_default();
+                let total_eps: usize = seasons_map.values().map(|v| v.len()).sum();
+                let seasons: Vec<Value> = seasons_map
+                    .into_iter()
+                    .map(|(sn, eps)| json!({ "season_num": sn, "episodes": eps }))
+                    .collect();
+                json!({
+                    "show_title": show,
+                    "rep_id": rep_id,
+                    "has_poster": has_poster,
+                    "overview": overview.unwrap_or_default(),
+                    "season_count": seasons.len(),
+                    "episode_count": total_eps,
+                    "seasons": seasons,
+                })
+            })
+            .collect();
+
+        let spotlight = continue_watching.first().cloned().or_else(|| movies.first().cloned()).or_else(|| episodes.first().cloned());
+
+        json!({
+            "spotlight": spotlight,
+            "continue_watching": continue_watching,
+            "watchlist": my_watchlist,
+            "recently_added": recently_added,
+            "movies": movies,
+            "series": series,
+            "music": tracks,
+            "ffmpeg": probe_ffmpeg_capabilities(),
+            "tmdb_configured": self.effective_tmdb_key().is_some(),
+        })
+    }
+
+    pub fn get_media_detail(&self, media_id: &str, user_id: i64) -> Option<Value> {
+        let conn = self.db.lock();
+        let mut item: Value = conn
+            .query_row(
+                "SELECT m.id, m.file_id, m.kind, m.title, m.year, m.overview, m.show_title, m.season_num, m.episode_num, \
+                 m.artist, m.album, m.track_num, m.duration_s, m.width, m.height, m.video_codec, m.audio_codec, m.container, \
+                 m.direct_play_ok, m.poster_path, wp.position_s, wp.completed, \
+                 (CASE WHEN wl.media_id IS NOT NULL THEN 1 ELSE 0 END), m.added_at, f.name, f.size_bytes, f.volume_id, f.rel_path, f.mime_type \
+                 FROM media_items m JOIN files f ON f.id = m.file_id \
+                 LEFT JOIN watch_progress wp ON wp.media_id = m.id AND wp.user_id = ? \
+                 LEFT JOIN watchlist wl ON wl.media_id = m.id AND wl.user_id = ? \
+                 WHERE m.id = ?",
+                params![user_id, user_id, media_id],
+                |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "file_id": r.get::<_, String>(1)?,
+                        "kind": r.get::<_, String>(2)?,
+                        "title": r.get::<_, String>(3)?,
+                        "year": r.get::<_, Option<i64>>(4)?,
+                        "overview": r.get::<_, String>(5)?,
+                        "show_title": r.get::<_, Option<String>>(6)?,
+                        "season_num": r.get::<_, Option<i64>>(7)?,
+                        "episode_num": r.get::<_, Option<i64>>(8)?,
+                        "artist": r.get::<_, Option<String>>(9)?,
+                        "album": r.get::<_, Option<String>>(10)?,
+                        "track_num": r.get::<_, Option<i64>>(11)?,
+                        "duration_s": r.get::<_, Option<f64>>(12)?,
+                        "width": r.get::<_, Option<i64>>(13)?,
+                        "height": r.get::<_, Option<i64>>(14)?,
+                        "video_codec": r.get::<_, Option<String>>(15)?,
+                        "audio_codec": r.get::<_, Option<String>>(16)?,
+                        "container": r.get::<_, Option<String>>(17)?,
+                        "direct_play_ok": r.get::<_, i64>(18)? == 1,
+                        "has_poster": r.get::<_, Option<String>>(19)?.is_some(),
+                        "position_s": r.get::<_, Option<f64>>(20)?.unwrap_or(0.0),
+                        "completed": r.get::<_, Option<i64>>(21)?.unwrap_or(0) == 1,
+                        "in_watchlist": r.get::<_, Option<i64>>(22)?.unwrap_or(0) == 1,
+                        "added_at": r.get::<_, i64>(23)?,
+                        "filename": r.get::<_, String>(24)?,
+                        "size_bytes": r.get::<_, i64>(25)?,
+                        "volume_id": r.get::<_, String>(26)?,
+                        "rel_path": r.get::<_, String>(27)?,
+                        "mime_type": r.get::<_, String>(28)?,
+                    }))
+                },
+            )
+            .optional()
+            .unwrap_or(None)?;
+
+        let subs: Vec<Value> = conn
+            .prepare("SELECT id, lang, label, source, format, is_default FROM media_subtitles WHERE media_id = ? ORDER BY is_default DESC, lang ASC")
+            .and_then(|mut st| {
+                let rs = st.query_map(params![media_id], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "lang": r.get::<_, String>(1)?,
+                        "label": r.get::<_, String>(2)?,
+                        "source": r.get::<_, String>(3)?,
+                        "format": r.get::<_, String>(4)?,
+                        "is_default": r.get::<_, i64>(5)? == 1,
+                    }))
+                })?;
+                Ok(rs.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+
+        // Next episode lookup
+        let next_ep: Option<Value> = if item["kind"].as_str() == Some("episode") {
+            let show = item["show_title"].as_str().unwrap_or("");
+            let sn = item["season_num"].as_i64().unwrap_or(1);
+            let en = item["episode_num"].as_i64().unwrap_or(1);
+            conn.query_row(
+                "SELECT id, title, season_num, episode_num FROM media_items \
+                 WHERE kind='episode' AND show_title=? AND (season_num > ? OR (season_num = ? AND episode_num > ?)) \
+                 ORDER BY season_num ASC, episode_num ASC LIMIT 1",
+                params![show, sn, sn, en],
+                |r| Ok(json!({ "id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "season_num": r.get::<_, i64>(2)?, "episode_num": r.get::<_, i64>(3)? })),
+            )
+            .optional()
+            .unwrap_or(None)
+        } else {
+            None
+        };
+
+        let hls_ready = self.hls_dir.join(media_id).join("master.m3u8").is_file();
+        if let Some(m) = item.as_object_mut() {
+            m.insert("subtitles".into(), json!(subs));
+            m.insert("next_episode".into(), json!(next_ep));
+            m.insert("hls_ready".into(), json!(hls_ready));
+        }
+        Some(item)
+    }
+
+    pub fn save_progress(&self, user_id: i64, media_id: &str, position_s: f64, duration_s: f64) -> Value {
+        let dur = duration_s.max(0.0);
+        let pos = position_s.max(0.0);
+        let completed = dur > 0.0 && (pos / dur) >= 0.92;
+        let _ = self.db.lock().execute(
+            "INSERT INTO watch_progress (user_id, media_id, position_s, duration_s, completed, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(user_id, media_id) DO UPDATE SET position_s=excluded.position_s, duration_s=excluded.duration_s, completed=excluded.completed, updated_at=excluded.updated_at",
+            params![user_id, media_id, pos, dur, if completed { 1 } else { 0 }, now_ts()],
+        );
+        json!({ "ok": true, "position_s": pos, "duration_s": dur, "completed": completed })
+    }
+
+    pub fn toggle_watchlist(&self, user_id: i64, media_id: &str, add: bool) {
+        let conn = self.db.lock();
+        if add {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO watchlist (user_id, media_id, created_at) VALUES (?, ?, ?)",
+                params![user_id, media_id, now_ts()],
+            );
+        } else {
+            let _ = conn.execute("DELETE FROM watchlist WHERE user_id = ? AND media_id = ?", params![user_id, media_id]);
+        }
+    }
+
+    pub fn get_subtitle_vtt(&self, media_id: &str, sub_id: &str) -> Result<String, String> {
+        let row: (String, Option<i64>, Option<String>, String) = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT source, stream_index, file_path, format FROM media_subtitles WHERE id = ? AND media_id = ?",
+                params![sub_id, media_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|_| "Subtitle not found")?;
+
+        let (source, sidx, fpath, fmt) = row;
+        let cache_file = self.subs_dir.join(format!("{sub_id}.vtt"));
+        if cache_file.is_file() {
+            return fs::read_to_string(&cache_file).map_err(|e| e.to_string());
+        }
+
+        if source == "sidecar" {
+            let p = PathBuf::from(fpath.ok_or("Missing subtitle path")?);
+            let raw = fs::read_to_string(&p).map_err(|e| format!("Failed reading subtitle: {e}"))?;
+            let vtt = if fmt == "srt" { srt_to_vtt(&raw) } else { raw };
+            let _ = fs::write(&cache_file, &vtt);
+            return Ok(vtt);
+        }
+
+        // Extract embedded subtitle track via FFmpeg once & cache
+        let (vid, rel): (String, String) = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT f.volume_id, f.rel_path FROM media_items m JOIN files f ON f.id = m.file_id WHERE m.id = ?",
+                params![media_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| "Media file not found")?;
+        let phys = self.storage.resolve_physical_path(&vid, &rel)?;
+        let idx = sidx.unwrap_or(0);
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&phys)
+            .args(["-map", &format!("0:{idx}"), "-f", "webvtt"])
+            .arg(&cache_file)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok || !cache_file.is_file() {
+            return Err("Failed extracting embedded subtitle track".into());
+        }
+        fs::read_to_string(&cache_file).map_err(|e| e.to_string())
+    }
+
+    pub fn get_poster_path(&self, media_id: &str) -> Option<PathBuf> {
+        let p = self.posters_dir.join(format!("{media_id}.jpg"));
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    pub fn hls_file_path(&self, media_id: &str, filename: &str) -> Result<PathBuf, String> {
+        safe_join_root(&self.hls_dir.join(media_id), filename)
+    }
+
+    /// Spawn an optional, thermal-gated, single-concurrency FFmpeg HLS transcode job.
+    pub fn queue_hls_job(&self, media_id: String, jobs: JobManager) -> Result<String, String> {
+        if !self.cfg.media.allow_transcode {
+            return Err("Transcoding is disabled in server configuration".into());
+        }
+        let caps = probe_ffmpeg_capabilities();
+        if !caps["ffmpeg"].as_bool().unwrap_or(false) {
+            return Err("FFmpeg is not installed on the server".into());
+        }
+        let (safe, state, temp) = jobs.thermal_check();
+        if !safe {
+            return Err(format!("Thermal protection active ({state}, {:?}°C). Try Direct Play or wait for device to cool.", temp));
+        }
+        let (vid, rel, title): (String, String, String) = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT f.volume_id, f.rel_path, m.title FROM media_items m JOIN files f ON f.id = m.file_id WHERE m.id = ?",
+                params![media_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| "Media item not found")?;
+        let phys = self.storage.resolve_physical_path(&vid, &rel)?;
+        let out_dir = self.hls_dir.join(&media_id);
+        let jid = jobs.create_job("hls_transcode", Some(&media_id), &format!("Queued HLS for {title}"), json!({"media_id": media_id}));
+        let jid_c = jid.clone();
+        let hls_root = self.hls_dir.clone();
+        let cache_cap_bytes = self.cfg.media.hls_cache_mb * 1024 * 1024;
+        let use_hw = caps["h264_mediacodec"].as_bool().unwrap_or(false);
+
+        tokio::spawn(async move {
+            let permit = jobs.ffmpeg_permit().acquire_owned().await;
+            if permit.is_err() { return; }
+            let _p = permit.unwrap();
+            jobs.update_job(&jid_c, "running", 10, &format!("Preparing HLS segments for {title}"));
+            let _ = fs::create_dir_all(&out_dir);
+            let master = out_dir.join("master.m3u8");
+            let seg_pat = out_dir.join("seg_%04d.ts").to_string_lossy().to_string();
+            let master_s = master.to_string_lossy().to_string();
+            let phys_s = phys.to_string_lossy().to_string();
+
+            let res = tokio::task::spawn_blocking(move || {
+                // Attempt hardware MediaCodec first (if present), fallback cleanly to libx264 ultrafast
+                let attempts: Vec<(&str, &str)> = if use_hw {
+                    vec![("h264_mediacodec", "1800k"), ("libx264", "1500k")]
+                } else {
+                    vec![("libx264", "1500k")]
+                };
+                let mut last_err = String::from("FFmpeg failed");
+                for (enc, br) in attempts {
+                    let mut cmd = Command::new("ffmpeg");
+                    cmd.args(["-v", "error", "-y", "-i", &phys_s, "-vf", "scale='min(1280,iw)':-2", "-c:v", enc]);
+                    if enc == "libx264" {
+                        cmd.args(["-preset", "ultrafast", "-crf", "26", "-threads", "2"]);
+                    } else {
+                        cmd.args(["-b:v", br]);
+                    }
+                    cmd.args([
+                        "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+                        "-hls_time", "6", "-hls_list_size", "0",
+                        "-hls_segment_filename", &seg_pat,
+                        "-f", "hls", &master_s,
+                    ]);
+                    match cmd.status() {
+                        Ok(s) if s.success() && Path::new(&master_s).is_file() => return Ok(enc.to_string()),
+                        Ok(s) => last_err = format!("{enc} exited with {s}"),
+                        Err(e) => last_err = format!("{enc} error: {e}"),
+                    }
+                }
+                Err(last_err)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+
+            match res {
+                Ok(enc) => {
+                    prune_hls_cache(&hls_root, cache_cap_bytes);
+                    jobs.update_job(&jid_c, "done", 100, &format!("HLS ready ({enc})"));
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&out_dir);
+                    jobs.update_job(&jid_c, "failed", 0, &e);
+                }
+            }
+        });
+        Ok(jid)
+    }
+}
+
+fn prune_hls_cache(root: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    let mut dirs: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() { continue; }
+        let mtime = fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        let sz: u64 = fs::read_dir(&p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        total += sz;
+        dirs.push((mtime, sz, p));
+    }
+    if total <= max_bytes { return; }
+    dirs.sort_by_key(|d| d.0);
+    for (_, sz, p) in dirs {
+        if total <= max_bytes { break; }
+        if fs::remove_dir_all(&p).is_ok() {
+            total = total.saturating_sub(sz);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srt_converts_cleanly_to_webvtt() {
+        let srt = "\u{feff}1\r\n00:00:01,500 --> 00:00:04,200\r\nHello world\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,050\r\nSecond line";
+        let vtt = srt_to_vtt(srt);
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:01.500 --> 00:00:04.200"));
+        assert!(vtt.contains("Hello world"));
+        assert!(!vtt.contains(','));
+    }
+
+    #[test]
+    fn media_path_parser_handles_movie_series_music() {
+        let m = parse_media_path("/Movies/Inception.2010.1080p.BluRay.mkv", "Inception.2010.1080p.BluRay.mkv");
+        assert_eq!(m.kind, "movie");
+        assert_eq!(m.title, "Inception");
+        assert_eq!(m.year, Some(2010));
+
+        let ep = parse_media_path("/Series/Dark/Season 01/Dark.S01E03.Past.and.Present.mp4", "Dark.S01E03.Past.and.Present.mp4");
+        assert_eq!(ep.kind, "episode");
+        assert_eq!(ep.show_title.as_deref(), Some("Dark"));
+        assert_eq!(ep.season_num, Some(1));
+        assert_eq!(ep.episode_num, Some(3));
+
+        let tr = parse_media_path("/Music/Daft Punk/Discovery/01 - One More Time.flac", "01 - One More Time.flac");
+        assert_eq!(tr.kind, "track");
+        assert_eq!(tr.artist.as_deref(), Some("Daft Punk"));
+        assert_eq!(tr.album.as_deref(), Some("Discovery"));
+        assert_eq!(tr.track_num, Some(1));
+        assert_eq!(tr.title, "One More Time");
+    }
+}

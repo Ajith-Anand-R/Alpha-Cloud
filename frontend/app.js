@@ -1,0 +1,4009 @@
+'use strict';
+
+// ============================================================================
+// Alpha Cloud — Quiet Precision PWA Client (v3)
+// Real-time SSE sync • Zero external deps • Full API compatibility
+// ============================================================================
+
+const STORAGE_KEYS = {
+  deviceId: 'alpha_cloud_device_id',
+  theme: 'alpha_cloud_theme',
+  prefs: 'alpha_cloud_prefs',
+  syncSeq: 'alpha_cloud_sync_seq',
+  overviewCache: 'alpha_cloud_overview_cache',
+};
+
+const DEFAULT_PREFS = {
+  theme: 'dark',
+  drive_view: 'grid',
+  photo_density: 'comfortable',
+  sidebar_collapsed: false,
+  auto_sync_toasts: true,
+  compact_numbers: false,
+};
+
+let csrfToken = '';
+let currentUser = null;
+let needsSetup = false;
+let currentTab = 'overview';
+let currentPath = '/';
+let currentDriveMode = 'browse'; // 'browse' | 'recent' | 'favorites' | 'trash' | 'search'
+let currentDriveItems = [];
+let currentPhotoItems = [];
+let currentAlbums = [];
+let currentSelectedAlbum = '';
+let currentCamId = '';
+let lastCamStatus = null;
+let lastOverviewData = null;
+let devicesList = [];
+let recentEvents = [];
+let auditLogsCache = [];
+let activeLogAppId = null;
+let activeLogAppName = '';
+let prefs = { ...DEFAULT_PREFS };
+let syncSeq = Number(localStorage.getItem(STORAGE_KEYS.syncSeq) || '0') || 0;
+let syncState = 'connecting'; // 'live' | 'syncing' | 'offline'
+let sseSource = null;
+let sseRetryMs = 1500;
+let sseRetryTimer = null;
+let overviewTimer = null;
+let cctvTimer = null;
+let refreshDebounce = {};
+let cmdSelectedIdx = 0;
+let cmdFiltered = [];
+let lightboxIndex = -1;
+let lightboxSource = [];
+let uploadQueue = [];
+let uploadRunning = false;
+let lastFocusedEl = null;
+
+const deviceId = getOrCreateDeviceId();
+const localTabChannel = ('BroadcastChannel' in window) ? new BroadcastChannel('alpha-cloud-sync') : null;
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/static/sw.js').catch(() => {});
+}
+
+// ============================================================================
+// UTILITIES & ICONS
+// ============================================================================
+
+function getOrCreateDeviceId() {
+  let id = localStorage.getItem(STORAGE_KEYS.deviceId);
+  if (!id) {
+    const rand = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID().slice(0, 12)
+      : Math.random().toString(36).slice(2, 14);
+    const kind = /mobi|android|iphone|ipad/i.test(navigator.userAgent) ? 'mob' : 'desk';
+    id = `ac-${kind}-${rand}`;
+    localStorage.setItem(STORAGE_KEYS.deviceId, id);
+  }
+  return id;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function fmtBytes(b) {
+  if (b == null || Number.isNaN(Number(b))) return '--';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let n = Number(b), i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i === 0 ? 0 : (n >= 100 ? 0 : 1))} ${units[i]}`;
+}
+
+function fmtUptime(s) {
+  if (s == null) return '--';
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function fmtRelTime(ts) {
+  if (!ts) return 'never';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts));
+  if (diff < 10) return 'just now';
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function fmtDayHeading(dayStr) {
+  const today = new Date();
+  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  if (dayStr === fmt(today)) return 'Today';
+  const y = new Date(today.getTime() - 86400000);
+  if (dayStr === fmt(y)) return 'Yesterday';
+  const parsed = new Date(`${dayStr}T12:00:00`);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+  }
+  return dayStr;
+}
+
+function friendlyInterfaceName(raw) {
+  const lower = String(raw || '').toLowerCase();
+  if (lower.includes('tun') || lower.includes('tailscale') || /\b100\.\d+\./.test(lower)) return 'Tailscale VPN';
+  if (lower.includes('wlan') || lower.includes('wifi') || lower.includes('wl')) return 'Local Wi-Fi';
+  if (lower.includes('eth') || lower.includes('en')) return 'Ethernet LAN';
+  if (lower.includes('usb') || lower.includes('rndis')) return 'USB Network';
+  if (lower.includes('lo')) return 'Localhost';
+  return 'Network Interface';
+}
+
+function iconSvg(kind, cls = 'ic') {
+  const paths = {
+    folder: '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>',
+    image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/>',
+    video: '<path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/>',
+    audio: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+    pdf: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15h6"/>',
+    code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
+    archive: '<rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/>',
+    file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+    desktop: '<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>',
+    mobile: '<rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>',
+    tablet: '<rect x="4" y="2" width="16" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
+    edit: '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
+    shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+    check: '<polyline points="20 6 9 17 4 12"/>',
+    trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/>',
+    restore: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+    sync: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
+    server: '<rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>',
+    wifi: '<path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>',
+    copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-14.07 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2m-15.66 6.36 1.41-1.41m11.32-11.32 1.41-1.41"/>',
+    moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+    lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+    app: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 8 4 4-4 4"/><line x1="12" y1="16" x2="18" y2="16"/>',
+    play: '<polygon points="5 3 19 12 5 21 5 3"/>',
+    more: '<circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/>',
+    settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>',
+    alert: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
+    eye: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/>',
+  };
+  return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${paths[kind] || paths.file}</svg>`;
+}
+
+function fileCategory(mime, name) {
+  const m = (mime || '').toLowerCase();
+  const ext = (name || '').split('.').pop().toLowerCase();
+  if (m.startsWith('image/')) return 'image';
+  if (m.startsWith('video/')) return 'video';
+  if (m.startsWith('audio/')) return 'audio';
+  if (m === 'application/pdf' || ext === 'pdf') return 'pdf';
+  if (['zip', 'tar', 'gz', '7z', 'rar', 'xz'].includes(ext)) return 'archive';
+  if (m.startsWith('text/') || ['js', 'ts', 'py', 'json', 'yaml', 'yml', 'html', 'css', 'md', 'sh', 'sql', 'xml', 'toml', 'ini', 'log', 'rs'].includes(ext)) return 'code';
+  return 'file';
+}
+
+function fileIconColor(cat, isDir) {
+  if (isDir) return { bg: 'var(--brand-soft)', fg: 'var(--brand-bright)' };
+  const map = {
+    image: { bg: 'var(--ok-soft)', fg: 'var(--ok-text)' },
+    video: { bg: 'var(--purple-soft)', fg: 'var(--purple)' },
+    audio: { bg: 'var(--danger-soft)', fg: 'var(--danger-text)' },
+    pdf: { bg: 'var(--danger-soft)', fg: 'var(--danger-text)' },
+    code: { bg: 'var(--info-soft)', fg: 'var(--info)' },
+    archive: { bg: 'var(--warn-soft)', fg: 'var(--warn-text)' },
+    file: { bg: 'var(--surface-hover)', fg: 'var(--text-sec)' },
+  };
+  return map[cat] || map.file;
+}
+
+function setBar(wrapId, fillId, pct, thresholds = { warn: 75, danger: 90 }) {
+  const wrap = document.getElementById(wrapId);
+  const fill = document.getElementById(fillId);
+  if (!fill) return;
+  const clamped = pct == null ? 0 : Math.max(0, Math.min(100, Number(pct)));
+  fill.style.width = `${clamped}%`;
+  if (wrap) {
+    wrap.classList.remove('ok', 'warn', 'danger');
+    if (wrapId === 'ovBatBarWrap') {
+      wrap.classList.add(clamped < 20 ? 'danger' : clamped < 40 ? 'warn' : 'ok');
+    } else {
+      wrap.classList.add(clamped >= thresholds.danger ? 'danger' : clamped >= thresholds.warn ? 'warn' : 'ok');
+    }
+  }
+}
+
+function skeletonRowsHtml(count = 3, pad = false) {
+  return Array.from({ length: count }, () => `
+    <div class="skeleton-row" style="${pad ? 'padding:12px 20px;' : ''}">
+      <div class="skeleton skeleton-circle"></div>
+      <div class="grow stack-sm">
+        <div class="skeleton" style="width:${42 + Math.floor(Math.random() * 28)}%;height:13px;"></div>
+        <div class="skeleton" style="width:${25 + Math.floor(Math.random() * 20)}%;height:10px;"></div>
+      </div>
+    </div>`).join('');
+}
+
+function copyText(text, msg = 'Copied to clipboard') {
+  if (!text) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(msg, 'ok')).catch(() => fallbackCopy(text, msg));
+  } else {
+    fallbackCopy(text, msg);
+  }
+}
+
+function fallbackCopy(text, msg) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  ta.remove();
+  toast(msg, 'ok');
+}
+
+function toggleSearchClear(inputId, btnId) {
+  const inp = document.getElementById(inputId);
+  const btn = document.getElementById(btnId);
+  if (inp && btn) btn.classList.toggle('hidden', !inp.value);
+}
+
+function clearFileSearch() {
+  const inp = document.getElementById('fileSearchIn');
+  if (inp) inp.value = '';
+  toggleSearchClear('fileSearchIn', 'fileSearchClear');
+  browsePath(currentPath);
+}
+
+function clearPhotoSearch() {
+  const inp = document.getElementById('photoSearchIn');
+  if (inp) inp.value = '';
+  toggleSearchClear('photoSearchIn', 'photoSearchClear');
+  loadPhotos();
+}
+
+function debounceRefresh(key, fn, delay = 220) {
+  clearTimeout(refreshDebounce[key]);
+  refreshDebounce[key] = setTimeout(fn, delay);
+}
+
+function updateOfflineBanner() {
+  const banner = document.getElementById('offlineBanner');
+  if (banner) banner.classList.toggle('hidden', navigator.onLine);
+}
+
+// ============================================================================
+// TOASTS & ACCESSIBLE MODALS / SHEETS
+// ============================================================================
+
+function toast(message, kind = 'ok', duration = 3000) {
+  const stack = document.getElementById('toastStack');
+  if (!stack) return;
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  const ic = kind === 'danger' ? 'alert' : kind === 'sync' ? 'sync' : kind === 'warn' ? 'shield' : 'check';
+  el.innerHTML = `${iconSvg(ic, 'ic ic-sm')}<span>${esc(message)}</span>`;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transform = 'translateY(8px)';
+    el.style.transition = 'opacity 0.18s ease, transform 0.18s ease';
+    setTimeout(() => el.remove(), 200);
+  }, duration);
+}
+
+let genericModalResolve = null;
+
+function rememberFocus() {
+  lastFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+}
+
+function restoreFocus() {
+  if (lastFocusedEl && document.contains(lastFocusedEl)) {
+    try { lastFocusedEl.focus(); } catch (_) {}
+  }
+  lastFocusedEl = null;
+}
+
+// ============================================================================
+// MOBILE BACK BUTTON & BROWSER HISTORY MANAGER
+// ============================================================================
+
+const overlayStack = [];
+let isHandlingPopState = false;
+let ignoreNextPopCount = 0;
+let pendingCloseBack = false;
+let historyReady = false;
+
+function currentNavState(overlay = null) {
+  const st = {
+    ac: 1,
+    tab: currentTab || 'overview',
+    driveMode: currentDriveMode || 'browse',
+    drivePath: currentPath || '/',
+  };
+  if (overlay) st.overlay = overlay;
+  return st;
+}
+
+function navHashFor(st) {
+  if (st.tab === 'files' && st.driveMode === 'browse' && st.drivePath && st.drivePath !== '/') {
+    return `#files:${encodeURIComponent(st.drivePath)}`;
+  }
+  return `#${st.tab}`;
+}
+
+function pushNavHistory(replace = false) {
+  if (!historyReady || isHandlingPopState || !window.history || !window.history.pushState) return;
+  const st = currentNavState();
+  const hash = navHashFor(st);
+  if (pendingCloseBack) {
+    pendingCloseBack = false;
+    window.history.replaceState(st, '', hash);
+    return;
+  }
+  const cur = window.history.state;
+  if (!replace && cur && cur.ac && !cur.overlay && cur.tab === st.tab && cur.driveMode === st.driveMode && cur.drivePath === st.drivePath) {
+    return;
+  }
+  if (replace) window.history.replaceState(st, '', hash);
+  else window.history.pushState(st, '', hash);
+}
+
+function notifyOverlayOpen(id) {
+  if (!historyReady || !window.history || !window.history.pushState) {
+    if (!overlayStack.includes(id)) overlayStack.push(id);
+    return;
+  }
+  if (overlayStack.includes(id)) return;
+  overlayStack.push(id);
+  const st = currentNavState(id);
+  if (pendingCloseBack) {
+    pendingCloseBack = false;
+    window.history.replaceState(st, '', window.location.hash || navHashFor(st));
+  } else {
+    window.history.pushState(st, '', window.location.hash || navHashFor(st));
+  }
+}
+
+function notifyOverlayClose(id) {
+  const idx = overlayStack.lastIndexOf(id);
+  if (idx >= 0) overlayStack.splice(idx, 1);
+  if (isHandlingPopState || !historyReady || !window.history || !window.history.back) return;
+  if (window.history.state && window.history.state.overlay === id) {
+    pendingCloseBack = true;
+    queueMicrotask(() => {
+      if (!pendingCloseBack) return;
+      pendingCloseBack = false;
+      if (window.history.state && window.history.state.overlay === id) {
+        ignoreNextPopCount++;
+        window.history.back();
+      }
+    });
+  }
+}
+
+function closeOverlayById(id) {
+  if (id === 'cmdPalette') closeCmdPalette();
+  else if (id === 'syncDrawer') closeSyncDrawer();
+  else if (id === 'previewModal') closePreview();
+  else if (id === 'registerAppModal') closeModal('registerAppModal');
+  else if (id === 'genericModal') closeGenericModal(null);
+  else if (id === 'videoPlayerModal') closeVideoPlayer();
+  else if (id === 'sidebar') closeSidebar();
+}
+
+function getFallbackOpenOverlay() {
+  if (!document.getElementById('cmdBackdrop').classList.contains('hidden')) return 'cmdPalette';
+  if (!document.getElementById('syncDrawerBackdrop').classList.contains('hidden')) return 'syncDrawer';
+  if (!document.getElementById('previewModal').classList.contains('hidden')) return 'previewModal';
+  if (!document.getElementById('registerAppModal').classList.contains('hidden')) return 'registerAppModal';
+  if (!document.getElementById('genericModal').classList.contains('hidden')) return 'genericModal';
+  if (!document.getElementById('videoPlayerModal').classList.contains('hidden')) return 'videoPlayerModal';
+  if (document.getElementById('sidebar').classList.contains('open')) return 'sidebar';
+  return null;
+}
+
+window.addEventListener('popstate', (e) => {
+  if (ignoreNextPopCount > 0) {
+    ignoreNextPopCount--;
+    return;
+  }
+  if (!currentUser) return;
+  pendingCloseBack = false;
+  isHandlingPopState = true;
+  try {
+    const topId = overlayStack.length ? overlayStack[overlayStack.length - 1] : getFallbackOpenOverlay();
+    if (topId) {
+      closeOverlayById(topId);
+      return;
+    }
+    const st = e.state;
+    if (st && st.ac && TAB_TITLES[st.tab]) {
+      const needTab = st.tab !== currentTab;
+      if (st.tab === 'files') {
+        currentDriveMode = st.driveMode || 'browse';
+        currentPath = st.drivePath || '/';
+        if (needTab) {
+          switchTab('files', { fromHistory: true });
+        } else if (currentDriveMode === 'recent') {
+          loadRecentFiles({ fromHistory: true });
+        } else if (currentDriveMode === 'favorites') {
+          loadFavFiles({ fromHistory: true });
+        } else if (currentDriveMode === 'trash') {
+          loadTrashFiles({ fromHistory: true });
+        } else {
+          browsePath(currentPath, { fromHistory: true });
+        }
+      } else if (needTab) {
+        switchTab(st.tab, { fromHistory: true });
+      }
+      return;
+    }
+    if (currentTab !== 'overview') {
+      switchTab('overview', { fromHistory: true });
+    }
+  } finally {
+    isHandlingPopState = false;
+  }
+});
+
+function closeGenericModal(result = null) {
+  document.getElementById('genericModal').classList.add('hidden');
+  document.getElementById('genericModalBody').innerHTML = '';
+  notifyOverlayClose('genericModal');
+  if (genericModalResolve) {
+    const res = genericModalResolve;
+    genericModalResolve = null;
+    res(result);
+  }
+  restoreFocus();
+}
+
+function openFormModal({ title, fields = [], submitText = 'Confirm', note = '', danger = false }) {
+  rememberFocus();
+  return new Promise((resolve) => {
+    genericModalResolve = resolve;
+    document.getElementById('genericModalTitle').textContent = title;
+    const body = document.getElementById('genericModalBody');
+    const noteHtml = note ? `<div class="muted" style="font-size:13.5px;line-height:1.5;">${esc(note)}</div>` : '';
+    const fieldsHtml = fields.map((f) => {
+      if (f.type === 'checkbox') {
+        return `<label class="row" style="cursor:pointer;font-size:13.5px;">
+          <input type="checkbox" data-field="${esc(f.name)}" ${f.value ? 'checked' : ''} style="width:18px;height:18px;min-height:18px;accent-color:var(--brand);" />
+          <span>${esc(f.label)}</span>
+        </label>`;
+      }
+      if (f.type === 'select') {
+        return `<div class="auth-field">
+          <label>${esc(f.label)}</label>
+          <select class="full" data-field="${esc(f.name)}">${f.options.map((o) => `<option value="${esc(o.value)}" ${String(o.value) === String(f.value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select>
+        </div>`;
+      }
+      return `<div class="auth-field">
+        <label>${esc(f.label)}</label>
+        <input class="full ${f.mono ? 'mono' : ''}" type="${esc(f.type || 'text')}" data-field="${esc(f.name)}" value="${esc(f.value ?? '')}" placeholder="${esc(f.placeholder || '')}" ${f.required ? 'required' : ''} />
+      </div>`;
+    }).join('');
+    body.innerHTML = `<form id="gmForm" class="stack">${noteHtml}${fieldsHtml}
+      <div class="row" style="justify-content:flex-end;margin-top:6px;">
+        <button type="button" onclick="closeGenericModal(null)">Cancel</button>
+        <button type="submit" class="${danger ? 'danger' : 'primary'}">${esc(submitText)}</button>
+      </div></form>`;
+    document.getElementById('genericModal').classList.remove('hidden');
+    notifyOverlayOpen('genericModal');
+    const first = body.querySelector('input, select');
+    if (first) setTimeout(() => first.focus(), 40);
+    body.querySelector('#gmForm').onsubmit = (e) => {
+      e.preventDefault();
+      const out = {};
+      body.querySelectorAll('[data-field]').forEach((el) => {
+        out[el.dataset.field] = el.type === 'checkbox' ? el.checked : el.value;
+      });
+      closeGenericModal(out);
+    };
+  });
+}
+
+async function confirmModal({ title, message, confirmText = 'Confirm', danger = false }) {
+  const res = await openFormModal({ title, note: message, submitText: confirmText, danger, fields: [] });
+  return res !== null;
+}
+
+function infoModal({ title, html }) {
+  rememberFocus();
+  genericModalResolve = null;
+  document.getElementById('genericModalTitle').textContent = title;
+  document.getElementById('genericModalBody').innerHTML = `${html}<div class="row" style="justify-content:flex-end;margin-top:8px;"><button type="button" class="primary" onclick="closeGenericModal(null)">Done</button></div>`;
+  document.getElementById('genericModal').classList.remove('hidden');
+  notifyOverlayOpen('genericModal');
+}
+
+function openModal(id) {
+  rememberFocus();
+  const el = document.getElementById(id);
+  el.classList.remove('hidden');
+  notifyOverlayOpen(id);
+  const first = el.querySelector('input, select, button');
+  if (first) setTimeout(() => first.focus(), 40);
+}
+function closeModal(id) {
+  document.getElementById(id).classList.add('hidden');
+  notifyOverlayClose(id);
+  restoreFocus();
+}
+
+// ============================================================================
+// API CLIENT
+// ============================================================================
+
+async function api(url, opts = {}) {
+  const headers = Object.assign({ 'X-Device-Id': deviceId }, opts.headers || {});
+  if (csrfToken && opts.method && opts.method !== 'GET') {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
+  const res = await fetch(url, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
+  if (res.status === 401 && !url.startsWith('/api/auth/')) {
+    disconnectSyncStream();
+    showAuthView();
+    throw new Error('Unauthorized');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+// ============================================================================
+// THEME & SYNCED PREFERENCES
+// ============================================================================
+
+const systemDarkMq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+if (systemDarkMq) {
+  systemDarkMq.addEventListener('change', () => {
+    if (prefs.theme === 'system') applyTheme('system');
+  });
+}
+
+function applyTheme(mode) {
+  const resolved = mode === 'system'
+    ? (systemDarkMq && systemDarkMq.matches ? 'dark' : 'light')
+    : (mode === 'light' ? 'light' : 'dark');
+  document.documentElement.setAttribute('data-theme', resolved);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#090d14' : '#f5f7fa');
+  localStorage.setItem(STORAGE_KEYS.theme, mode);
+  const lbl = mode.charAt(0).toUpperCase() + mode.slice(1);
+
+  const btnLbl = document.getElementById('themeBtnLabel');
+  const authLbl = document.getElementById('authThemeLabel');
+  const icon = document.getElementById('themeIcon');
+  const sel = document.getElementById('prefThemeSel');
+  if (btnLbl) btnLbl.textContent = lbl;
+  if (authLbl) authLbl.textContent = lbl;
+  if (sel) sel.value = mode;
+  if (icon) {
+    icon.innerHTML = resolved === 'light'
+      ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-14.07 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2m-15.66 6.36 1.41-1.41m11.32-11.32 1.41-1.41"/>'
+      : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+  }
+  document.querySelectorAll('[data-theme-opt]').forEach((b) => {
+    const active = b.dataset.themeOpt === mode;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-checked', String(active));
+  });
+}
+
+function applyPrefs(newPrefs, saveLocal = true) {
+  prefs = Object.assign({}, DEFAULT_PREFS, prefs, newPrefs || {});
+  if (saveLocal) localStorage.setItem(STORAGE_KEYS.prefs, JSON.stringify(prefs));
+
+  applyTheme(prefs.theme);
+
+  const sidebar = document.getElementById('sidebar');
+  const collapseBtn = document.getElementById('sidebarCollapseBtn');
+  if (sidebar && window.innerWidth > 860) {
+    const collapsed = !!prefs.sidebar_collapsed;
+    sidebar.classList.toggle('collapsed', collapsed);
+    if (collapseBtn) {
+      collapseBtn.setAttribute('aria-expanded', String(!collapsed));
+      collapseBtn.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+      collapseBtn.setAttribute('data-tooltip', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+      collapseBtn.title = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+    }
+  }
+
+  const gridBtn = document.getElementById('driveViewGridBtn');
+  const listBtn = document.getElementById('driveViewListBtn');
+  if (gridBtn && listBtn) {
+    gridBtn.classList.toggle('active', prefs.drive_view !== 'list');
+    listBtn.classList.toggle('active', prefs.drive_view === 'list');
+  }
+  const gWrap = document.getElementById('filesGridView');
+  const lWrap = document.getElementById('filesListView');
+  if (gWrap && lWrap) {
+    gWrap.classList.toggle('hidden', prefs.drive_view === 'list');
+    lWrap.classList.toggle('hidden', prefs.drive_view !== 'list');
+  }
+
+  document.querySelectorAll('[data-density]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.density === prefs.photo_density);
+  });
+  document.querySelectorAll('.photo-grid').forEach((g) => {
+    g.classList.remove('compact', 'spacious');
+    if (prefs.photo_density === 'compact') g.classList.add('compact');
+    if (prefs.photo_density === 'spacious') g.classList.add('spacious');
+  });
+
+  // Sync Settings & Drawer controls
+  const autoT = document.getElementById('prefAutoToasts');
+  const stAutoT = document.getElementById('settingsToastsChk');
+  const stDrive = document.getElementById('settingsDriveViewSel');
+  const stDens = document.getElementById('settingsPhotoDensSel');
+  const stCol = document.getElementById('settingsCollapseChk');
+  if (autoT) autoT.checked = !!prefs.auto_sync_toasts;
+  if (stAutoT) stAutoT.checked = !!prefs.auto_sync_toasts;
+  if (stDrive) stDrive.value = prefs.drive_view || 'grid';
+  if (stDens) stDens.value = prefs.photo_density || 'comfortable';
+  if (stCol) stCol.checked = !!prefs.sidebar_collapsed;
+}
+
+async function savePrefs(partial) {
+  applyPrefs(partial, true);
+  if (localTabChannel) localTabChannel.postMessage({ type: 'prefs', prefs });
+  if (!currentUser) return;
+  try {
+    await api('/api/sync/preferences', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preferences: partial }),
+    });
+  } catch (_) {}
+}
+
+function cycleTheme() {
+  const order = ['dark', 'light', 'system'];
+  const next = order[(order.indexOf(prefs.theme) + 1) % order.length];
+  savePrefs({ theme: next });
+}
+
+function setDriveView(mode) {
+  savePrefs({ drive_view: mode });
+  renderFiles(currentDriveItems, currentDriveMode === 'trash');
+}
+
+function setPhotoDensity(mode) {
+  savePrefs({ photo_density: mode });
+}
+
+function toggleSidebarCollapse() {
+  savePrefs({ sidebar_collapsed: !prefs.sidebar_collapsed });
+}
+
+(function initLocalState() {
+  try {
+    const savedPrefs = JSON.parse(localStorage.getItem(STORAGE_KEYS.prefs) || '{}');
+    const savedTheme = localStorage.getItem(STORAGE_KEYS.theme);
+    if (savedTheme && !savedPrefs.theme) savedPrefs.theme = savedTheme;
+    applyPrefs(savedPrefs, false);
+  } catch (_) {
+    applyTheme('dark');
+  }
+  updateOfflineBanner();
+})();
+
+// ============================================================================
+// REAL-TIME CROSS-DEVICE SYNC ENGINE
+// ============================================================================
+
+function setSyncStatus(state, text) {
+  syncState = state;
+  const pill = document.getElementById('syncPill');
+  const txt = document.getElementById('syncPillText');
+  const sub = document.getElementById('sidebarSyncSub');
+  const devState = document.getElementById('devStreamStateKpi');
+  const onlineCnt = Math.max(1, devicesList.filter((d) => d.online).length);
+  if (pill) pill.className = `sync-pill ${state}`;
+  if (txt) txt.textContent = text;
+  if (sub) sub.textContent = state === 'live' ? `Live · ${onlineCnt} online` : (state === 'offline' ? 'Offline' : 'Syncing…');
+  if (devState) devState.textContent = state === 'live' ? 'Connected live' : (state === 'offline' ? 'Offline mode' : 'Reconnecting…');
+  updateOfflineBanner();
+}
+
+function flashSyncPill() {
+  const pill = document.getElementById('syncPill');
+  if (!pill) return;
+  pill.classList.add('flash');
+  setTimeout(() => pill.classList.remove('flash'), 400);
+}
+
+function recordSeq(seq) {
+  const n = Number(seq || 0);
+  if (n > syncSeq) {
+    syncSeq = n;
+    localStorage.setItem(STORAGE_KEYS.syncSeq, String(syncSeq));
+  }
+  const feedSeq = document.getElementById('ovFeedSeq');
+  const drawerMeta = document.getElementById('drawerStreamMeta');
+  const devSeq = document.getElementById('devSeqKpi');
+  const stSeq = document.getElementById('settingsSyncMeta');
+  if (feedSeq) feedSeq.textContent = `#${syncSeq}`;
+  if (drawerMeta) drawerMeta.textContent = `SSE ${syncState.toUpperCase()} · seq #${syncSeq}`;
+  if (devSeq) devSeq.textContent = `#${syncSeq}`;
+  if (stSeq) stSeq.textContent = `${syncState.toUpperCase()} · seq #${syncSeq}`;
+}
+
+function connectSyncStream() {
+  disconnectSyncStream();
+  if (!currentUser || !('EventSource' in window)) return;
+  setSyncStatus('syncing', 'Syncing');
+  const url = `/api/sync/stream?device_id=${encodeURIComponent(deviceId)}&since=${syncSeq}&tab=${encodeURIComponent(currentTab)}`;
+  const es = new EventSource(url, { withCredentials: true });
+  sseSource = es;
+
+  const eventTypes = [
+    'connected', 'heartbeat', 'devices_updated', 'device_revoked',
+    'preferences_updated', 'file_uploaded', 'file_updated', 'file_deleted',
+    'folder_created', 'share_created', 'storage_scanned', 'album_updated',
+    'cctv_updated', 'cctv_synced', 'apps_updated', 'admin_updated',
+    'media_updated', 'vault_updated', 'job_updated',
+  ];
+  eventTypes.forEach((t) => es.addEventListener(t, (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      handleSyncEvent(evt, false);
+    } catch (_) {}
+  }));
+
+  es.onopen = () => {
+    sseRetryMs = 1500;
+    const onlineCnt = Math.max(1, devicesList.filter((d) => d.online).length);
+    setSyncStatus('live', `${onlineCnt} online`);
+  };
+
+  es.onerror = () => {
+    if (!currentUser) return;
+    setSyncStatus(navigator.onLine ? 'syncing' : 'offline', navigator.onLine ? 'Reconnecting' : 'Offline');
+    es.close();
+    sseSource = null;
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = setTimeout(connectSyncStream, sseRetryMs);
+    sseRetryMs = Math.min(12000, Math.round(sseRetryMs * 1.6));
+  };
+}
+
+function disconnectSyncStream() {
+  clearTimeout(sseRetryTimer);
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+}
+
+async function catchUpSync() {
+  if (!currentUser) return;
+  try {
+    const d = await api(`/api/sync/changes?since=${syncSeq}&limit=80`);
+    if (Array.isArray(d.events)) {
+      for (const evt of d.events) handleSyncEvent(evt, true);
+    }
+    if (d.seq) recordSeq(d.seq);
+    loadDevices();
+  } catch (_) {}
+}
+
+async function forceResync() {
+  setSyncStatus('syncing', 'Syncing');
+  await Promise.allSettled([catchUpSync(), loadOverview(), loadDevices()]);
+  if (currentTab === 'files') refreshCurrentDriveView();
+  if (currentTab === 'photos') { loadAlbums(); loadPhotos(); }
+  if (currentTab === 'apps') loadApps();
+  if (currentTab === 'storage') loadStorage();
+  if (currentTab === 'security') loadSecurity();
+  const onlineCnt = Math.max(1, devicesList.filter((d) => d.online).length);
+  setSyncStatus('live', `${onlineCnt} online`);
+  flashSyncPill();
+  toast('Synced with Alpha Cloud', 'sync', 2000);
+}
+
+function describeEvent(evt) {
+  const p = evt.payload || {};
+  const who = evt.actor || 'Device';
+  switch (evt.type) {
+    case 'file_uploaded': return `${who} uploaded ${p.name || 'a file'}`;
+    case 'folder_created': return `${who} created folder ${p.path || ''}`;
+    case 'file_updated':
+      if (p.action === 'favorite') return `${who} ${p.favorite ? 'starred' : 'unstarred'} ${p.name || 'a file'}`;
+      if (p.action === 'trash') return `${who} moved ${p.name || 'a file'} to trash`;
+      if (p.action === 'restore') return `${who} restored ${p.name || 'a file'}`;
+      return `${who} updated ${p.name || 'a file'}`;
+    case 'file_deleted': return `${who} permanently deleted a file`;
+    case 'share_created': return `${who} shared ${p.name || 'a file'}`;
+    case 'storage_scanned': return `${who} scanned storage (+${p.added || 0} files)`;
+    case 'album_updated': return `${who} updated album ${p.name || ''}`;
+    case 'cctv_synced': return `${who} synced ${p.synced || 0} camera clips`;
+    case 'cctv_updated': return `${who} updated camera settings`;
+    case 'apps_updated': return `${who} ${p.action || 'updated'} app ${p.name || p.id || ''}`;
+    case 'admin_updated': return `${who} added user ${p.username || ''}`;
+    case 'preferences_updated': return `${who} synced preferences`;
+    case 'devices_updated': return p.device_name ? `${p.device_name} ${p.online === false ? 'went offline' : 'connected'}` : `${who} device activity`;
+    default: return evt.type;
+  }
+}
+
+// Group consecutive identical activity messages (fixes repeated "Alpha synced preferences" noise!)
+function groupEvents(list) {
+  const grouped = [];
+  for (const ev of list) {
+    const label = describeEvent(ev);
+    const prev = grouped[grouped.length - 1];
+    if (prev && prev.label === label) {
+      prev.count++;
+    } else {
+      grouped.push({ ...ev, label, count: 1 });
+    }
+  }
+  return grouped;
+}
+
+function handleSyncEvent(evt, isCatchup) {
+  if (!evt || !evt.type) return;
+  if (evt.seq) recordSeq(evt.seq);
+  const fromSelf = evt.source_device_id && evt.source_device_id === deviceId;
+
+  if (evt.type === 'connected' || evt.type === 'heartbeat') {
+    const cnt = Math.max(1, (evt.payload && evt.payload.online_devices) || 1);
+    setSyncStatus('live', `${cnt} online`);
+    if (evt.type === 'connected') loadDevices();
+    return;
+  }
+  if (evt.type === 'device_revoked') {
+    if (evt.payload && evt.payload.device_id === deviceId) {
+      toast('This device was signed out remotely', 'warn', 4500);
+      logout(true);
+      return;
+    }
+    loadDevices();
+    return;
+  }
+
+  if (evt.type !== 'devices_updated') {
+    recentEvents.unshift(evt);
+    if (recentEvents.length > 40) recentEvents.pop();
+    renderSyncFeed();
+  }
+
+  flashSyncPill();
+
+  if (!fromSelf && !isCatchup && evt.type === 'preferences_updated' && evt.payload && evt.payload.preferences) {
+    applyPrefs(evt.payload.preferences, true);
+  }
+
+  const scope = evt.scope;
+  if (scope === 'devices') {
+    debounceRefresh('devices', loadDevices, 180);
+  } else if (scope === 'files' || scope === 'storage') {
+    debounceRefresh('overview', loadOverview, 300);
+    if (currentTab === 'files' && !fromSelf) debounceRefresh('files', () => refreshCurrentDriveView(), 240);
+    if (currentTab === 'storage') debounceRefresh('storage', loadStorage, 300);
+    if (currentTab === 'photos' && (evt.payload?.is_media || scope === 'storage')) debounceRefresh('photos', () => { loadAlbums(); loadPhotos(); }, 350);
+  } else if (scope === 'photos') {
+    if (currentTab === 'photos') debounceRefresh('photos', () => { loadAlbums(); loadPhotos(); }, 250);
+  } else if (scope === 'cctv') {
+    if (currentTab === 'cctv') debounceRefresh('cctv', () => { loadCameras(); loadCamRecordings(); }, 250);
+  } else if (scope === 'apps') {
+    debounceRefresh('overview', loadOverview, 300);
+    if (currentTab === 'apps') debounceRefresh('apps', loadApps, 200);
+  } else if (scope === 'media') {
+    if (currentTab === 'media' && !fromSelf) debounceRefresh('media', loadMediaHome, 350);
+  } else if (scope === 'vault') {
+    if (currentTab === 'whatsapp') debounceRefresh('vault', loadWhatsappVault, 250);
+    debounceRefresh('overview', loadOverview, 400);
+  } else if (scope === 'jobs') {
+    if (currentTab === 'settings') debounceRefresh('jobs', loadJobsPanel, 250);
+  } else if (scope === 'admin') {
+    if (currentTab === 'security') debounceRefresh('security', loadSecurity, 250);
+  }
+
+  if (!fromSelf && !isCatchup && prefs.auto_sync_toasts && !['devices_updated', 'preferences_updated'].includes(evt.type)) {
+    toast(describeEvent(evt), 'sync', 2900);
+  }
+}
+
+if (localTabChannel) {
+  localTabChannel.onmessage = (e) => {
+    const msg = e.data || {};
+    if (msg.type === 'prefs' && msg.prefs) applyPrefs(msg.prefs, false);
+    if (msg.type === 'logout') {
+      disconnectSyncStream();
+      currentUser = null;
+      showAuthView();
+    }
+  };
+}
+
+window.addEventListener('online', () => {
+  updateOfflineBanner();
+  if (!currentUser) return;
+  toast('Back online — syncing changes', 'sync', 2200);
+  connectSyncStream();
+  catchUpSync();
+});
+
+window.addEventListener('offline', () => {
+  updateOfflineBanner();
+  setSyncStatus('offline', 'Offline');
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && currentUser) {
+    catchUpSync();
+    if (!sseSource || sseSource.readyState === 2) connectSyncStream();
+  }
+});
+
+// ============================================================================
+// AUTHENTICATION & BOOTSTRAP
+// ============================================================================
+
+function toggleAuthPassword() {
+  const inp = document.getElementById('authPass');
+  const btn = document.getElementById('authPwToggle');
+  const showing = inp.type === 'text';
+  inp.type = showing ? 'password' : 'text';
+  btn.setAttribute('aria-label', showing ? 'Show password' : 'Hide password');
+  btn.innerHTML = iconSvg(showing ? 'eye' : 'eyeOff', 'ic ic-sm');
+}
+
+function checkCapsLock(e) {
+  const hint = document.getElementById('capsLockHint');
+  if (hint && e && typeof e.getModifierState === 'function') {
+    hint.classList.toggle('hidden', !e.getModifierState('CapsLock'));
+  }
+}
+
+function showAuthView() {
+  clearInterval(overviewTimer);
+  clearInterval(cctvTimer);
+  disconnectSyncStream();
+  document.getElementById('appView').classList.add('hidden');
+  document.getElementById('authView').classList.remove('hidden');
+}
+
+async function boot() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(STORAGE_KEYS.overviewCache) || 'null');
+    if (cached) lastOverviewData = cached;
+  } catch (_) {}
+
+  try {
+    const h = await fetch('/api/health').then((r) => r.json());
+    needsSetup = !!h.needs_setup;
+    if (needsSetup) {
+      document.getElementById('authSubtitle').textContent = 'First-run setup — create your admin account';
+      document.getElementById('authSubmitBtn').innerHTML = '<span>Create Admin Account</span>';
+      document.getElementById('authPass').placeholder = 'Minimum 8 characters';
+      document.getElementById('authPass').autocomplete = 'new-password';
+    }
+    const me = await api('/api/auth/me');
+    csrfToken = me.csrf_token || '';
+    if (me.preferences) applyPrefs(me.preferences, true);
+    if (me.sync_seq) recordSeq(me.sync_seq);
+    enterDashboard(me);
+  } catch (_) {
+    showAuthView();
+  }
+}
+
+async function submitAuth() {
+  const u = document.getElementById('authUser').value.trim();
+  const p = document.getElementById('authPass').value;
+  const errEl = document.getElementById('authErr');
+  const btn = document.getElementById('authSubmitBtn');
+  if (!u || !p) {
+    errEl.textContent = 'Please enter both username and password.';
+    return;
+  }
+  if (needsSetup && p.length < 8) {
+    errEl.textContent = 'Password must be at least 8 characters.';
+    return;
+  }
+  errEl.textContent = '';
+  btn.disabled = true;
+  const origHtml = btn.innerHTML;
+  btn.innerHTML = `${iconSvg('sync', 'ic ic-sm spin')}<span>${needsSetup ? 'Creating…' : 'Signing in…'}</span>`;
+  try {
+    if (needsSetup) {
+      await api('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: u, password: p }),
+      });
+      needsSetup = false;
+      toast('Admin account created', 'ok');
+    }
+    const res = await api('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: u, password: p }),
+    });
+    csrfToken = res.csrf_token || '';
+    if (res.sync_seq) recordSeq(res.sync_seq);
+    enterDashboard(res.user);
+  } catch (e) {
+    errEl.textContent = e.message;
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = origHtml;
+  }
+}
+
+async function enterDashboard(user) {
+  currentUser = user;
+  document.getElementById('authView').classList.add('hidden');
+  document.getElementById('appView').classList.remove('hidden');
+
+  const initial = (user.username || 'A').charAt(0).toUpperCase();
+  document.getElementById('userBadge').textContent = user.username;
+  document.getElementById('userRole').textContent = user.role;
+  document.getElementById('userAvatar').textContent = initial;
+  document.getElementById('settingsAvatar').textContent = initial;
+  document.getElementById('settingsUserName').textContent = user.username;
+  document.getElementById('settingsUserRole').textContent = `${user.role} account`;
+  document.getElementById('settingsDevIdBtn').textContent = deviceId;
+  document.getElementById('heroGreeting').textContent = `Welcome back, ${user.username}`;
+
+  if (lastOverviewData) {
+    renderOverview(lastOverviewData);
+  } else {
+    document.getElementById('ovDevicesList').innerHTML = skeletonRowsHtml(3, true);
+    document.getElementById('ovSyncFeed').innerHTML = skeletonRowsHtml(3, true);
+  }
+
+  try {
+    const state = await api('/api/sync/state');
+    if (state.preferences) applyPrefs(state.preferences, true);
+    if (Array.isArray(state.devices)) {
+      devicesList = state.devices;
+      renderDevices();
+    }
+    if (Array.isArray(state.recent_events)) {
+      recentEvents = state.recent_events.slice().reverse().filter((e) => e.type !== 'devices_updated');
+      renderSyncFeed();
+    }
+    recordSeq(state.seq);
+  } catch (_) {}
+
+  connectSyncStream();
+  initUploadEngineOnce();
+  if (window.AlphaUpload) window.AlphaUpload.syncInterrupted();
+  let startTab = currentTab || 'overview';
+  const rawHash = (window.location.hash || '').replace(/^#/, '');
+  if (rawHash.startsWith('files:')) {
+    startTab = 'files';
+    try { currentPath = decodeURIComponent(rawHash.slice(6)) || '/'; } catch (_) {}
+  } else if (rawHash && TAB_TITLES[rawHash]) {
+    startTab = rawHash;
+  }
+  historyReady = true;
+  if (!window.history.state || !window.history.state.ac) {
+    currentTab = startTab;
+    pushNavHistory(true);
+  }
+  switchTab(startTab, { fromHistory: true });
+
+  if (overviewTimer) clearInterval(overviewTimer);
+  overviewTimer = setInterval(() => {
+    if (!document.hidden && currentUser) loadOverview();
+  }, 15000);
+}
+
+async function logout(silent = false) {
+  if (!silent) {
+    await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+  }
+  disconnectSyncStream();
+  if (localTabChannel) localTabChannel.postMessage({ type: 'logout' });
+  csrfToken = '';
+  currentUser = null;
+  overlayStack.length = 0;
+  pendingCloseBack = false;
+  historyReady = false;
+  document.getElementById('authPass').value = '';
+  showAuthView();
+}
+
+// ============================================================================
+// NAVIGATION
+// ============================================================================
+
+function toggleSidebar() {
+  const sb = document.getElementById('sidebar');
+  const bd = document.getElementById('sidebarBackdrop');
+  const open = sb.classList.toggle('open');
+  bd.classList.toggle('hidden', !open);
+  if (open) notifyOverlayOpen('sidebar');
+  else notifyOverlayClose('sidebar');
+}
+
+function closeSidebar() {
+  const sb = document.getElementById('sidebar');
+  const wasOpen = sb.classList.contains('open');
+  sb.classList.remove('open');
+  document.getElementById('sidebarBackdrop').classList.add('hidden');
+  if (wasOpen) notifyOverlayClose('sidebar');
+}
+
+const TAB_TITLES = {
+  overview: 'Overview',
+  media: 'Media',
+  files: 'Drive',
+  photos: 'Photos',
+  cctv: 'Live Cam',
+  whatsapp: 'WhatsApp Vault',
+  storage: 'Storage',
+  apps: 'Apps & Logs',
+  devices: 'Devices',
+  security: 'Security',
+  settings: 'Settings',
+};
+
+function switchTab(tab, opts = {}) {
+  // Backwards compatibility for old 'admin' links
+  if (tab === 'admin') tab = 'security';
+  const prevTab = currentTab;
+  currentTab = tab;
+  document.querySelectorAll('.tab-panel').forEach((el) => el.classList.add('hidden'));
+  const panel = document.getElementById(`tab-${tab}`);
+  if (panel) panel.classList.remove('hidden');
+
+  document.querySelectorAll('.nav-btn, .bnav-btn').forEach((b) => {
+    const active = b.dataset.tab === tab;
+    b.classList.toggle('active', active);
+    if (b.dataset.tab) b.setAttribute('aria-current', active ? 'page' : 'false');
+  });
+
+  document.getElementById('pageTitle').textContent = TAB_TITLES[tab] || tab;
+  closeSidebar();
+  if (!opts.fromHistory && (prevTab !== tab || pendingCloseBack)) {
+    pushNavHistory(false);
+  }
+
+  if (currentUser) {
+    api('/api/sync/devices/ping', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: deviceId, active_tab: tab, sync_cursor: syncSeq }),
+    }).catch(() => {});
+  }
+
+  if (tab === 'overview') { loadOverview(); loadDevices(); }
+  else if (tab === 'media') { loadMediaHome(); }
+  else if (tab === 'files') { loadVolumeSelect(); refreshCurrentDriveView({ fromHistory: true }); }
+  else if (tab === 'photos') { loadAlbums(); loadPhotos(); }
+  else if (tab === 'cctv') loadCameras();
+  else if (tab === 'whatsapp') { loadWhatsappVault(); }
+  else if (tab === 'storage') loadStorage();
+  else if (tab === 'apps') loadApps();
+  else if (tab === 'devices') { loadDevices(); renderSyncFeed(); }
+  else if (tab === 'security') loadSecurity();
+  else if (tab === 'settings') {
+    applyPrefs(prefs, false);
+    const me = devicesList.find((d) => d.device_id === deviceId);
+    const el = document.getElementById('settingsDeviceName');
+    if (el) el.textContent = me ? me.device_name : 'This Device';
+    loadJobsPanel();
+    loadTmdbSetting();
+  }
+}
+
+// ============================================================================
+// SYNC DRAWER & DEVICES
+// ============================================================================
+
+function openSyncDrawer() {
+  rememberFocus();
+  document.getElementById('syncDrawerBackdrop').classList.remove('hidden');
+  notifyOverlayOpen('syncDrawer');
+  loadDevices();
+}
+function closeSyncDrawer() {
+  document.getElementById('syncDrawerBackdrop').classList.add('hidden');
+  notifyOverlayClose('syncDrawer');
+  restoreFocus();
+}
+
+async function loadDevices() {
+  if (!currentUser) return;
+  try {
+    const d = await api('/api/sync/devices');
+    devicesList = d.devices || [];
+    renderDevices();
+    const onlineCnt = Math.max(1, d.online_count || devicesList.filter((x) => x.online).length);
+    if (syncState === 'live') setSyncStatus('live', `${onlineCnt} online`);
+  } catch (_) {}
+}
+
+function renderDevices() {
+  const onlineCnt = devicesList.filter((d) => d.online).length;
+  const totalCnt = devicesList.length;
+  const me = devicesList.find((d) => d.device_id === deviceId);
+  const myName = me ? me.device_name : 'This Device';
+
+  const devLabel = document.getElementById('thisDeviceLabel');
+  const stDevName = document.getElementById('settingsDeviceName');
+  if (devLabel) devLabel.textContent = myName;
+  if (stDevName) stDevName.textContent = myName;
+
+  const navCnt = document.getElementById('navDevCount');
+  if (navCnt) navCnt.textContent = String(onlineCnt || 1);
+
+  const ovDev = document.getElementById('ovDevices');
+  const ovSyncMeta = document.getElementById('ovSyncMeta');
+  const ovDevBar = document.getElementById('ovDevBar');
+  const ovDevDot = document.getElementById('ovDevDot');
+  if (ovDev) ovDev.textContent = `${onlineCnt} online`;
+  if (ovSyncMeta) ovSyncMeta.textContent = `${totalCnt} registered · seq #${syncSeq}`;
+  if (ovDevBar) ovDevBar.style.width = totalCnt ? `${Math.round((onlineCnt / totalCnt) * 100)}%` : '0%';
+  if (ovDevDot) ovDevDot.className = `status-dot ${onlineCnt > 0 ? 'online' : 'offline'}`;
+
+  const devOnlineKpi = document.getElementById('devOnlineKpi');
+  const devTotalKpi = document.getElementById('devTotalKpi');
+  if (devOnlineKpi) devOnlineKpi.textContent = String(onlineCnt);
+  if (devTotalKpi) devTotalKpi.textContent = String(totalCnt);
+
+  const dSub = document.getElementById('drawerSyncSubtitle');
+  if (dSub) dSub.textContent = `${onlineCnt} online · ${totalCnt} registered`;
+
+  const makeRow = (d, showNetBadge = true) => {
+    const isMe = d.device_id === deviceId;
+    const icon = d.device_type === 'mobile' ? 'mobile' : d.device_type === 'tablet' ? 'tablet' : 'desktop';
+    const netBadge = d.is_tailscale
+      ? '<span class="badge info">Tailscale</span>'
+      : (d.is_lan ? '<span class="badge ok">LAN</span>' : '');
+    return `<div class="list-item">
+      <div class="item-icon ${d.online ? 'ok' : ''}">${iconSvg(icon, 'ic ic-sm')}</div>
+      <div class="grow">
+        <div class="row-nowrap" style="gap:6px;">
+          <span class="status-dot ${d.online ? 'online' : 'offline'}" aria-hidden="true"></span>
+          <span class="item-title truncate">${esc(d.device_name)}</span>
+          ${isMe ? '<span class="badge brand">This device</span>' : ''}
+        </div>
+        <div class="item-meta truncate">
+          ${esc(d.browser)} · ${esc(d.os_name)} · ${d.online ? `Active now` : fmtRelTime(d.last_seen_at)}
+        </div>
+      </div>
+      <div class="row-nowrap shrink-0" style="gap:4px;">
+        ${showNetBadge ? netBadge : ''}
+        <button type="button" class="icon-btn sm ghost" onclick="renameDevice('${esc(d.device_id)}','${esc(d.device_name)}')" aria-label="Rename ${esc(d.device_name)}" title="Rename">${iconSvg('edit', 'ic ic-sm')}</button>
+        ${!isMe ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="revokeDevice('${esc(d.device_id)}','${esc(d.device_name)}')" aria-label="Sign out ${esc(d.device_name)}" title="Sign out remotely">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
+      </div>
+    </div>`;
+  };
+
+  const emptyHtml = `<div class="empty-state" style="padding:24px;"><span>No devices registered yet.</span></div>`;
+  const ovBox = document.getElementById('ovDevicesList');
+  const drBox = document.getElementById('drawerDevicesList');
+  const pgBox = document.getElementById('devicesPageList');
+  if (ovBox) ovBox.innerHTML = devicesList.slice(0, 4).map((d) => makeRow(d, false)).join('') || emptyHtml;
+  if (drBox) drBox.innerHTML = devicesList.map((d) => makeRow(d, true)).join('') || emptyHtml;
+  if (pgBox) pgBox.innerHTML = devicesList.map((d) => makeRow(d, true)).join('') || emptyHtml;
+}
+
+function renderSyncFeed() {
+  const grouped = groupEvents(recentEvents);
+  const emptyHtml = `<div class="empty-state" style="padding:28px 16px;"><span>Activity from your phones and computers will appear here live.</span></div>`;
+  const makeItems = (items) => items.map((ev) => {
+    const ic = ev.scope === 'files' ? 'folder' : ev.scope === 'photos' ? 'image' : ev.scope === 'cctv' ? 'video' : ev.scope === 'apps' ? 'app' : 'sync';
+    return `<div class="list-item">
+      <div class="item-icon">${iconSvg(ic, 'ic ic-sm')}</div>
+      <div class="grow truncate">
+        <span class="item-title" style="font-size:13px;font-weight:500;">${esc(ev.label)}</span>
+        ${ev.count > 1 ? ` <span class="badge" style="margin-left:4px;">×${ev.count}</span>` : ''}
+      </div>
+      <span class="muted tnum shrink-0" style="font-size:11.5px;">${fmtRelTime(ev.ts)}</span>
+    </div>`;
+  }).join('');
+
+  const ovBox = document.getElementById('ovSyncFeed');
+  if (ovBox) ovBox.innerHTML = grouped.length ? makeItems(grouped.slice(0, 5)) : emptyHtml;
+
+  const devBox = document.getElementById('devicesFeedList');
+  const devCnt = document.getElementById('devFeedCount');
+  const clrBtn = document.getElementById('clearFeedBtn');
+  if (devBox) devBox.innerHTML = grouped.length ? makeItems(grouped.slice(0, 20)) : emptyHtml;
+  if (devCnt) devCnt.textContent = `${recentEvents.length} event${recentEvents.length === 1 ? '' : 's'}`;
+  if (clrBtn) clrBtn.classList.toggle('hidden', !(currentUser && currentUser.role === 'admin' && recentEvents.length > 0));
+}
+
+async function clearSyncEvents() {
+  const ok = await confirmModal({
+    title: 'Clear Activity Feed?',
+    message: 'All recorded sync activity events will be removed permanently.',
+    confirmText: 'Clear Activity',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api('/api/sync/events', { method: 'DELETE' });
+    recentEvents = [];
+    renderSyncFeed();
+    toast('Activity feed cleared', 'ok');
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function renameCurrentDevice() {
+  const me = devicesList.find((d) => d.device_id === deviceId);
+  await renameDevice(deviceId, me ? me.device_name : 'My Device');
+}
+
+async function renameDevice(id, oldName) {
+  const res = await openFormModal({
+    title: 'Rename Device',
+    fields: [{ name: 'name', label: 'Device name', value: oldName, placeholder: 'e.g. Pixel Phone or Work Laptop', required: true }],
+    submitText: 'Save',
+  });
+  if (!res || !res.name.trim()) return;
+  try {
+    await api(`/api/sync/devices/${encodeURIComponent(id)}/rename`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_name: res.name.trim() }),
+    });
+    toast('Device renamed', 'ok');
+    loadDevices();
+  } catch (e) {
+    toast(e.message, 'danger');
+  }
+}
+
+async function revokeDevice(id, name) {
+  const ok = await confirmModal({
+    title: 'Sign Out Device?',
+    message: `"${name}" will be disconnected right away and must sign in again.`,
+    confirmText: 'Sign Out',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/sync/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast(`${name} signed out`, 'ok');
+    loadDevices();
+  } catch (e) {
+    toast(e.message, 'danger');
+  }
+}
+
+// ============================================================================
+// OVERVIEW
+// ============================================================================
+
+async function loadOverview() {
+  try {
+    const d = await api('/api/overview');
+    lastOverviewData = d;
+    localStorage.setItem(STORAGE_KEYS.overviewCache, JSON.stringify(d));
+    renderOverview(d);
+  } catch (_) {}
+}
+
+function renderOverview(d) {
+  if (!d) return;
+  const t = d.telemetry || {};
+  const s = d.storage || {};
+  const sv = d.services || {};
+  const sy = d.sync || {};
+  const mem = t.memory || {};
+  const bat = t.battery || {};
+  const net = t.network || {};
+
+  document.getElementById('heroMeta').textContent =
+    `${t.hostname || 'Alpha Cloud'} · Up ${fmtUptime(t.uptime_seconds)}${t.arch ? ` · ${t.arch}` : ''}`;
+
+  // Storage KPI
+  const storPct = s.total_bytes ? Math.round((s.used_bytes / s.total_bytes) * 100) : 0;
+  document.getElementById('ovStorage').textContent = `${fmtBytes(s.free_bytes)}`;
+  document.getElementById('ovStorPct').textContent = `${storPct}% used`;
+  document.getElementById('ovCounts').textContent = `${fmtBytes(s.used_bytes)} of ${fmtBytes(s.total_bytes)} · ${s.file_count || 0} files`;
+  setBar('ovStorBarWrap', 'ovStorBar', storPct, { warn: 75, danger: 90 });
+
+  // Memory & CPU KPI (clear separation instead of ambiguous "100% / 51%")
+  const memPct = mem.used_pct != null ? Math.round(mem.used_pct) : null;
+  document.getElementById('ovRamVal').textContent = memPct != null ? `${memPct}%` : '--';
+  document.getElementById('ovCpuBadge').textContent = t.cpu_pct != null ? `CPU ${Math.round(t.cpu_pct)}%` : 'CPU n/a';
+  document.getElementById('ovMemDetail').textContent = mem.total_mb
+    ? `${fmtBytes(mem.used_mb * 1048576)} of ${fmtBytes(mem.total_mb * 1048576)}`
+    : 'Live host memory';
+  setBar('ovRamBarWrap', 'ovRamBar', memPct ?? 0, { warn: 75, danger: 90 });
+
+  // Battery & Thermal KPI
+  document.getElementById('ovBattery').textContent = bat.percentage != null ? `${bat.percentage}%` : 'AC Power';
+  document.getElementById('ovTemp').textContent = bat.temperature_c != null
+    ? `${bat.temperature_c}°C · ${bat.status || t.thermal_state || 'normal'}`
+    : 'No battery sensor';
+  setBar('ovBatBarWrap', 'ovBatBar', bat.percentage ?? 100);
+
+  const tp = document.getElementById('thermalPill');
+  const thState = t.thermal_state || 'normal';
+  tp.textContent = thState.charAt(0).toUpperCase() + thState.slice(1);
+  tp.className = `badge ${thState === 'normal' ? 'ok' : (thState === 'warm' ? 'warn' : 'danger')}`;
+
+  // Expandable technical details
+  const techEl = document.getElementById('ovTechDetails');
+  if (techEl) {
+    techEl.innerHTML = [
+      `host: ${esc(t.hostname || '--')}`,
+      `arch: ${esc(t.arch || '--')}`,
+      `uptime: ${esc(fmtUptime(t.uptime_seconds))}`,
+      `photos: ${s.photo_count || 0} indexed`,
+      `seq: #${sy.seq ?? syncSeq}`,
+    ].map((line) => `<div>${line}</div>`).join('');
+  }
+
+  // Update Settings host details & SSH hint
+  const settingsHost = document.getElementById('settingsHostVal');
+  if (settingsHost) settingsHost.textContent = `${t.hostname || 'alpha-cloud'} (${t.arch || '--'})`;
+  const sshHint = document.getElementById('sshHintCmd');
+  const primaryIp = net.tailscale_ip || net.lan_ip || location.hostname;
+  if (sshHint) sshHint.textContent = `ssh ${currentUser?.username || 'user'}@${primaryIp}`;
+
+  // Sidebar counts
+  document.getElementById('navFileCount').textContent = String(s.file_count || 0);
+  document.getElementById('navPhotoCount').textContent = String(s.photo_count || 0);
+  document.getElementById('navCamCount').textContent = `${sv.cameras_online || 0}/${sv.cameras_total || 0}`;
+  const navMed = document.getElementById('navMediaCount');
+  const navVa = document.getElementById('navVaultCount');
+  if (navMed) navMed.textContent = String(s.media_count || 0);
+  if (navVa) navVa.textContent = String(s.vault_count || 0);
+
+  if (sy.seq) recordSeq(sy.seq);
+
+  // Services hairline list
+  document.getElementById('ovServices').innerHTML = `
+    <div class="list-item list-item-clickable" style="margin:0;padding:12px 20px;border-radius:0;" onclick="forceResync()">
+      <div class="item-icon ok">${iconSvg('sync', 'ic ic-sm')}</div>
+      <div class="grow">
+        <div class="item-title">Sync Engine</div>
+        <div class="item-meta">Real-time SSE · seq #${syncSeq}</div>
+      </div>
+      <span class="badge ok">Running</span>
+    </div>
+    <div class="list-item list-item-clickable" style="margin:0;padding:12px 20px;border-radius:0;" onclick="switchTab('apps')">
+      <div class="item-icon brand">${iconSvg('app', 'ic ic-sm')}</div>
+      <div class="grow">
+        <div class="item-title">Hosted Apps</div>
+        <div class="item-meta">Managed processes</div>
+      </div>
+      <span class="badge">${sv.apps_running || 0} / ${sv.apps_total || 0}</span>
+    </div>
+    <div class="list-item list-item-clickable" style="margin:0;padding:12px 20px;border-radius:0;" onclick="switchTab('cctv')">
+      <div class="item-icon ${sv.cameras_online ? 'ok' : 'warn'}">${iconSvg('video', 'ic ic-sm')}</div>
+      <div class="grow">
+        <div class="item-title">Live Cameras</div>
+        <div class="item-meta">LAN CCTV proxy</div>
+      </div>
+      <span class="badge ${sv.cameras_online ? 'ok' : 'warn'}">${sv.cameras_online || 0} / ${sv.cameras_total || 0}</span>
+    </div>
+  `;
+
+  // Network Access hairline list with human-friendly labels
+  const ifaces = net.interfaces || [];
+  document.getElementById('ovNet').innerHTML = ifaces.length
+    ? ifaces.map((i) => {
+        const label = friendlyInterfaceName(i);
+        const isTs = label === 'Tailscale VPN';
+        const ipMatch = i.match(/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
+        const ipUrl = ipMatch ? `http://${ipMatch[1]}:${location.port || 8090}` : '';
+        return `<div class="list-item">
+          <div class="item-icon ${isTs ? 'info' : 'ok'}">${iconSvg('wifi', 'ic ic-sm')}</div>
+          <div class="grow">
+            <div class="item-title">${esc(label)}</div>
+            <div class="item-meta mono truncate">${esc(i)}</div>
+          </div>
+          ${ipUrl ? `<button type="button" class="sm ghost" onclick="copyText('${esc(ipUrl)}','URL copied')" aria-label="Copy ${esc(label)} URL">${iconSvg('copy', 'ic ic-sm')}</button>` : ''}
+        </div>`;
+      }).join('')
+    : '<div class="empty-state" style="padding:20px;"><span>No active network interfaces reported.</span></div>';
+}
+
+function copyPrimaryAddress() {
+  const net = lastOverviewData?.telemetry?.network || {};
+  const host = net.tailscale_ip || net.lan_ip || location.hostname;
+  const port = location.port ? `:${location.port}` : '';
+  copyText(`${location.protocol}//${host}${port}`, 'Server URL copied');
+}
+
+// ============================================================================
+// DRIVE / FILES
+// ============================================================================
+
+async function loadVolumeSelect() {
+  try {
+    const d = await api('/api/storage/volumes');
+    const sel = document.getElementById('uploadVolSel');
+    sel.innerHTML = '<option value="auto">Auto storage</option>';
+    for (const v of d.volumes) {
+      if (v.online && v.writable) {
+        sel.innerHTML += `<option value="${esc(v.id)}">${esc(v.label)} (${fmtBytes(v.free_bytes)})</option>`;
+      }
+    }
+  } catch (_) {}
+}
+
+function setDriveChip(id) {
+  ['chipDriveAll', 'chipDriveRecent', 'chipDriveFav', 'chipDriveTrash'].forEach((c) => {
+    const el = document.getElementById(c);
+    if (el) el.classList.toggle('active', c === id);
+  });
+}
+
+function renderBreadcrumb(path, labelOverride = null) {
+  const bc = document.getElementById('filesBreadcrumb');
+  if (labelOverride) {
+    bc.innerHTML = `<button type="button" class="crumb-btn" onclick="browsePath('/')">Drive</button><span class="crumb-sep">/</span><span class="crumb-btn current">${esc(labelOverride)}</span>`;
+    return;
+  }
+  const clean = (path || '/').replace(/^\/+|\/+$/g, '');
+  const parts = clean ? clean.split('/') : [];
+  let html = `<button type="button" class="crumb-btn ${parts.length === 0 ? 'current' : ''}" onclick="browsePath('/')">Drive</button>`;
+  let acc = '';
+  parts.forEach((p, idx) => {
+    acc += '/' + p;
+    const isLast = idx === parts.length - 1;
+    html += `<span class="crumb-sep">/</span><button type="button" class="crumb-btn ${isLast ? 'current' : ''}" onclick="browsePath('${esc(acc)}')">${esc(p)}</button>`;
+  });
+  bc.innerHTML = html;
+}
+
+async function refreshCurrentDriveView(opts = {}) {
+  if (currentDriveMode === 'recent') return loadRecentFiles(opts);
+  if (currentDriveMode === 'favorites') return loadFavFiles(opts);
+  if (currentDriveMode === 'trash') return loadTrashFiles(opts);
+  if (currentDriveMode === 'search') return searchFiles(opts);
+  return browsePath(currentPath, opts);
+}
+
+async function browsePath(path, opts = {}) {
+  const nextPath = path || '/';
+  const changed = currentDriveMode !== 'browse' || currentPath !== nextPath;
+  currentDriveMode = 'browse';
+  currentPath = nextPath;
+  if (!opts.fromHistory && changed && currentTab === 'files') pushNavHistory(false);
+  setDriveChip('chipDriveAll');
+  renderBreadcrumb(currentPath);
+  const grid = document.getElementById('filesGridView');
+  if (!currentDriveItems.length && grid) grid.innerHTML = `<div style="grid-column:1/-1;">${skeletonRowsHtml(4)}</div>`;
+  try {
+    const d = await api(`/api/files?path=${encodeURIComponent(currentPath)}`);
+    currentDriveItems = d.items || [];
+    renderFiles(currentDriveItems, false);
+  } catch (e) {
+    showDriveError(e.message);
+  }
+}
+
+async function loadRecentFiles(opts = {}) {
+  const changed = currentDriveMode !== 'recent';
+  currentDriveMode = 'recent';
+  if (!opts.fromHistory && changed && currentTab === 'files') pushNavHistory(false);
+  setDriveChip('chipDriveRecent');
+  renderBreadcrumb('/', 'Recent');
+  try {
+    const d = await api('/api/files/recent');
+    currentDriveItems = d.items || [];
+    renderFiles(currentDriveItems, false);
+  } catch (e) { showDriveError(e.message); }
+}
+
+async function loadFavFiles(opts = {}) {
+  const changed = currentDriveMode !== 'favorites';
+  currentDriveMode = 'favorites';
+  if (!opts.fromHistory && changed && currentTab === 'files') pushNavHistory(false);
+  setDriveChip('chipDriveFav');
+  renderBreadcrumb('/', 'Favorites');
+  try {
+    const d = await api('/api/files?favorites=true');
+    currentDriveItems = d.items || [];
+    renderFiles(currentDriveItems, false);
+  } catch (e) { showDriveError(e.message); }
+}
+
+async function loadTrashFiles(opts = {}) {
+  const changed = currentDriveMode !== 'trash';
+  currentDriveMode = 'trash';
+  if (!opts.fromHistory && changed && currentTab === 'files') pushNavHistory(false);
+  setDriveChip('chipDriveTrash');
+  renderBreadcrumb('/', 'Trash');
+  try {
+    const d = await api('/api/files?trashed=true');
+    currentDriveItems = d.items || [];
+    renderFiles(currentDriveItems, true);
+  } catch (e) { showDriveError(e.message); }
+}
+
+async function searchFiles(opts = {}) {
+  const q = document.getElementById('fileSearchIn').value.trim();
+  if (!q) return browsePath(currentPath, opts);
+  currentDriveMode = 'search';
+  if (!opts.fromHistory && currentTab === 'files') pushNavHistory(false);
+  renderBreadcrumb('/', `Search: ${q}`);
+  try {
+    const d = await api(`/api/files?search=${encodeURIComponent(q)}`);
+    currentDriveItems = d.items || [];
+    renderFiles(currentDriveItems, false);
+  } catch (e) { showDriveError(e.message); }
+}
+
+function showDriveError(msg) {
+  const err = `<div class="empty-state" style="grid-column:1/-1;">
+    <div class="empty-icon">${iconSvg('alert', 'ic ic-lg')}</div>
+    <strong>Could not load files</strong>
+    <span>${esc(msg)}</span>
+    <button type="button" class="sm" onclick="refreshCurrentDriveView()">Retry</button>
+  </div>`;
+  document.getElementById('filesGridView').innerHTML = err;
+  document.getElementById('filesMobileList').innerHTML = err;
+}
+
+// One-handed mobile-friendly action sheet for any file or folder!
+function openFileActions(fileId) {
+  const f = currentDriveItems.find((x) => x.id === fileId);
+  if (!f) return;
+  const inTrash = currentDriveMode === 'trash';
+  rememberFocus();
+  genericModalResolve = null;
+  document.getElementById('genericModalTitle').textContent = f.name;
+  const body = document.getElementById('genericModalBody');
+  const dlUrl = `/api/files/${encodeURIComponent(f.id)}/content?download=true`;
+  let buttons = '';
+
+  if (inTrash) {
+    buttons = `
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); trashAction('${esc(f.id)}', false)">${iconSvg('restore', 'ic ic-sm')} Restore file</button>
+      <button type="button" class="action-sheet-btn danger" onclick="closeGenericModal(); purgeFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('trash', 'ic ic-sm')} Delete forever</button>
+    `;
+  } else if (f.is_dir) {
+    buttons = `
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); browsePath('${esc(f.virtual_path)}')">${iconSvg('folder', 'ic ic-sm')} Open folder</button>
+      <button type="button" class="action-sheet-btn danger" onclick="closeGenericModal(); purgeFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('trash', 'ic ic-sm')} Delete folder</button>
+    `;
+  } else {
+    buttons = `
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); openDrivePreview('${esc(f.id)}')">${iconSvg('eye', 'ic ic-sm')} Preview</button>
+      <a class="action-sheet-btn" href="${dlUrl}" onclick="closeGenericModal()">${iconSvg('download', 'ic ic-sm')} Download</a>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); favFile('${esc(f.id)}', ${!f.is_favorite})">${iconSvg('star', 'ic ic-sm')} ${f.is_favorite ? 'Remove favorite' : 'Add to favorites'}</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); shareFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('share', 'ic ic-sm')} Create share link</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); renameFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('edit', 'ic ic-sm')} Rename</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); openVersionsSheet('${esc(f.id)}','${esc(f.name)}')">${iconSvg('sync', 'ic ic-sm')} Version history (v${f.version_num || 1})</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); openPermissionsSheet('${esc(f.id)}','${esc(f.name)}')">${iconSvg('lock', 'ic ic-sm')} Permissions (${esc(f.visibility || 'shared')})</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); verifyFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('shield', 'ic ic-sm')} Verify SHA-256</button>
+      <button type="button" class="action-sheet-btn danger" onclick="closeGenericModal(); trashAction('${esc(f.id)}', true)">${iconSvg('trash', 'ic ic-sm')} Move to trash</button>
+    `;
+  }
+  body.innerHTML = `<div class="action-sheet-list">${buttons}</div>`;
+  document.getElementById('genericModal').classList.remove('hidden');
+  notifyOverlayOpen('genericModal');
+}
+
+function renderFiles(items, inTrash) {
+  const grid = document.getElementById('filesGridView');
+  const body = document.getElementById('filesBody');
+  const mobList = document.getElementById('filesMobileList');
+  const emptyTrashBtn = document.getElementById('emptyTrashBtn');
+  if (emptyTrashBtn) emptyTrashBtn.classList.toggle('hidden', !(inTrash && items.length > 0));
+  grid.classList.toggle('hidden', prefs.drive_view === 'list');
+  document.getElementById('filesListView').classList.toggle('hidden', prefs.drive_view !== 'list');
+
+  if (!items.length) {
+    const empty = `<div class="empty-state" style="grid-column:1/-1;">
+      <div class="empty-icon">${iconSvg(inTrash ? 'trash' : 'folder', 'ic ic-lg')}</div>
+      <strong>${inTrash ? 'Trash is empty' : 'No files here'}</strong>
+      <span>${inTrash ? 'Items moved to trash remain here until purged.' : 'Upload files or create a folder to get started.'}</span>
+    </div>`;
+    grid.innerHTML = empty;
+    body.innerHTML = `<tr><td colspan="5">${empty}</td></tr>`;
+    mobList.innerHTML = empty;
+    return;
+  }
+
+  // Grid View (clean cards, single More button for full actions — no tiny button clutter!)
+  grid.innerHTML = items.map((f) => {
+    const cat = fileCategory(f.mime_type, f.name);
+    const col = fileIconColor(cat, f.is_dir);
+    const isThumbImg = !f.is_dir && cat === 'image';
+    const previewHtml = isThumbImg
+      ? `<img loading="lazy" src="/api/photos/${encodeURIComponent(f.id)}/thumb" alt="${esc(f.name)}" onerror="this.src='/api/files/${encodeURIComponent(f.id)}/content';" />`
+      : `<div style="width:46px;height:46px;border-radius:12px;background:${col.bg};color:${col.fg};display:grid;place-items:center;">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-lg')}</div>`;
+    const openAction = f.is_dir
+      ? `browsePath('${esc(f.virtual_path)}')`
+      : `openDrivePreview('${esc(f.id)}')`;
+
+    return `<div class="file-card" role="button" tabindex="0" onclick="${openAction}" onkeydown="if(event.key==='Enter'){${openAction};}">
+      <div class="file-card-preview">
+        ${previewHtml}
+        ${f.is_favorite ? `<span class="file-card-fav" aria-label="Favorite">${iconSvg('star', 'ic ic-xs')}</span>` : ''}
+        <button type="button" class="file-card-more" onclick="event.stopPropagation(); openFileActions('${esc(f.id)}')" aria-label="More actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>
+      </div>
+      <div class="file-card-name" title="${esc(f.name)}">${esc(f.name)}</div>
+      <div class="file-card-meta">
+        <span>${f.is_dir ? 'Folder' : fmtBytes(f.size_bytes)}</span>
+        <span class="truncate" style="${f.volume_online ? '' : 'color:var(--danger-text);'}">${esc(f.volume_online ? (f.volume_label || f.volume_id) : 'Offline')}</span>
+      </div>
+    </div>`;
+  }).join('');
+
+  // Desktop Table View
+  body.innerHTML = items.map((f) => {
+    const cat = fileCategory(f.mime_type, f.name);
+    const col = fileIconColor(cat, f.is_dir);
+    const dt = new Date(f.updated_at * 1000).toLocaleDateString();
+    const volBadge = f.volume_online
+      ? `<span class="badge">${esc(f.volume_label || f.volume_id)}</span>`
+      : `<span class="badge danger">Offline</span>`;
+    const openAction = f.is_dir ? `browsePath('${esc(f.virtual_path)}')` : `openDrivePreview('${esc(f.id)}')`;
+    const nameCell = `<div class="row-nowrap" style="gap:10px;cursor:pointer;" onclick="${openAction}">
+      <span style="width:30px;height:30px;border-radius:8px;background:${col.bg};color:${col.fg};display:grid;place-items:center;flex-shrink:0;">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-sm')}</span>
+      <span style="font-weight:550;">${esc(f.name)}</span>
+      ${f.is_favorite ? `<span style="color:#fbbf24;" aria-label="Favorite">★</span>` : ''}
+      ${f.replicated_to ? '<span class="badge brand" title="Replicated">2×</span>' : ''}
+    </div>`;
+    const actions = inTrash
+      ? `<button type="button" class="xs" onclick="trashAction('${esc(f.id)}',false)">Restore</button>
+         <button type="button" class="xs danger" onclick="purgeFile('${esc(f.id)}','${esc(f.name)}')">Delete</button>`
+      : (f.is_dir
+          ? `<button type="button" class="xs danger" onclick="purgeFile('${esc(f.id)}','${esc(f.name)}')">Delete</button>`
+          : `<a class="btn xs ghost" href="/api/files/${esc(f.id)}/content?download=true" title="Download" aria-label="Download">${iconSvg('download', 'ic ic-sm')}</a>
+             <button type="button" class="xs ghost" onclick="favFile('${esc(f.id)}',${!f.is_favorite})" title="Favorite" aria-label="Toggle favorite">${iconSvg('star', 'ic ic-sm')}</button>
+             <button type="button" class="xs ghost" onclick="shareFile('${esc(f.id)}','${esc(f.name)}')" title="Share" aria-label="Share">${iconSvg('share', 'ic ic-sm')}</button>
+             <button type="button" class="xs ghost" style="color:var(--danger-text);" onclick="trashAction('${esc(f.id)}',true)" title="Move to trash" aria-label="Move to trash">${iconSvg('trash', 'ic ic-sm')}</button>
+             <button type="button" class="xs ghost" onclick="openFileActions('${esc(f.id)}')" title="More actions" aria-label="More actions">${iconSvg('more', 'ic ic-sm')}</button>`);
+    return `<tr><td>${nameCell}</td><td>${volBadge}</td><td class="tnum">${f.is_dir ? '—' : fmtBytes(f.size_bytes)}</td><td class="muted tnum">${dt}</td><td style="text-align:right;"><div class="row-nowrap" style="justify-content:flex-end;gap:2px;">${actions}</div></td></tr>`;
+  }).join('');
+
+  // Mobile Stacked List View
+  mobList.innerHTML = items.map((f) => {
+    const cat = fileCategory(f.mime_type, f.name);
+    const col = fileIconColor(cat, f.is_dir);
+    const openAction = f.is_dir ? `browsePath('${esc(f.virtual_path)}')` : `openDrivePreview('${esc(f.id)}')`;
+    return `<div class="list-item list-item-clickable" onclick="${openAction}">
+      <div class="item-icon" style="background:${col.bg};color:${col.fg};">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-sm')}</div>
+      <div class="grow">
+        <div class="item-title truncate">${esc(f.name)}</div>
+        <div class="item-meta truncate tnum">${f.is_dir ? 'Folder' : fmtBytes(f.size_bytes)} · ${esc(f.volume_online ? (f.volume_label || f.volume_id) : 'Offline')}</div>
+      </div>
+      <button type="button" class="icon-btn sm ghost" onclick="event.stopPropagation(); openFileActions('${esc(f.id)}')" aria-label="Actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>
+    </div>`;
+  }).join('');
+}
+
+async function openMkdirModal() {
+  const res = await openFormModal({
+    title: 'New Folder',
+    fields: [{ name: 'name', label: 'Folder name', placeholder: 'e.g. Documents', required: true }],
+    submitText: 'Create',
+  });
+  if (!res || !res.name.trim()) return;
+  const full = (currentPath === '/' ? '' : currentPath) + '/' + res.name.trim();
+  try {
+    await api('/api/files/mkdir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: full, volume_id: document.getElementById('uploadVolSel').value || 'auto' }),
+    });
+    toast(`Created "${res.name.trim()}"`, 'ok');
+    browsePath(currentPath);
+  } catch (e) {
+    toast(e.message, 'danger');
+  }
+}
+
+let uploadEngineInited = false;
+let pendingRepickUploadId = null;
+
+function initUploadEngineOnce() {
+  if (uploadEngineInited || !window.AlphaUpload) return;
+  uploadEngineInited = true;
+  window.AlphaUpload.init({
+    api,
+    getCsrf: () => csrfToken,
+    getDeviceId: () => deviceId,
+    toast,
+    onRender: renderUploadDockSnapshot,
+    onBatchDone: () => {
+      toast('Uploaded & synced', 'ok');
+      if (currentTab === 'files') refreshCurrentDriveView({ fromHistory: true });
+      if (currentTab === 'photos') { loadAlbums(); loadPhotos(); }
+      if (currentTab === 'media') loadMediaHome();
+      loadOverview();
+    },
+  });
+}
+
+function toggleBgUploads() {
+  if (!window.AlphaUpload) return;
+  const snap = window.AlphaUpload.getSnapshot();
+  window.AlphaUpload.setBgFetchEnabled(!snap.bgFetchEnabled);
+  toast(!snap.bgFetchEnabled ? 'Background uploads enabled' : 'Foreground-only uploads', 'sync', 2200);
+}
+
+function promptRepickInterrupted(uploadId) {
+  pendingRepickUploadId = uploadId;
+  const el = document.getElementById('uploadRepickIn');
+  if (el) el.click();
+}
+
+function handleInterruptedRepick(files) {
+  if (!pendingRepickUploadId || !files || !files.length || !window.AlphaUpload) return;
+  const uid = pendingRepickUploadId;
+  pendingRepickUploadId = null;
+  window.AlphaUpload.resumeInterrupted(uid, files[0]);
+}
+
+function quickUpload(fileList) {
+  if (!fileList || !fileList.length) return;
+  const visSel = document.getElementById('uploadVisSel');
+  enqueueUploads(fileList, currentTab === 'files' ? currentPath : '/', 'auto', visSel ? visSel.value : 'shared');
+}
+
+function handleFileInput(fileList) {
+  if (!fileList || !fileList.length) return;
+  const vol = document.getElementById('uploadVolSel').value || 'auto';
+  const visSel = document.getElementById('uploadVisSel');
+  enqueueUploads(fileList, currentPath, vol, visSel ? visSel.value : 'shared');
+}
+
+function enqueueUploads(fileList, dirPath, volumeId, visibility = 'shared') {
+  initUploadEngineOnce();
+  if (window.AlphaUpload) {
+    window.AlphaUpload.enqueue(fileList, { dirPath, volumeId, visibility, targetKind: 'drive' });
+    return;
+  }
+  for (const file of Array.from(fileList)) {
+    uploadQueue.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      file,
+      dirPath,
+      volumeId,
+      pct: 0,
+      status: 'queued',
+      error: '',
+    });
+  }
+  renderUploadDock();
+  processUploadQueue();
+}
+
+function renderUploadDockSnapshot(snap) {
+  const dock = document.getElementById('uploadDock');
+  const body = document.getElementById('uploadDockBody');
+  const title = document.getElementById('uploadDockTitle');
+  const meta = document.getElementById('uploadDockMeta');
+  const bgBtn = document.getElementById('uploadBgToggleBtn');
+  if (!dock || !body) return;
+
+  const list = snap.items || [];
+  const inter = snap.interrupted || [];
+  if (!list.length && !inter.length) {
+    dock.classList.add('hidden');
+    return;
+  }
+  dock.classList.remove('hidden');
+
+  if (bgBtn) {
+    bgBtn.classList.toggle('hidden', !snap.bgFetchSupported);
+    bgBtn.textContent = snap.bgFetchEnabled ? 'BG: ON' : 'BG: OFF';
+  }
+
+  const busy = list.filter((u) => ['uploading', 'queued', 'finalizing', 'background', 'waiting_online'].includes(u.status)).length;
+  if (busy) title.textContent = `Uploading ${busy} file${busy === 1 ? '' : 's'}…`;
+  else if (inter.length) title.textContent = `${inter.length} interrupted upload${inter.length === 1 ? '' : 's'}`;
+  else title.textContent = 'Uploads complete';
+
+  if (meta) {
+    if (snap.activeCount > 0 && snap.speedBps > 0) {
+      meta.textContent = `${window.AlphaUpload.fmtSpeed(snap.speedBps)}${snap.etaText ? ` · ${snap.etaText}` : ''}${snap.isTunnel ? ' · Tunnel (LAN faster)' : ''}`;
+    } else if (inter.length && !busy) {
+      meta.textContent = 'Resume where you left off';
+    } else {
+      meta.textContent = snap.isTunnel && busy ? 'Via tunnel — LAN URL is faster' : '';
+    }
+  }
+
+  const interHtml = inter.map((r) => `
+    <div class="upload-item interrupted">
+      <div class="between" style="font-size:12px;gap:8px;">
+        <span class="truncate grow" style="font-weight:600;">${esc(r.filename)}</span>
+        <span class="mono tnum" style="color:var(--warn-text, #f59e0b);">${r.pct}%</span>
+      </div>
+      <div class="bar"><div style="width:${r.pct}%;background:#f59e0b;"></div></div>
+      <div class="between" style="font-size:11px;">
+        <span class="muted">${fmtBytes(r.receivedBytes)} / ${fmtBytes(r.totalSize)}</span>
+        <div class="upload-item-actions">
+          ${r.file
+            ? `<button type="button" class="primary" onclick="AlphaUpload.resumeInterrupted('${esc(r.uploadId)}')">Resume</button>`
+            : `<button type="button" class="primary" onclick="promptRepickInterrupted('${esc(r.uploadId)}')">Re-select</button>`}
+          <button type="button" class="ghost" onclick="AlphaUpload.discardInterrupted('${esc(r.uploadId)}')">Discard</button>
+        </div>
+      </div>
+    </div>`).join('');
+
+  const itemsHtml = list.slice(-8).reverse().map((u) => {
+    const labelMap = {
+      queued: 'Queued',
+      uploading: `${u.pct}%`,
+      finalizing: 'Saving…',
+      background: `BG ${u.pct}%`,
+      paused: 'Paused',
+      waiting_online: 'Offline',
+      done: 'Done',
+      error: 'Failed',
+    };
+    const barCls = u.status === 'done' ? 'ok' : (u.status === 'error' ? 'danger' : '');
+    const subParts = [fmtBytes(u.uploadedBytes || 0) + ' / ' + fmtBytes(u.totalSize || 0)];
+    if (u.status === 'uploading' && u.speedBps > 0) subParts.push(window.AlphaUpload.fmtSpeed(u.speedBps));
+    if (u.status === 'background') subParts.push('Runs even if closed');
+    if (u.status === 'error' && u.error) subParts.push(u.error);
+    return `
+    <div class="upload-item">
+      <div class="between" style="font-size:12px;gap:8px;">
+        <span class="truncate grow" style="font-weight:550;">${esc(u.filename)}</span>
+        <span class="mono muted tnum">${esc(labelMap[u.status] || `${u.pct}%`)}</span>
+      </div>
+      <div class="bar ${barCls}"><div style="width:${u.pct}%"></div></div>
+      <div class="between" style="font-size:11px;gap:6px;">
+        <span class="muted truncate">${esc(subParts.join(' · '))}</span>
+        <div class="upload-item-actions">
+          ${u.status === 'uploading' ? `<button type="button" onclick="AlphaUpload.pause('${esc(u.localId)}')">Pause</button>` : ''}
+          ${(u.status === 'paused' || u.status === 'waiting_online') ? `<button type="button" class="primary" onclick="AlphaUpload.resume('${esc(u.localId)}')">Resume</button>` : ''}
+          ${u.status === 'error' ? `<button type="button" class="primary" onclick="AlphaUpload.retry('${esc(u.localId)}')">Retry</button>` : ''}
+          ${u.status !== 'done' && u.status !== 'finalizing' ? `<button type="button" class="ghost" onclick="AlphaUpload.cancel('${esc(u.localId)}')">Cancel</button>` : ''}
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+
+  body.innerHTML = interHtml + itemsHtml;
+}
+
+async function processUploadQueue() {
+  if (uploadRunning) return;
+  uploadRunning = true;
+  let uploadedAny = false;
+  while (true) {
+    const next = uploadQueue.find((u) => u.status === 'queued');
+    if (!next) break;
+    next.status = 'uploading';
+    renderUploadDock();
+    try {
+      await uploadSingleOrChunked(next.file, next.dirPath, next.volumeId, (pct) => {
+        next.pct = pct;
+        renderUploadDock();
+      });
+      next.pct = 100;
+      next.status = 'done';
+      uploadedAny = true;
+    } catch (e) {
+      next.status = 'error';
+      next.error = e.message;
+      toast(`Upload failed: ${next.file.name}`, 'danger');
+    }
+    renderUploadDock();
+  }
+  uploadRunning = false;
+  if (uploadedAny) {
+    toast('Uploaded & synced', 'ok');
+    if (currentTab === 'files') refreshCurrentDriveView();
+    if (currentTab === 'photos') { loadAlbums(); loadPhotos(); }
+    loadOverview();
+  }
+}
+
+function renderUploadDock() {
+  const dock = document.getElementById('uploadDock');
+  const body = document.getElementById('uploadDockBody');
+  const title = document.getElementById('uploadDockTitle');
+  if (!uploadQueue.length) { dock.classList.add('hidden'); return; }
+  dock.classList.remove('hidden');
+  const active = uploadQueue.filter((u) => u.status === 'uploading' || u.status === 'queued').length;
+  title.textContent = active ? `Uploading ${active} file${active === 1 ? '' : 's'}…` : 'Uploads complete';
+  body.innerHTML = uploadQueue.slice(-6).reverse().map((u) => `
+    <div class="stack-sm">
+      <div class="between" style="font-size:12px;">
+        <span class="truncate grow" style="font-weight:550;">${esc(u.file.name)}</span>
+        <span class="mono muted tnum">${u.status === 'error' ? 'Failed' : `${u.pct}%`}</span>
+      </div>
+      <div class="bar ${u.status === 'done' ? 'ok' : (u.status === 'error' ? 'danger' : '')}"><div style="width:${u.pct}%"></div></div>
+    </div>`).join('');
+}
+
+function clearFinishedUploads() {
+  if (window.AlphaUpload) window.AlphaUpload.clearFinished();
+  uploadQueue = uploadQueue.filter((u) => u.status === 'uploading' || u.status === 'queued');
+  if (!window.AlphaUpload) renderUploadDock();
+}
+
+async function uploadSingleOrChunked(file, dirPath, volumeId, onProgress = () => {}) {
+  const CHUNK_THRESHOLD = 4 * 1024 * 1024;
+  onProgress(5);
+  if (file.size <= CHUNK_THRESHOLD) {
+    const fd = new FormData();
+    fd.append('dir_path', dirPath);
+    fd.append('volume_id', volumeId);
+    const visSel = document.getElementById('uploadVisSel');
+    if (visSel && visSel.value) fd.append('visibility', visSel.value);
+    fd.append('file', file);
+    const rec = await api('/api/files/upload', { method: 'POST', body: fd });
+    onProgress(100);
+    return rec;
+  }
+
+  const init = await api('/api/files/upload/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      dir_path: dirPath,
+      filename: file.name,
+      total_size: file.size,
+      chunk_size: CHUNK_THRESHOLD,
+      volume_id: volumeId,
+    }),
+  });
+  let offset = 0;
+  while (offset < file.size) {
+    const slice = file.slice(offset, offset + init.chunk_size);
+    let tries = 0;
+    while (true) {
+      try {
+        await api(`/api/files/upload/${init.upload_id}/chunk?offset=${offset}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: slice,
+        });
+        break;
+      } catch (e) {
+        if (++tries >= 3) throw e;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+    offset += slice.size;
+    onProgress(Math.min(98, Math.round((offset / file.size) * 100)));
+  }
+  const rec = await api(`/api/files/upload/${init.upload_id}/complete`, { method: 'POST' });
+  onProgress(100);
+  return rec;
+}
+
+const dz = document.getElementById('dropZone');
+if (dz) {
+  dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+  dz.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dz.classList.remove('drag');
+    if (e.dataTransfer.files.length) handleFileInput(e.dataTransfer.files);
+  });
+}
+
+async function favFile(id, val) {
+  try {
+    await api(`/api/files/${id}/favorite?favorite=${val}`, { method: 'POST' });
+    toast(val ? 'Added to favorites' : 'Removed from favorites', 'ok', 1800);
+    refreshCurrentDriveView();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function trashAction(id, val) {
+  try {
+    await api(`/api/files/${id}/trash?trashed=${val}`, { method: 'POST' });
+    toast(val ? 'Moved to trash' : 'Restored', 'ok', 2000);
+    refreshCurrentDriveView();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function purgeFile(id, name) {
+  const ok = await confirmModal({
+    title: 'Delete Permanently?',
+    message: `"${name}" will be removed from disk and cannot be recovered.`,
+    confirmText: 'Delete Forever',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('Deleted permanently', 'ok');
+    refreshCurrentDriveView();
+    loadOverview();
+  } catch (e) {
+    if (String(e.message).toLowerCase().includes('not empty')) {
+      const okRec = await confirmModal({
+        title: 'Folder Is Not Empty',
+        message: `"${name}" contains files or subfolders. Delete it and everything inside permanently?`,
+        confirmText: 'Delete All Inside',
+        danger: true,
+      });
+      if (!okRec) return;
+      try {
+        await api(`/api/files/${encodeURIComponent(id)}?recursive=true`, { method: 'DELETE' });
+        toast('Folder and contents deleted', 'ok');
+        refreshCurrentDriveView();
+        loadOverview();
+      } catch (e2) { toast(e2.message, 'danger'); }
+      return;
+    }
+    toast(e.message, 'danger');
+  }
+}
+
+async function emptyTrash() {
+  const ok = await confirmModal({
+    title: 'Empty Trash?',
+    message: 'All files in Trash will be permanently deleted from disk. This cannot be undone.',
+    confirmText: 'Empty Trash',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const r = await api('/api/files/trash', { method: 'DELETE' });
+    toast(`Deleted ${r.deleted || 0} item${r.deleted === 1 ? '' : 's'} permanently`, 'ok');
+    refreshCurrentDriveView();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function renameFile(id, oldName) {
+  const res = await openFormModal({
+    title: 'Rename Item',
+    fields: [{ name: 'name', label: 'New name', value: oldName, required: true }],
+    submitText: 'Rename',
+  });
+  if (!res || !res.name.trim() || res.name.trim() === oldName) return;
+  try {
+    await api(`/api/files/${id}/rename-move`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ new_name: res.name.trim() }),
+    });
+    toast('Renamed', 'ok');
+    refreshCurrentDriveView();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function shareFile(id, name) {
+  const res = await openFormModal({
+    title: `Share "${name}"`,
+    fields: [
+      { name: 'ttl', label: 'Expires after (hours)', type: 'number', value: 24, required: true },
+      { name: 'maxdl', label: 'Max downloads (0 = unlimited)', type: 'number', value: 10 },
+      { name: 'pw', label: 'Password (optional)', type: 'password', placeholder: 'Leave blank for link-only' },
+    ],
+    submitText: 'Create Link',
+  });
+  if (!res) return;
+  try {
+    const d = await api('/api/shares', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        file_id: id,
+        ttl_hours: Math.max(1, parseInt(res.ttl, 10) || 24),
+        max_downloads: Math.max(0, parseInt(res.maxdl, 10) || 0),
+        password: res.pw || null,
+      }),
+    });
+    const fullUrl = location.origin + d.url;
+    infoModal({
+      title: 'Share Link Ready',
+      html: `<div class="muted" style="font-size:13px;">Expires in ${esc(res.ttl)} hours.</div>
+        <div class="row-nowrap"><input class="full mono" readonly value="${esc(fullUrl)}" />
+        <button type="button" class="primary sm" onclick="copyText('${esc(fullUrl)}','Share link copied')">Copy</button></div>`,
+    });
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function verifyFile(id, name) {
+  try {
+    const r = await api(`/api/files/${id}/verify`);
+    infoModal({
+      title: r.ok ? `Verified — ${name}` : `Integrity Warning — ${name}`,
+      html: r.ok
+        ? `<span class="badge ok">SHA-256 Match</span><pre class="log-terminal" style="background:var(--bg-subtle);color:var(--text-sec);border:1px solid var(--border);border-radius:10px;min-height:auto;">${esc(r.actual_sha256)}</pre>`
+        : `<span class="badge danger">Checksum Mismatch</span><div class="muted" style="font-size:13px;">${esc(r.reason || 'File contents do not match stored hash')}</div>`,
+    });
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+// ============================================================================
+// PREVIEW / LIGHTBOX (Keyboard arrows + Touch swipe!)
+// ============================================================================
+
+function openDrivePreview(fileId) {
+  const filesOnly = currentDriveItems.filter((x) => !x.is_dir);
+  const idx = filesOnly.findIndex((x) => x.id === fileId);
+  lightboxSource = filesOnly;
+  lightboxIndex = idx >= 0 ? idx : 0;
+  renderLightboxItem();
+}
+
+function openPhotoLightbox(fileId) {
+  const idx = currentPhotoItems.findIndex((x) => x.id === fileId);
+  lightboxSource = currentPhotoItems;
+  lightboxIndex = idx >= 0 ? idx : 0;
+  renderLightboxItem();
+}
+
+async function renderLightboxItem() {
+  const item = lightboxSource[lightboxIndex];
+  if (!item) return;
+  const url = `/api/files/${encodeURIComponent(item.id)}/content`;
+  const mime = item.mime_type || '';
+  document.getElementById('previewTitle').textContent = item.name;
+  const metaParts = [fmtBytes(item.size_bytes)];
+  if (item.width && item.height) metaParts.push(`${item.width}×${item.height}`);
+  if (item.camera_model) metaParts.push(item.camera_model);
+  if (item.date_group) metaParts.push(item.date_group);
+  document.getElementById('previewMeta').textContent = metaParts.filter(Boolean).join(' · ');
+
+  document.getElementById('previewActions').innerHTML = `
+    <a class="btn sm" href="${url}?download=true">${iconSvg('download', 'ic ic-sm')} <span>Download</span></a>
+    <button type="button" class="sm" onclick="shareFile('${esc(item.id)}','${esc(item.name)}')">${iconSvg('share', 'ic ic-sm')}</button>
+    ${currentAlbums.length ? `<button type="button" class="sm" onclick="promptAddToAlbum('${esc(item.id)}')">+ Album</button>` : ''}
+    ${currentTab === 'photos' && currentSelectedAlbum ? `<button type="button" class="sm" onclick="removeItemFromAlbum('${esc(currentSelectedAlbum)}','${esc(item.id)}')" title="Remove from album">Remove</button>` : ''}
+    <button type="button" class="sm danger" onclick="deleteFromLightbox('${esc(item.id)}','${esc(item.name)}')" aria-label="Delete ${esc(item.name)}" title="Move to trash">${iconSvg('trash', 'ic ic-sm')}</button>
+  `;
+
+  const box = document.getElementById('previewContent');
+  const hasPrev = lightboxIndex > 0;
+  const hasNext = lightboxIndex < lightboxSource.length - 1;
+  const navBtns = `
+    ${hasPrev ? `<button type="button" class="lightbox-nav prev" onclick="stepLightbox(-1)" aria-label="Previous item">‹</button>` : ''}
+    ${hasNext ? `<button type="button" class="lightbox-nav next" onclick="stepLightbox(1)" aria-label="Next item">›</button>` : ''}
+  `;
+
+  if (mime.startsWith('image/')) {
+    box.innerHTML = `<div class="preview-media-wrap" id="lbSwipeWrap">${navBtns}<img src="${url}" alt="${esc(item.name)}" /></div>`;
+    attachLightboxSwipe();
+  } else if (mime.startsWith('video/')) {
+    box.innerHTML = `<div class="preview-media-wrap">${navBtns}<video controls autoplay playsinline src="${url}"></video></div>`;
+  } else if (mime.startsWith('audio/')) {
+    box.innerHTML = `<audio controls src="${url}" style="width:100%"></audio>`;
+  } else if (mime === 'application/pdf') {
+    box.innerHTML = `<div class="preview-media-wrap"><iframe src="${url}" style="height:68dvh;border:none;"></iframe></div>`;
+  } else if (mime.startsWith('text/') || mime.includes('json') || mime.includes('xml')) {
+    box.innerHTML = `<pre>Loading preview…</pre>`;
+    openModal('previewModal');
+    const txt = await fetch(url).then((r) => r.text()).catch(() => 'Unable to load preview');
+    box.innerHTML = `<pre>${esc(txt.slice(0, 80000))}</pre>`;
+    return;
+  } else {
+    box.innerHTML = `<div class="empty-state">
+      <div class="empty-icon">${iconSvg('file', 'ic ic-lg')}</div>
+      <strong>No inline preview</strong>
+      <span>${esc(mime || 'Binary file')}</span>
+      <a class="btn primary" href="${url}?download=true">${iconSvg('download', 'ic ic-sm')} Download File</a>
+    </div>`;
+  }
+  openModal('previewModal');
+}
+
+function attachLightboxSwipe() {
+  const wrap = document.getElementById('lbSwipeWrap');
+  if (!wrap) return;
+  let startX = 0;
+  wrap.addEventListener('touchstart', (e) => { startX = e.touches[0].clientX; }, { passive: true });
+  wrap.addEventListener('touchend', (e) => {
+    const dx = e.changedTouches[0].clientX - startX;
+    if (Math.abs(dx) > 55) stepLightbox(dx < 0 ? 1 : -1);
+  }, { passive: true });
+}
+
+function stepLightbox(delta) {
+  const next = lightboxIndex + delta;
+  if (next >= 0 && next < lightboxSource.length) {
+    lightboxIndex = next;
+    renderLightboxItem();
+  }
+}
+
+function closePreview() {
+  document.getElementById('previewContent').innerHTML = '';
+  closeModal('previewModal');
+  lightboxIndex = -1;
+}
+
+async function deleteFromLightbox(id, name) {
+  closePreview();
+  const ok = await confirmModal({
+    title: 'Move to Trash?',
+    message: `Move "${name}" to Drive Trash? You can restore or permanently delete it there.`,
+    confirmText: 'Move to Trash',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/files/${encodeURIComponent(id)}/trash?trashed=true`, { method: 'POST' });
+    toast('Moved to trash', 'ok');
+    if (currentTab === 'photos') { loadAlbums(); loadPhotos(); }
+    else refreshCurrentDriveView();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function removeItemFromAlbum(albumId, fileId) {
+  closePreview();
+  try {
+    await api(`/api/photos/albums/${encodeURIComponent(albumId)}/items/${encodeURIComponent(fileId)}`, { method: 'DELETE' });
+    toast('Removed from album', 'ok');
+    loadAlbums();
+    loadPhotos();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+// ============================================================================
+// PHOTOS
+// ============================================================================
+
+async function loadAlbums() {
+  try {
+    const d = await api('/api/photos/albums');
+    currentAlbums = d.albums || [];
+    const delBtn = document.getElementById('deleteAlbumBtn');
+    if (delBtn) delBtn.classList.toggle('hidden', !currentSelectedAlbum);
+    const box = document.getElementById('albumChips');
+    box.innerHTML = `<button type="button" class="chip ${currentSelectedAlbum === '' ? 'active' : ''}" onclick="selectAlbum('')">All Media</button>`
+      + currentAlbums.map((a) => `<button type="button" class="chip ${currentSelectedAlbum === a.id ? 'active' : ''}" onclick="selectAlbum('${esc(a.id)}')">${esc(a.name)} <span class="muted tnum">(${a.item_count})</span></button>`).join('');
+  } catch (_) {}
+}
+
+async function deleteSelectedAlbum() {
+  const alb = currentAlbums.find((a) => a.id === currentSelectedAlbum);
+  if (!alb) return;
+  const ok = await confirmModal({
+    title: 'Delete Album?',
+    message: `Delete album "${alb.name}"? Your photos and videos will remain safe in Drive and Photos.`,
+    confirmText: 'Delete Album',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/photos/albums/${encodeURIComponent(alb.id)}`, { method: 'DELETE' });
+    toast(`Deleted album "${alb.name}"`, 'ok');
+    currentSelectedAlbum = '';
+    loadAlbums();
+    loadPhotos();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+function selectAlbum(id) {
+  currentSelectedAlbum = id;
+  loadAlbums();
+  loadPhotos();
+}
+
+async function openNewAlbumModal() {
+  const res = await openFormModal({
+    title: 'New Album',
+    fields: [
+      { name: 'name', label: 'Album name', placeholder: 'e.g. Trips 2026', required: true },
+      { name: 'desc', label: 'Description (optional)', placeholder: 'Memories from…' },
+    ],
+    submitText: 'Create',
+  });
+  if (!res || !res.name.trim()) return;
+  try {
+    await api('/api/photos/albums', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: res.name.trim(), description: res.desc || '' }),
+    });
+    toast(`Created album "${res.name.trim()}"`, 'ok');
+    loadAlbums();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function promptAddToAlbum(fileId) {
+  if (!currentAlbums.length) return toast('Create an album first', 'warn');
+  const res = await openFormModal({
+    title: 'Add to Album',
+    fields: [{
+      name: 'album_id',
+      label: 'Album',
+      type: 'select',
+      value: currentAlbums[0].id,
+      options: currentAlbums.map((a) => ({ value: a.id, label: a.name })),
+    }],
+    submitText: 'Add',
+  });
+  if (!res) return;
+  try {
+    await api(`/api/photos/albums/${encodeURIComponent(res.album_id)}/items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_id: fileId }),
+    });
+    toast('Added to album', 'ok');
+    loadAlbums();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function loadPhotos() {
+  const box = document.getElementById('photosContainer');
+  try {
+    const q = document.getElementById('photoSearchIn').value.trim();
+    const d = await api(`/api/photos/timeline?search=${encodeURIComponent(q)}&album_id=${encodeURIComponent(currentSelectedAlbum)}`);
+    currentPhotoItems = d.items || [];
+    if (!currentPhotoItems.length) {
+      box.innerHTML = `<div class="empty-state">
+        <div class="empty-icon">${iconSvg('image', 'ic ic-lg')}</div>
+        <strong>No photos or videos yet</strong>
+        <span>Tap Backup for hash-deduplicated uploads or scan storage to index existing media.</span>
+      </div>`;
+      return;
+    }
+    const groups = {};
+    for (const it of currentPhotoItems) {
+      (groups[it.date_group] = groups[it.date_group] || []).push(it);
+    }
+    const densCls = prefs.photo_density === 'compact' ? 'compact' : (prefs.photo_density === 'spacious' ? 'spacious' : '');
+    box.innerHTML = Object.entries(groups).map(([day, list]) => `
+      <div class="photo-group-hdr">
+        <span class="photo-group-title">${esc(fmtDayHeading(day))}</span>
+        <span class="muted tnum" style="font-size:12px;">${list.length}</span>
+      </div>
+      <div class="photo-grid ${densCls}">${list.map((p) => `
+        <button type="button" class="photo-tile" onclick="openPhotoLightbox('${esc(p.id)}')" aria-label="View ${esc(p.name)}">
+          <img loading="lazy" src="/api/photos/${esc(p.id)}/thumb" alt="${esc(p.name)}" />
+          ${p.is_video ? `<span class="photo-tag">${iconSvg('play', 'ic ic-xs')} VIDEO</span>` : ''}
+          <div class="photo-tile-overlay"><span class="truncate">${esc(p.name)}</span></div>
+        </button>`).join('')}
+      </div>`).join('');
+  } catch (e) {
+    box.innerHTML = `<div class="empty-state">
+      <div class="empty-icon">${iconSvg('alert', 'ic ic-lg')}</div>
+      <strong>Could not load photos</strong>
+      <span>${esc(e.message)}</span>
+      <button type="button" class="sm" onclick="loadPhotos()">Retry</button>
+    </div>`;
+  }
+}
+
+async function sha256Hex(file) {
+  if (!window.crypto || !window.crypto.subtle) return null;
+  const buf = await file.arrayBuffer();
+  const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function backupPhotos(files) {
+  const wrap = document.getElementById('backupStatusWrap');
+  const statusEl = document.getElementById('backupStatus');
+  const pctEl = document.getElementById('backupPct');
+  const barEl = document.getElementById('backupBar');
+  const arr = Array.from(files);
+  if (!arr.length) return;
+  wrap.classList.remove('hidden');
+  barEl.style.width = '5%';
+  pctEl.textContent = '5%';
+  try {
+    let pending = arr.map((f) => ({ file: f, sha: null }));
+    if (window.crypto && window.crypto.subtle) {
+      statusEl.textContent = `Checking ${arr.length} item${arr.length === 1 ? '' : 's'} for duplicates…`;
+      const hashed = [];
+      for (const f of arr) hashed.push({ file: f, sha: await sha256Hex(f) });
+      const chk = await api('/api/photos/check-hashes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha256_list: hashed.map((x) => x.sha) }),
+      });
+      const existing = new Set(chk.existing || []);
+      pending = hashed.filter((x) => !existing.has(x.sha));
+      statusEl.textContent = `${arr.length - pending.length} already backed up · uploading ${pending.length} new`;
+    } else {
+      statusEl.textContent = `Uploading ${pending.length} items…`;
+    }
+    let done = 0;
+    for (const item of pending) {
+      const dt = new Date(item.file.lastModified || Date.now());
+      const dir = `/Photos/${dt.getFullYear()}/${String(dt.getMonth() + 1).padStart(2, '0')}`;
+      const rec = await uploadSingleOrChunked(item.file, dir, 'auto');
+      if (currentSelectedAlbum && rec && rec.id) {
+        await api(`/api/photos/albums/${encodeURIComponent(currentSelectedAlbum)}/items`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ file_id: rec.id }),
+        }).catch(() => {});
+      }
+      done++;
+      const pct = Math.round((done / Math.max(1, pending.length)) * 100);
+      barEl.style.width = `${pct}%`;
+      pctEl.textContent = `${pct}%`;
+      statusEl.textContent = `Backed up ${done} of ${pending.length}`;
+    }
+    barEl.style.width = '100%';
+    pctEl.textContent = '100%';
+    toast(pending.length ? `Backed up ${pending.length} new items` : 'All photos already backed up', 'ok');
+    loadAlbums();
+    loadPhotos();
+    loadOverview();
+    setTimeout(() => wrap.classList.add('hidden'), 2600);
+  } catch (e) {
+    statusEl.textContent = `Backup failed: ${e.message}`;
+    toast(`Backup failed: ${e.message}`, 'danger');
+  }
+}
+
+// ============================================================================
+// LIVE CAM / CCTV
+// ============================================================================
+
+async function loadCameras() {
+  try {
+    const d = await api('/api/cctv/cameras?refresh=true');
+    const sel = document.getElementById('camSelect');
+    const cams = d.cameras || [];
+    if (!cams.length) {
+      sel.innerHTML = '<option value="">No cameras</option>';
+      document.getElementById('camOnlineBadge').textContent = 'NONE';
+      document.getElementById('camOnlineBadge').className = 'badge';
+      document.getElementById('camTelemetry').textContent = 'No cameras configured';
+      return;
+    }
+    sel.innerHTML = cams.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');
+    currentCamId = currentCamId || cams[0].id;
+    sel.value = currentCamId;
+    const cam = cams.find((c) => c.id === currentCamId) || cams[0];
+    lastCamStatus = cam.status || null;
+    renderCameraStatus(cam);
+    loadCamEvents();
+    loadCamRecordings();
+    if (cam.online && cam.status && cam.status.streaming && !document.getElementById('cctvImg').getAttribute('src')) {
+      setCctvFeedSrc(`/api/cctv/${encodeURIComponent(currentCamId)}/stream?t=${Date.now()}`);
+    }
+    if (cctvTimer) clearInterval(cctvTimer);
+    cctvTimer = setInterval(async () => {
+      if (currentTab !== 'cctv' || !currentCamId) return;
+      try {
+        const dd = await api('/api/cctv/cameras?refresh=true');
+        const c = (dd.cameras || []).find((x) => x.id === currentCamId);
+        if (c) { lastCamStatus = c.status || null; renderCameraStatus(c); }
+      } catch (_) {}
+    }, 5000);
+  } catch (e) {
+    toast(e.message, 'danger');
+  }
+}
+
+function setCctvFeedSrc(src) {
+  const img = document.getElementById('cctvImg');
+  const ph = document.getElementById('cctvPlaceholder');
+  img.src = src || '';
+  if (ph) ph.classList.toggle('hidden', !!src);
+}
+
+function selectCamera(id) { currentCamId = id; loadCameras(); }
+
+function renderCameraStatus(cam) {
+  const badge = document.getElementById('camOnlineBadge');
+  const hudLive = document.getElementById('cctvHudLive');
+  const hudStats = document.getElementById('cctvHudStats');
+  const st = cam.status || {};
+  const isLive = cam.online && st.streaming;
+  badge.textContent = cam.online ? (isLive ? 'LIVE' : (st.cameraState || 'ONLINE')) : (cam.has_credentials ? 'OFFLINE' : 'NEEDS AUTH');
+  badge.className = `badge ${cam.online ? (isLive ? 'ok' : 'warn') : 'danger'}`;
+  if (hudLive) {
+    hudLive.className = `hud-pill ${isLive ? 'live' : ''}`;
+    hudLive.innerHTML = `<span class="status-dot"></span> ${isLive ? 'LIVE' : (cam.online ? 'STANDBY' : 'OFFLINE')}`;
+  }
+  if (hudStats) {
+    hudStats.textContent = cam.online ? `${st.width || '?'}×${st.height || '?'} · ${st.liveFps || 0}fps` : '--';
+  }
+  document.getElementById('camTelemetry').textContent = cam.online
+    ? `${st.cameraName || cam.id} · ${st.liveBitrateKbps || 0} kbps · Bat ${st.batteryPct ?? '--'}%`
+    : 'Camera offline or credentials missing';
+  document.getElementById('cctvImg').style.transform = `rotate(${st.rotationDegrees || 0}deg)`;
+}
+
+async function startLiveCctv() {
+  if (!currentCamId) return;
+  const btn = document.getElementById('cctvStartBtn');
+  if (btn) btn.disabled = true;
+  try {
+    if (!lastCamStatus || !lastCamStatus.streaming) {
+      await api(`/api/cctv/${encodeURIComponent(currentCamId)}/control`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'start' }),
+      }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+    setCctvFeedSrc(`/api/cctv/${encodeURIComponent(currentCamId)}/stream?t=${Date.now()}`);
+    loadCameras();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function stopLiveCctv() { setCctvFeedSrc(''); }
+
+function snapCctv() {
+  if (!currentCamId) return;
+  setCctvFeedSrc(`/api/cctv/${encodeURIComponent(currentCamId)}/snapshot?t=${Date.now()}`);
+}
+
+function toggleCctvFullscreen() {
+  const stage = document.getElementById('cctvStage');
+  if (!document.fullscreenElement && stage.requestFullscreen) stage.requestFullscreen().catch(() => {});
+  else if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+}
+
+async function camControl(action, extra = {}) {
+  if (!currentCamId) return;
+  try {
+    await api(`/api/cctv/${encodeURIComponent(currentCamId)}/control`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, ...extra }),
+    });
+    loadCameras();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function openCamCredsModal() {
+  if (!currentCamId) return;
+  const res = await openFormModal({
+    title: 'Camera Authentication',
+    fields: [
+      { name: 'username', label: 'Username', value: 'homecam', required: true },
+      { name: 'password', label: 'Password', type: 'password', required: true },
+    ],
+    submitText: 'Save & Connect',
+  });
+  if (!res) return;
+  try {
+    await api(`/api/cctv/${encodeURIComponent(currentCamId)}/credentials`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: res.username, password: res.password }),
+    });
+    toast('Camera credentials saved', 'ok');
+    loadCameras();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function openRetentionModal() {
+  if (!currentCamId) return;
+  const res = await openFormModal({
+    title: 'Recording Retention',
+    fields: [
+      { name: 'days', label: 'Keep recordings for (days)', type: 'number', value: 7, required: true },
+      { name: 'auto', label: 'Auto-delete expired recordings', type: 'checkbox', value: false },
+    ],
+    submitText: 'Save Policy',
+  });
+  if (!res) return;
+  try {
+    await api(`/api/cctv/${encodeURIComponent(currentCamId)}/retention`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ retention_days: Math.max(1, parseInt(res.days, 10) || 7), auto_delete_expired: !!res.auto }),
+    });
+    toast('Retention policy saved', 'ok');
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function syncCamRecordings() {
+  if (!currentCamId) return;
+  try {
+    const r = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/sync`, { method: 'POST' });
+    toast(`Synced ${r.synced} clip${r.synced === 1 ? '' : 's'} (${r.purged} purged)`, 'ok');
+    loadCamRecordings();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function loadCamEvents() {
+  const box = document.getElementById('camEventsBox');
+  if (!currentCamId) { box.innerHTML = ''; return; }
+  try {
+    const d = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/events`);
+    const evs = (d.events || []).slice(0, 8);
+    box.innerHTML = evs.map((ev) => `
+      <div class="list-item">
+        <div class="grow truncate">
+          <span class="item-title">${esc(ev.type)}</span>
+          <div class="item-meta truncate">${esc(ev.detail)}</div>
+        </div>
+        <span class="muted mono tnum shrink-0" style="font-size:11px;">${new Date(ev.tsMs).toLocaleTimeString()}</span>
+      </div>`).join('') || '<div class="empty-state" style="padding:24px;"><span>No recent motion events.</span></div>';
+  } catch (e) {
+    box.innerHTML = `<div class="empty-state" style="padding:24px;"><span>${esc(e.message)}</span></div>`;
+  }
+}
+
+async function loadCamRecordings() {
+  const box = document.getElementById('camRecsBox');
+  if (!currentCamId) { box.innerHTML = ''; return; }
+  try {
+    const d = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/recordings`);
+    const recs = d.recordings || [];
+    box.innerHTML = recs.map((r) => `
+      <div class="list-item">
+        <div class="grow truncate">
+          <div class="item-title mono truncate" style="font-size:12px;">${esc(r.remote_filename)}</div>
+          <div class="item-meta tnum">${fmtBytes(r.size_bytes)}</div>
+        </div>
+        <div class="row-nowrap shrink-0" style="gap:6px;">
+          ${r.local_file_id ? `<a class="btn sm primary" href="/api/files/${esc(r.local_file_id)}/content" target="_blank" rel="noopener">Play</a>` : ''}
+          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteCamRecording('${esc(r.id)}','${esc(r.remote_filename)}')" aria-label="Delete recording" title="Delete recording">${iconSvg('trash', 'ic ic-sm')}</button>
+        </div>
+      </div>`).join('') || '<div class="empty-state" style="padding:24px;"><span>No archived recordings yet.</span></div>';
+  } catch (_) {}
+}
+
+async function deleteCamRecording(recId, name) {
+  if (!currentCamId) return;
+  const ok = await confirmModal({
+    title: 'Delete Recording?',
+    message: `Delete archived clip "${name}" permanently?`,
+    confirmText: 'Delete',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/cctv/${encodeURIComponent(currentCamId)}/recordings/${encodeURIComponent(recId)}`, { method: 'DELETE' });
+    toast('Recording deleted', 'ok');
+    loadCamRecordings();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+// ============================================================================
+// STORAGE
+// ============================================================================
+
+async function loadStorage() {
+  try {
+    const d = await api('/api/storage/volumes');
+    const vols = d.volumes || [];
+    const online = vols.filter((v) => v.online);
+    const totalOnline = online.reduce((a, v) => a + (v.total_bytes || 0), 0);
+    const usedOnline = online.reduce((a, v) => a + Math.max(0, (v.total_bytes || 0) - (v.free_bytes || 0)), 0);
+    const freeOnline = Math.max(0, totalOnline - usedOnline);
+    document.getElementById('storagePoolSummary').textContent =
+      `${fmtBytes(usedOnline)} used · ${fmtBytes(freeOnline)} free across ${online.length} online volume${online.length === 1 ? '' : 's'}`;
+
+    const colors = ['#3b82f6', '#22c55e', '#a78bfa', '#f59e0b', '#38bdf8'];
+    const bar = document.getElementById('storageStackedBar');
+    const legend = document.getElementById('storageLegend');
+    if (totalOnline > 0) {
+      bar.innerHTML = online.map((v, i) => {
+        const used = Math.max(0, v.total_bytes - v.free_bytes);
+        const pct = Math.max(1.5, (used / totalOnline) * 100);
+        return `<div class="stacked-seg" style="width:${pct}%;background:${colors[i % colors.length]};" title="${esc(v.label)}: ${fmtBytes(used)} used"></div>`;
+      }).join('');
+      legend.innerHTML = online.map((v, i) =>
+        `<span class="row-nowrap tnum" style="gap:6px;"><span style="width:8px;height:8px;border-radius:50%;background:${colors[i % colors.length]};"></span>${esc(v.label)} · ${fmtBytes(v.free_bytes)} free</span>`
+      ).join('');
+    } else {
+      bar.innerHTML = '';
+      legend.innerHTML = '';
+    }
+
+    document.getElementById('volumesGrid').innerHTML = vols.map((v, i) => {
+      const used = Math.max(0, v.total_bytes - v.free_bytes);
+      const pct = v.total_bytes ? Math.round((used / v.total_bytes) * 100) : 0;
+      const barCls = pct >= 90 ? 'danger' : (pct >= 75 ? 'warn' : 'ok');
+      return `<div class="card">
+        <div class="card-hdr" style="margin-bottom:10px;">
+          <div class="row-nowrap" style="gap:10px;min-width:0;">
+            <div class="item-icon" style="background:${colors[i % colors.length]}1a;color:${colors[i % colors.length]};">${iconSvg('server', 'ic ic-sm')}</div>
+            <div style="min-width:0;">
+              <div class="item-title truncate">${esc(v.label)}</div>
+              <div class="item-meta mono">${esc(v.fs_type)} · priority ${v.priority}</div>
+            </div>
+          </div>
+          <span class="badge ${v.online ? 'ok' : 'danger'}">${v.online ? (v.writable ? 'Read/Write' : 'Read-Only') : 'Offline'}</span>
+        </div>
+        <div class="bar ${barCls}" style="margin-bottom:8px;"><div style="width:${pct}%"></div></div>
+        <div class="between tnum" style="font-size:12.5px;">
+          <span class="muted">${fmtBytes(used)} of ${fmtBytes(v.total_bytes)} (${pct}%)</span>
+          <strong>${fmtBytes(v.free_bytes)} free</strong>
+        </div>
+        <details class="disclosure">
+          <summary><svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>Mount path</summary>
+          <div class="disclosure-body mono muted" style="font-size:11.5px;word-break:break-all;">${esc(v.path)}</div>
+        </details>
+      </div>`;
+    }).join('');
+  } catch (e) {
+    toast(e.message, 'danger');
+  }
+}
+
+async function scanStorage() {
+  const btn = document.getElementById('scanStorageBtn');
+  if (btn) btn.disabled = true;
+  toast('Scanning storage volumes…', 'sync', 2200);
+  try {
+    const r = await api('/api/storage/scan', { method: 'POST' });
+    toast(`Scan complete: +${r.added || 0} files, ${r.indexed || 0} media indexed`, 'ok');
+    loadStorage();
+    loadOverview();
+  } catch (e) {
+    toast(e.message, 'danger');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function loadDuplicates() {
+  try {
+    const d = await api('/api/files/duplicates');
+    const card = document.getElementById('dupsCard');
+    card.classList.remove('hidden');
+    const groups = d.groups || [];
+    document.getElementById('dupsBody').innerHTML = groups.map((g) => `
+      <div class="list-item" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <div class="between">
+          <strong>${g.count} identical copies (${fmtBytes(g.total_bytes)})</strong>
+          <span class="mono muted">${esc(g.sha256.slice(0, 14))}…</span>
+        </div>
+        ${g.files.map((f) => `<div class="between" style="gap:8px;">
+          <span class="mono text-sec truncate" style="font-size:11.5px;min-width:0;flex:1;">${esc(f.virtual_path)} <span class="badge">${esc(f.volume_id)}</span></span>
+          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteDuplicateFile('${esc(f.id)}','${esc(f.virtual_path)}')" aria-label="Delete duplicate" title="Delete this copy">${iconSvg('trash', 'ic ic-sm')}</button>
+        </div>`).join('')}
+      </div>`).join('') || '<div class="empty-state" style="padding:24px;"><span>No duplicate files detected.</span></div>';
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function deleteDuplicateFile(id, vpath) {
+  const ok = await confirmModal({
+    title: 'Delete Duplicate Copy?',
+    message: `Permanently delete "${vpath}" from disk? Other copies stay untouched.`,
+    confirmText: 'Delete Copy',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('Duplicate removed', 'ok');
+    loadDuplicates();
+    loadStorage();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+// ============================================================================
+// APPS & LOGS (Terminal Console)
+// ============================================================================
+
+async function loadApps() {
+  try {
+    const d = await api('/api/apps');
+    const body = document.getElementById('appsBody');
+    const mob = document.getElementById('appsMobileList');
+    const apps = d.apps || [];
+    if (!apps.length) {
+      const empty = `<div class="empty-state">
+        <div class="empty-icon">${iconSvg('app', 'ic ic-lg')}</div>
+        <strong>No hosted apps</strong>
+        <span>Register a Python, Node.js, or static app to manage it behind Alpha Cloud auth.</span>
+      </div>`;
+      body.innerHTML = `<tr><td colspan="6">${empty}</td></tr>`;
+      mob.innerHTML = empty;
+      return;
+    }
+
+    body.innerHTML = apps.map((a) => `
+      <tr>
+        <td><strong>${esc(a.name)}</strong></td>
+        <td><span class="badge">${esc(a.runtime)}</span></td>
+        <td class="mono tnum">${a.port}</td>
+        <td><span class="badge ${a.status === 'running' ? 'ok' : 'warn'}">${esc(a.status)}</span></td>
+        <td class="mono tnum">${a.rss_mb != null ? `${a.rss_mb} MB` : '—'}</td>
+        <td style="text-align:right;">
+          <div class="row-nowrap" style="justify-content:flex-end;gap:4px;">
+            <button type="button" class="xs" onclick="appAction('${esc(a.id)}','${a.status === 'running' ? 'stop' : 'start'}')">${a.status === 'running' ? 'Stop' : 'Start'}</button>
+            <button type="button" class="xs" onclick="appAction('${esc(a.id)}','restart')">Restart</button>
+            <button type="button" class="xs" onclick="viewAppLogs('${esc(a.id)}','${esc(a.name)}')">Logs</button>
+            <a class="btn xs primary" href="/hosted/${esc(a.id)}/" target="_blank" rel="noopener">Open</a>
+            <button type="button" class="xs ghost" style="color:var(--danger-text);" onclick="deleteApp('${esc(a.id)}','${esc(a.name)}')" aria-label="Remove ${esc(a.name)}">${iconSvg('trash', 'ic ic-sm')}</button>
+          </div>
+        </td>
+      </tr>`).join('');
+
+    mob.innerHTML = apps.map((a) => `
+      <div class="list-item" style="flex-direction:column;align-items:stretch;gap:10px;">
+        <div class="between">
+          <div class="grow">
+            <div class="item-title">${esc(a.name)}</div>
+            <div class="item-meta mono tnum">${esc(a.runtime)} · :${a.port}${a.rss_mb != null ? ` · ${a.rss_mb} MB` : ''}</div>
+          </div>
+          <span class="badge ${a.status === 'running' ? 'ok' : 'warn'}">${esc(a.status)}</span>
+        </div>
+        <div class="row" style="gap:6px;">
+          <button type="button" class="sm grow" onclick="appAction('${esc(a.id)}','${a.status === 'running' ? 'stop' : 'start'}')">${a.status === 'running' ? 'Stop' : 'Start'}</button>
+          <button type="button" class="sm grow" onclick="viewAppLogs('${esc(a.id)}','${esc(a.name)}')">Logs</button>
+          <a class="btn sm primary grow" href="/hosted/${esc(a.id)}/" target="_blank" rel="noopener">Open</a>
+          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteApp('${esc(a.id)}','${esc(a.name)}')" aria-label="Remove">${iconSvg('trash', 'ic ic-sm')}</button>
+        </div>
+      </div>`).join('');
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function submitRegisterApp() {
+  try {
+    await api('/api/apps', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: document.getElementById('appNameIn').value.trim(),
+        runtime: document.getElementById('appRuntimeIn').value,
+        port: parseInt(document.getElementById('appPortIn').value, 10),
+        command: document.getElementById('appCmdIn').value.trim(),
+        cwd: document.getElementById('appCwdIn').value.trim() || null,
+        max_mem_mb: parseInt(document.getElementById('appMemIn').value, 10) || 256,
+        health_path: document.getElementById('appHealthIn').value.trim() || '/',
+        autostart: !!document.getElementById('appAutostartIn').checked,
+      }),
+    });
+    closeModal('registerAppModal');
+    toast('App registered', 'ok');
+    loadApps();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function appAction(id, act) {
+  try {
+    await api(`/api/apps/${id}/${act}`, { method: 'POST' });
+    toast(`App ${act} requested`, 'ok', 2000);
+    loadApps();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function deleteApp(id, name) {
+  const ok = await confirmModal({
+    title: 'Remove App?',
+    message: `Remove "${name}" from Alpha Cloud supervisor?`,
+    confirmText: 'Remove',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/apps/${id}`, { method: 'DELETE' });
+    if (activeLogAppId === id) {
+      activeLogAppId = null;
+      document.getElementById('appLogTitle').textContent = 'Console — select an app to inspect logs';
+      document.getElementById('appLogPre').textContent = 'App removed.';
+    }
+    toast('App removed', 'ok');
+    loadApps();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function viewAppLogs(id, name) {
+  activeLogAppId = id;
+  activeLogAppName = name;
+  document.getElementById('appLogTitle').textContent = `Logs — ${name}`;
+  document.getElementById('appLogPre').textContent = 'Loading logs…';
+  try {
+    const d = await api(`/api/apps/${id}/logs`);
+    document.getElementById('appLogPre').textContent = d.logs || '(no output yet)';
+    document.getElementById('appLogCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch (e) {
+    document.getElementById('appLogPre').textContent = `Error: ${e.message}`;
+  }
+}
+
+function refreshActiveAppLog() {
+  if (activeLogAppId) viewAppLogs(activeLogAppId, activeLogAppName);
+  else toast('Select an app first to view logs', 'warn', 2000);
+}
+
+function toggleLogWrap() {
+  const pre = document.getElementById('appLogPre');
+  const nowrap = pre.classList.toggle('nowrap');
+  document.getElementById('termWrapBtn').textContent = nowrap ? 'Unwrapped' : 'Wrap';
+}
+
+// ============================================================================
+// SECURITY (Admin-gated posture, users & searchable audit logs)
+// ============================================================================
+
+const SECURITY_LABELS = {
+  engine: 'Engine',
+  auth_enforced: 'Authentication enforced',
+  password_hashing: 'Password hashing',
+  csrf_protection: 'CSRF protection',
+  path_traversal_jail: 'Path traversal protection',
+  rate_limit_login_per_min: 'Login rate limit / min',
+  active_sessions: 'Active sessions',
+  failed_logins_recorded: 'Failed logins recorded',
+  config_path: 'Config path',
+};
+
+async function loadSecurity() {
+  const locked = document.getElementById('securityLockedCard');
+  const content = document.getElementById('securityContent');
+  if (currentUser && currentUser.role !== 'admin') {
+    locked.classList.remove('hidden');
+    content.classList.add('hidden');
+    return;
+  }
+  locked.classList.add('hidden');
+  content.classList.remove('hidden');
+  try {
+    const [u, s, a] = await Promise.all([
+      api('/api/admin/users'),
+      api('/api/admin/security-summary'),
+      api('/api/admin/audit-logs?limit=80'),
+    ]);
+
+    const users = u.users || [];
+    document.getElementById('usersBody').innerHTML = users.map((x) => {
+      const isMe = currentUser && x.id === currentUser.id;
+      return `<tr>
+        <td><strong>${esc(x.username)}</strong>${isMe ? ' <span class="badge brand">You</span>' : ''}</td>
+        <td><span class="badge ${x.role === 'admin' ? 'brand' : ''}">${esc(x.role)}</span></td>
+        <td class="muted tnum">${x.last_login_at ? new Date(x.last_login_at * 1000).toLocaleString() : 'Never'}</td>
+        <td style="text-align:right;">${!isMe ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteUser(${Number(x.id)},'${esc(x.username)}')" aria-label="Delete ${esc(x.username)}" title="Delete user">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}</td>
+      </tr>`;
+    }).join('');
+    document.getElementById('usersMobileList').innerHTML = users.map((x) => {
+      const isMe = currentUser && x.id === currentUser.id;
+      return `<div class="list-item">
+        <div class="grow">
+          <div class="item-title">${esc(x.username)}${isMe ? ' <span class="badge brand">You</span>' : ''}</div>
+          <div class="item-meta tnum">Last login: ${x.last_login_at ? new Date(x.last_login_at * 1000).toLocaleString() : 'Never'}</div>
+        </div>
+        <div class="row-nowrap shrink-0" style="gap:6px;">
+          <span class="badge ${x.role === 'admin' ? 'brand' : ''}">${esc(x.role)}</span>
+          ${!isMe ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteUser(${Number(x.id)},'${esc(x.username)}')" aria-label="Delete ${esc(x.username)}">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+
+    document.getElementById('secSummaryBox').innerHTML = Object.entries(s).map(([k, v]) => {
+      const valHtml = typeof v === 'boolean'
+        ? `<span class="badge ${v ? 'ok' : 'danger'}">${v ? 'Enabled' : 'Disabled'}</span>`
+        : `<span class="mono text-sec truncate" style="max-width:210px;font-size:12px;" title="${esc(v)}">${esc(v)}</span>`;
+      return `<div class="list-item">
+        <span class="text-sec" style="font-size:13px;">${esc(SECURITY_LABELS[k] || k)}</span>
+        ${valHtml}
+      </div>`;
+    }).join('');
+
+    auditLogsCache = a.logs || [];
+    renderAuditLogs();
+  } catch (e) {
+    if (String(e.message).toLowerCase().includes('admin')) {
+      locked.classList.remove('hidden');
+      content.classList.add('hidden');
+    } else {
+      toast(e.message, 'danger');
+    }
+  }
+}
+
+function renderAuditLogs() {
+  const q = (document.getElementById('auditSearchIn')?.value || '').trim().toLowerCase();
+  const st = document.getElementById('auditStatusSel')?.value || '';
+  const filtered = auditLogsCache.filter((l) => {
+    if (st && l.status !== st) return false;
+    if (!q) return true;
+    return [l.actor, l.action, l.target, l.ip, l.status].some((v) => String(v || '').toLowerCase().includes(q));
+  });
+
+  const empty = '<div class="empty-state" style="padding:24px;"><span>No matching audit log entries.</span></div>';
+  document.getElementById('auditBody').innerHTML = filtered.length ? filtered.map((l) => `
+    <tr>
+      <td class="mono muted tnum">${new Date(l.ts * 1000).toLocaleTimeString()}</td>
+      <td><strong>${esc(l.actor)}</strong></td>
+      <td>${esc(l.action)}</td>
+      <td class="mono truncate" style="max-width:220px;">${esc(l.target || '—')}</td>
+      <td><span class="badge ${l.status === 'ok' ? 'ok' : 'warn'}">${esc(l.status)}</span></td>
+      <td class="mono muted">${esc(l.ip || '—')}</td>
+    </tr>`).join('') : `<tr><td colspan="6">${empty}</td></tr>`;
+
+  document.getElementById('auditMobileList').innerHTML = filtered.length ? filtered.map((l) => `
+    <div class="list-item">
+      <div class="grow">
+        <div class="item-title truncate">${esc(l.actor)} · ${esc(l.action)}</div>
+        <div class="item-meta mono truncate">${new Date(l.ts * 1000).toLocaleTimeString()}${l.ip ? ` · ${esc(l.ip)}` : ''}${l.target ? ` · ${esc(l.target)}` : ''}</div>
+      </div>
+      <span class="badge ${l.status === 'ok' ? 'ok' : 'warn'}">${esc(l.status)}</span>
+    </div>`).join('') : empty;
+}
+
+async function openNewUserModal() {
+  const res = await openFormModal({
+    title: 'Add User',
+    fields: [
+      { name: 'username', label: 'Username', placeholder: 'e.g. family', required: true },
+      { name: 'password', label: 'Password (min 8 chars)', type: 'password', required: true },
+      { name: 'role', label: 'Role', type: 'select', value: 'user', options: [{ value: 'user', label: 'User' }, { value: 'admin', label: 'Administrator' }] },
+    ],
+    submitText: 'Create User',
+  });
+  if (!res) return;
+  try {
+    await api('/api/admin/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: res.username.trim(), password: res.password, role: res.role }),
+    });
+    toast(`Created user "${res.username.trim()}"`, 'ok');
+    loadSecurity();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function deleteUser(uid, username) {
+  const ok = await confirmModal({
+    title: 'Delete User?',
+    message: `Delete account "${username}" and revoke all of their active sessions and devices?`,
+    confirmText: 'Delete User',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/admin/users/${Number(uid)}`, { method: 'DELETE' });
+    toast(`Deleted user "${username}"`, 'ok');
+    loadSecurity();
+    loadDevices();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function clearAuditLogs() {
+  const ok = await confirmModal({
+    title: 'Clear Audit Logs?',
+    message: 'All historical audit log entries will be deleted permanently.',
+    confirmText: 'Clear Logs',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const r = await api('/api/admin/audit-logs', { method: 'DELETE' });
+    toast(`Cleared ${r.deleted || 0} log entr${r.deleted === 1 ? 'y' : 'ies'}`, 'ok');
+    loadSecurity();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+// ============================================================================
+// COMMAND PALETTE (Ctrl+K / Cmd+K)
+// ============================================================================
+
+const CMD_ACTIONS = [
+  { label: 'Overview', hint: 'Home', icon: 'server', run: () => switchTab('overview') },
+  { label: 'Media — Movies, Series & Music', hint: 'Stream', icon: 'play', run: () => switchTab('media') },
+  { label: 'Drive — Browse Files', hint: 'Files', icon: 'folder', run: () => switchTab('files') },
+  { label: 'Photos & Videos', hint: 'Media', icon: 'image', run: () => switchTab('photos') },
+  { label: 'Live Cam', hint: 'CCTV', icon: 'video', run: () => switchTab('cctv') },
+  { label: 'WhatsApp Backup Vault', hint: 'AEAD', icon: 'lock', run: () => switchTab('whatsapp') },
+  { label: 'Storage Volumes', hint: 'Disk', icon: 'server', run: () => switchTab('storage') },
+  { label: 'Apps & Logs', hint: 'Console', icon: 'app', run: () => switchTab('apps') },
+  { label: 'Devices', hint: 'Sync', icon: 'desktop', run: () => switchTab('devices') },
+  { label: 'Security & Audit Logs', hint: 'Admin', icon: 'shield', run: () => switchTab('security') },
+  { label: 'Settings', hint: 'Prefs', icon: 'settings', run: () => switchTab('settings') },
+  { label: 'Sync All Devices Now', hint: 'SSE', icon: 'sync', run: () => forceResync() },
+  { label: 'Open Sync Drawer', hint: 'Quick', icon: 'sync', run: () => openSyncDrawer() },
+  { label: 'New Folder in Drive', hint: 'Drive', icon: 'folder', run: () => { switchTab('files'); openMkdirModal(); } },
+  { label: 'New Photo Album', hint: 'Photos', icon: 'image', run: () => { switchTab('photos'); openNewAlbumModal(); } },
+  { label: 'Scan & Index Storage', hint: 'Index', icon: 'sync', run: () => scanStorage() },
+  { label: 'Rename This Device', hint: 'Device', icon: 'edit', run: () => renameCurrentDevice() },
+  { label: 'Switch Theme (Dark / Light / System)', hint: 'Theme', icon: 'moon', run: () => cycleTheme() },
+  { label: 'Copy Server URL', hint: 'Share', icon: 'copy', run: () => copyPrimaryAddress() },
+];
+
+function openCmdPalette() {
+  rememberFocus();
+  cmdSelectedIdx = 0;
+  document.getElementById('cmdBackdrop').classList.remove('hidden');
+  notifyOverlayOpen('cmdPalette');
+  const inp = document.getElementById('cmdInput');
+  inp.value = '';
+  renderCmdItems();
+  setTimeout(() => inp.focus(), 20);
+}
+
+function closeCmdPalette() {
+  document.getElementById('cmdBackdrop').classList.add('hidden');
+  notifyOverlayClose('cmdPalette');
+  restoreFocus();
+}
+
+function renderCmdItems() {
+  const q = document.getElementById('cmdInput').value.trim().toLowerCase();
+  cmdFiltered = CMD_ACTIONS.filter((a) => !q || a.label.toLowerCase().includes(q) || a.hint.toLowerCase().includes(q));
+  if (cmdSelectedIdx >= cmdFiltered.length) cmdSelectedIdx = 0;
+  document.getElementById('cmdList').innerHTML = cmdFiltered.map((a, i) => `
+    <button type="button" class="cmd-item ${i === cmdSelectedIdx ? 'selected' : ''}" role="option" aria-selected="${i === cmdSelectedIdx}" onclick="runCmdIdx(${i})">
+      ${iconSvg(a.icon, 'ic ic-sm')}
+      <span>${esc(a.label)}</span>
+      <span class="cmd-hint">${esc(a.hint)}</span>
+    </button>`).join('') || '<div class="muted" style="padding:18px;text-align:center;">No matching commands</div>';
+}
+
+function runCmdIdx(i) {
+  const act = cmdFiltered[i];
+  closeCmdPalette();
+  if (act) act.run();
+}
+
+function handleCmdKey(e) {
+  if (e.key === 'ArrowDown') { e.preventDefault(); cmdSelectedIdx = Math.min(cmdFiltered.length - 1, cmdSelectedIdx + 1); renderCmdItems(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); cmdSelectedIdx = Math.max(0, cmdSelectedIdx - 1); renderCmdItems(); }
+  else if (e.key === 'Enter') { e.preventDefault(); runCmdIdx(cmdSelectedIdx); }
+  else if (e.key === 'Escape') { closeCmdPalette(); }
+}
+
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    if (!currentUser) return;
+    e.preventDefault();
+    openCmdPalette();
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (!document.getElementById('cmdBackdrop').classList.contains('hidden')) closeCmdPalette();
+    else if (!document.getElementById('syncDrawerBackdrop').classList.contains('hidden')) closeSyncDrawer();
+    else if (!document.getElementById('previewModal').classList.contains('hidden')) closePreview();
+    else if (!document.getElementById('registerAppModal').classList.contains('hidden')) closeModal('registerAppModal');
+    else if (!document.getElementById('genericModal').classList.contains('hidden')) closeGenericModal(null);
+    else if (document.getElementById('sidebar').classList.contains('open')) closeSidebar();
+  }
+  if (!document.getElementById('previewModal').classList.contains('hidden')) {
+    if (e.key === 'ArrowRight') stepLightbox(1);
+    else if (e.key === 'ArrowLeft') stepLightbox(-1);
+  }
+  if (!document.getElementById('videoPlayerModal').classList.contains('hidden')) {
+    const v = document.getElementById('vpVideo');
+    if (e.key === 'Escape') closeVideoPlayer();
+    else if (e.key === ' ' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'SELECT') { e.preventDefault(); v.paused ? v.play() : v.pause(); }
+    else if (e.key === 'ArrowRight') vpSeekRel(10);
+    else if (e.key === 'ArrowLeft') vpSeekRel(-10);
+    else if (e.key.toLowerCase() === 'm') v.muted = !v.muted;
+    else if (e.key.toLowerCase() === 'f' && v.requestFullscreen) { document.fullscreenElement ? document.exitFullscreen() : v.requestFullscreen(); }
+  }
+});
+
+// ============================================================================
+// v4: DRIVE VERSIONS, PERMISSIONS & INTEGRITY SCAN
+// ============================================================================
+
+async function openVersionsSheet(fileId, name) {
+  try {
+    const d = await api(`/api/files/${encodeURIComponent(fileId)}/versions`);
+    const vers = d.versions || [];
+    const html = vers.length
+      ? `<div class="list-clean">${vers.map((v) => `
+          <div class="list-item">
+            <div class="grow">
+              <div class="item-title">Version ${v.version_num}</div>
+              <div class="item-meta tnum">${fmtBytes(v.size_bytes)} · ${new Date(v.created_at * 1000).toLocaleString()}</div>
+            </div>
+            <div class="row-nowrap">
+              <button type="button" class="xs primary" onclick="restoreFileVersion('${esc(fileId)}','${esc(v.id)}')">Restore</button>
+              <button type="button" class="xs danger" onclick="deleteFileVersion('${esc(fileId)}','${esc(v.id)}','${esc(name)}')">Delete</button>
+            </div>
+          </div>`).join('')}</div>`
+      : `<div class="empty-state" style="padding:24px;"><span>No previous versions saved yet. Overwriting this file will preserve up to 5 prior versions automatically.</span></div>`;
+    infoModal({ title: `Versions — ${name}`, html });
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function restoreFileVersion(fileId, versionId) {
+  try {
+    await api(`/api/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/restore`, { method: 'POST' });
+    closeGenericModal();
+    toast('Version restored', 'ok');
+    refreshCurrentDriveView();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function deleteFileVersion(fileId, versionId, name) {
+  try {
+    await api(`/api/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}`, { method: 'DELETE' });
+    toast('Version deleted', 'ok');
+    openVersionsSheet(fileId, name);
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function openPermissionsSheet(fileId, name) {
+  try {
+    const d = await api(`/api/files/${encodeURIComponent(fileId)}/permissions`);
+    let users = [];
+    if (currentUser && currentUser.role === 'admin') {
+      const ur = await api('/api/admin/users').catch(() => ({ users: [] }));
+      users = (ur.users || []).filter((u) => u.id !== currentUser.id);
+    }
+    const grantsHtml = (d.grants || []).map((g) => `
+      <div class="list-item">
+        <div class="grow"><strong>${esc(g.username)}</strong> <span class="badge">${esc(g.level)}</span></div>
+        <button type="button" class="xs danger" onclick="revokeFilePerm('${esc(fileId)}',${Number(g.user_id)},'${esc(name)}')">Revoke</button>
+      </div>`).join('') || '<div class="muted" style="font-size:12.5px;padding:6px 0;">No explicit per-user overrides.</div>';
+
+    const addGrantHtml = users.length ? `
+      <div class="row" style="margin-top:8px;">
+        <select id="permUserSel" class="grow">${users.map((u) => `<option value="${Number(u.id)}">${esc(u.username)}</option>`).join('')}</select>
+        <select id="permLvlSel"><option value="read">Read</option><option value="write">Write</option></select>
+        <button type="button" class="sm primary" onclick="grantFilePerm('${esc(fileId)}','${esc(name)}')">Grant</button>
+      </div>` : '';
+
+    infoModal({
+      title: `Permissions — ${name}`,
+      html: `<div class="stack">
+        <div class="between">
+          <div>
+            <strong style="font-size:13px;">Visibility</strong>
+            <div class="muted" style="font-size:12px;">Shared lets all Alpha Cloud users access this file</div>
+          </div>
+          <select id="permVisSel" onchange="updateFileVis('${esc(fileId)}',this.value,'${esc(name)}')">
+            <option value="shared" ${d.visibility === 'shared' ? 'selected' : ''}>Shared</option>
+            <option value="private" ${d.visibility === 'private' ? 'selected' : ''}>Private</option>
+          </select>
+        </div>
+        <div class="list-clean">${grantsHtml}</div>
+        ${addGrantHtml}
+      </div>`,
+    });
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function updateFileVis(fileId, vis, name) {
+  try {
+    await api(`/api/files/${encodeURIComponent(fileId)}/visibility`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visibility: vis }),
+    });
+    toast(`Visibility set to ${vis}`, 'ok');
+    refreshCurrentDriveView();
+    openPermissionsSheet(fileId, name);
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function grantFilePerm(fileId, name) {
+  const uid = Number(document.getElementById('permUserSel')?.value || 0);
+  const lvl = document.getElementById('permLvlSel')?.value || 'read';
+  if (!uid) return;
+  try {
+    await api(`/api/files/${encodeURIComponent(fileId)}/permissions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: uid, level: lvl }),
+    });
+    toast('Permission granted', 'ok');
+    openPermissionsSheet(fileId, name);
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function revokeFilePerm(fileId, uid, name) {
+  try {
+    await api(`/api/files/${encodeURIComponent(fileId)}/permissions/${uid}`, { method: 'DELETE' });
+    toast('Permission revoked', 'ok');
+    openPermissionsSheet(fileId, name);
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function startIntegrityScan() {
+  try {
+    await api('/api/storage/integrity-scan', { method: 'POST' });
+    toast('Integrity scan started (view progress in Settings)', 'sync', 3200);
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+// ============================================================================
+// v4: NETFLIX-STYLE MEDIA HUB, VIDEO PLAYER, SUBTITLES, MUSIC & CAST
+// ============================================================================
+
+let mediaHomeData = null;
+let vpCurrent = null;
+let vpProgressTimer = null;
+let musicTracks = [];
+let musicIdx = -1;
+
+function fmtDuration(s) {
+  if (!s || Number.isNaN(s)) return '';
+  const tot = Math.floor(s);
+  const h = Math.floor(tot / 3600);
+  const m = Math.floor((tot % 3600) / 60);
+  const sec = tot % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}:${String(sec).padStart(2, '0')}`;
+}
+
+async function loadMediaHome() {
+  try {
+    const d = await api('/api/media/home');
+    mediaHomeData = d;
+    musicTracks = d.music || [];
+    const hero = document.getElementById('mediaHero');
+    const shelves = document.getElementById('mediaShelves');
+    const empty = document.getElementById('mediaEmpty');
+
+    const totalMedia = (d.movies?.length || 0) + (d.series?.length || 0) + (d.music?.length || 0);
+    if (!totalMedia) {
+      hero.classList.add('hidden');
+      shelves.innerHTML = '';
+      empty.classList.remove('hidden');
+      return;
+    }
+    empty.classList.add('hidden');
+
+    if (d.spotlight) {
+      const sp = d.spotlight;
+      const pct = sp.duration_s ? Math.min(100, Math.round(((sp.position_s || 0) / sp.duration_s) * 100)) : 0;
+      const playLbl = pct > 2 && !sp.completed ? `Resume (${fmtDuration(sp.position_s)})` : 'Play';
+      const chips = [sp.year, sp.duration_s ? fmtDuration(sp.duration_s) : null, sp.video_codec?.toUpperCase(), sp.direct_play_ok ? 'Direct Play' : 'HLS/Remux'].filter(Boolean);
+      hero.innerHTML = `
+        ${sp.has_poster ? `<img class="media-hero-bg" src="/api/media/${encodeURIComponent(sp.id)}/poster" alt="" />` : ''}
+        <div class="media-hero-scrim"></div>
+        <div class="media-hero-body">
+          <div class="row" style="gap:6px;">${chips.map((c) => `<span class="badge">${esc(c)}</span>`).join('')}</div>
+          <h1 class="media-hero-title">${esc(sp.show_title ? `${sp.show_title} — S${sp.season_num || 1}E${sp.episode_num || 1}` : sp.title)}</h1>
+          ${sp.overview ? `<p class="media-hero-overview">${esc(sp.overview)}</p>` : ''}
+          <div class="row" style="margin-top:4px;">
+            <button type="button" class="primary lg" onclick="openVideoPlayer('${esc(sp.id)}')">${iconSvg('play', 'ic ic-sm')} <span>${playLbl}</span></button>
+            <button type="button" class="lg" onclick="quickToggleWatchlist('${esc(sp.id)}', ${!sp.in_watchlist})">${sp.in_watchlist ? '✓ In Watchlist' : '+ Watchlist'}</button>
+          </div>
+        </div>`;
+      hero.classList.remove('hidden');
+    } else {
+      hero.classList.add('hidden');
+    }
+
+    const posterCard = (it, wide = false) => {
+      const pct = it.duration_s && it.position_s ? Math.min(100, Math.round((it.position_s / it.duration_s) * 100)) : 0;
+      const sub = it.kind === 'episode'
+        ? `S${it.season_num || 1}E${it.episode_num || 1} · ${it.title}`
+        : [it.year, it.duration_s ? fmtDuration(it.duration_s) : null].filter(Boolean).join(' · ');
+      return `<button type="button" class="poster-card ${wide ? 'wide' : ''}" onclick="openVideoPlayer('${esc(it.id)}')">
+        <div class="poster-art">
+          ${it.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(it.id)}/poster" alt="${esc(it.title)}" />` : iconSvg('play', 'ic ic-lg')}
+          ${!it.direct_play_ok ? '<span class="poster-badge">HLS</span>' : (it.height >= 1080 ? '<span class="poster-badge">HD</span>' : '')}
+          ${pct > 1 ? `<div class="poster-progress"><span style="width:${pct}%"></span></div>` : ''}
+        </div>
+        <span class="poster-title">${esc(it.kind === 'episode' ? (it.show_title || it.title) : it.title)}</span>
+        <span class="poster-sub">${esc(sub || 'Video')}</span>
+      </button>`;
+    };
+
+    const parts = [];
+    if (d.continue_watching?.length) {
+      parts.push(`<div class="media-shelf-hdr"><h3 class="media-shelf-title">Continue Watching</h3></div>
+        <div class="media-shelf">${d.continue_watching.map((x) => posterCard(x, true)).join('')}</div>`);
+    }
+    if (d.watchlist?.length) {
+      parts.push(`<div class="media-shelf-hdr"><h3 class="media-shelf-title">My Watchlist</h3></div>
+        <div class="media-shelf">${d.watchlist.map((x) => posterCard(x, false)).join('')}</div>`);
+    }
+    if (d.movies?.length) {
+      parts.push(`<div class="media-shelf-hdr"><h3 class="media-shelf-title">Movies</h3><span class="muted tnum" style="font-size:12px;">${d.movies.length}</span></div>
+        <div class="media-shelf">${d.movies.map((x) => posterCard(x, false)).join('')}</div>`);
+    }
+    if (d.series?.length) {
+      parts.push(`<div class="media-shelf-hdr"><h3 class="media-shelf-title">Series</h3><span class="muted tnum" style="font-size:12px;">${d.series.length}</span></div>
+        <div class="media-shelf">${d.series.map((s) => `
+          <button type="button" class="poster-card" onclick="openSeriesSheet('${esc(s.show_title)}')">
+            <div class="poster-art">
+              ${s.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(s.rep_id)}/poster" alt="${esc(s.show_title)}" />` : iconSvg('video', 'ic ic-lg')}
+              <span class="poster-badge">${s.season_count}S · ${s.episode_count}E</span>
+            </div>
+            <span class="poster-title">${esc(s.show_title)}</span>
+            <span class="poster-sub">${s.episode_count} episode${s.episode_count === 1 ? '' : 's'}</span>
+          </button>`).join('')}</div>`);
+    }
+    if (d.music?.length) {
+      parts.push(`<div class="card card-flush section-gap">
+        <div class="card-hdr"><h3>Music</h3><span class="muted tnum" style="font-size:12px;">${d.music.length} tracks</span></div>
+        <div class="list-clean">${d.music.map((t, i) => `
+          <div class="list-item list-item-clickable" onclick="playMusicTrack(${i})">
+            <div class="item-icon brand">${iconSvg('audio', 'ic ic-sm')}</div>
+            <div class="grow">
+              <div class="item-title truncate">${esc(t.title)}</div>
+              <div class="item-meta truncate">${esc([t.artist, t.album].filter(Boolean).join(' · ') || 'Audio')}</div>
+            </div>
+            <span class="muted mono tnum" style="font-size:11.5px;">${fmtDuration(t.duration_s)}</span>
+          </div>`).join('')}</div></div>`);
+    }
+    shelves.innerHTML = parts.join('');
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function scanMediaLibrary() {
+  toast('Scanning media folders…', 'sync', 2500);
+  try {
+    const r = await api('/api/media/scan', { method: 'POST' });
+    toast(`Media scan complete: +${r.added || 0} new`, 'ok');
+    loadMediaHome();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+function uploadMediaFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  initUploadEngineOnce();
+  const arr = Array.from(fileList);
+  for (const f of arr) {
+    const target = /\.(mp3|flac|m4a|opus|ogg|wav)$/i.test(f.name) ? '/Music' : '/Movies';
+    if (window.AlphaUpload) {
+      window.AlphaUpload.enqueue([f], { dirPath: target, volumeId: 'auto', visibility: 'shared', targetKind: 'media' });
+    } else {
+      uploadQueue.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, file: f, dirPath: target, volumeId: 'auto', pct: 0, status: 'queued', error: '' });
+    }
+  }
+  if (!window.AlphaUpload) {
+    renderUploadDock();
+    processUploadQueue().then(() => scanMediaLibrary());
+  }
+}
+
+async function quickToggleWatchlist(id, add) {
+  try {
+    await api(`/api/media/${encodeURIComponent(id)}/watchlist?add=${add}`, { method: 'POST' });
+    toast(add ? 'Added to Watchlist' : 'Removed from Watchlist', 'ok', 1800);
+    loadMediaHome();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+function openSeriesSheet(showTitle) {
+  const show = (mediaHomeData?.series || []).find((s) => s.show_title === showTitle);
+  if (!show) return;
+  const renderSeason = (sNum) => {
+    const sea = show.seasons.find((x) => x.season_num === sNum) || show.seasons[0];
+    return `<div class="chip-bar" style="margin-bottom:10px;">${show.seasons.map((x) =>
+      `<button type="button" class="chip ${x.season_num === sea.season_num ? 'active' : ''}" onclick="switchSeriesSeason('${esc(showTitle)}',${x.season_num})">Season ${x.season_num}</button>`
+    ).join('')}</div>
+    <div class="list-clean">${sea.episodes.map((ep) => {
+      const pct = ep.duration_s && ep.position_s ? Math.min(100, Math.round((ep.position_s / ep.duration_s) * 100)) : 0;
+      return `<div class="list-item list-item-clickable" onclick="closeGenericModal(); openVideoPlayer('${esc(ep.id)}')">
+        <div class="item-icon ${ep.completed ? 'ok' : 'brand'}">${iconSvg(ep.completed ? 'check' : 'play', 'ic ic-sm')}</div>
+        <div class="grow">
+          <div class="item-title truncate">E${ep.episode_num || 1} · ${esc(ep.title)}</div>
+          <div class="item-meta tnum">${fmtDuration(ep.duration_s)}${pct > 1 && !ep.completed ? ` · ${pct}% watched` : (ep.completed ? ' · Watched' : '')}</div>
+        </div>
+      </div>`;
+    }).join('')}</div>`;
+  };
+  infoModal({ title: showTitle, html: `<div id="seriesSheetBody">${renderSeason(show.seasons[0].season_num)}</div>` });
+}
+
+function switchSeriesSeason(showTitle, sNum) {
+  const show = (mediaHomeData?.series || []).find((s) => s.show_title === showTitle);
+  if (!show) return;
+  const sea = show.seasons.find((x) => x.season_num === sNum);
+  const el = document.getElementById('seriesSheetBody');
+  if (!sea || !el) return;
+  el.innerHTML = `<div class="chip-bar" style="margin-bottom:10px;">${show.seasons.map((x) =>
+    `<button type="button" class="chip ${x.season_num === sea.season_num ? 'active' : ''}" onclick="switchSeriesSeason('${esc(showTitle)}',${x.season_num})">Season ${x.season_num}</button>`
+  ).join('')}</div>
+  <div class="list-clean">${sea.episodes.map((ep) => `<div class="list-item list-item-clickable" onclick="closeGenericModal(); openVideoPlayer('${esc(ep.id)}')">
+    <div class="item-icon ${ep.completed ? 'ok' : 'brand'}">${iconSvg(ep.completed ? 'check' : 'play', 'ic ic-sm')}</div>
+    <div class="grow">
+      <div class="item-title truncate">E${ep.episode_num || 1} · ${esc(ep.title)}</div>
+      <div class="item-meta tnum">${fmtDuration(ep.duration_s)}</div>
+    </div>
+  </div>`).join('')}</div>`;
+}
+
+async function openVideoPlayer(mediaId) {
+  try {
+    const d = await api(`/api/media/${encodeURIComponent(mediaId)}`);
+    vpCurrent = d;
+    document.getElementById('vpTitle').textContent = d.show_title ? `${d.show_title} — S${d.season_num || 1}E${d.episode_num || 1} · ${d.title}` : d.title;
+    document.getElementById('vpMeta').textContent = [d.year, d.width && d.height ? `${d.width}×${d.height}` : null, d.video_codec?.toUpperCase(), d.audio_codec?.toUpperCase(), d.direct_play_ok ? 'Direct Play' : 'May need HLS'].filter(Boolean).join(' · ');
+
+    const v = document.getElementById('vpVideo');
+    v.innerHTML = '';
+    const subSel = document.getElementById('vpSubSel');
+    subSel.innerHTML = '<option value="">Subtitles Off</option>';
+    (d.subtitles || []).forEach((s) => {
+      const tr = document.createElement('track');
+      tr.kind = 'subtitles';
+      tr.label = s.label;
+      tr.srclang = s.lang;
+      tr.src = `/api/media/${encodeURIComponent(mediaId)}/subtitles/${encodeURIComponent(s.id)}`;
+      if (s.is_default) tr.default = true;
+      v.appendChild(tr);
+      subSel.innerHTML += `<option value="${esc(s.lang)}" ${s.is_default ? 'selected' : ''}>${esc(s.label)}</option>`;
+    });
+
+    v.src = d.hls_ready
+      ? `/api/media/${encodeURIComponent(mediaId)}/hls/master.m3u8`
+      : `/api/media/${encodeURIComponent(mediaId)}/stream`;
+    v.playbackRate = Number(document.getElementById('vpSpeedSel').value || 1);
+    document.getElementById('vpHlsBtn').textContent = d.hls_ready ? 'HLS Ready ✓' : 'Prepare HLS';
+    document.getElementById('vpTmdbBtn').classList.toggle('hidden', !(mediaHomeData?.tmdb_configured && d.kind !== 'track'));
+    document.getElementById('vpWlBtn').textContent = d.in_watchlist ? '✓ In Watchlist' : '+ Watchlist';
+
+    const nextBanner = document.getElementById('vpNextBanner');
+    if (d.next_episode) {
+      document.getElementById('vpNextTitle').textContent = `S${d.next_episode.season_num}E${d.next_episode.episode_num} · ${d.next_episode.title}`;
+      document.getElementById('vpNextBtn').onclick = () => openVideoPlayer(d.next_episode.id);
+      nextBanner.classList.remove('hidden');
+    } else {
+      nextBanner.classList.add('hidden');
+    }
+
+    openModal('videoPlayerModal');
+    v.onloadedmetadata = () => {
+      if (d.position_s > 5 && !d.completed && d.position_s < v.duration - 10) {
+        v.currentTime = d.position_s;
+      }
+      v.play().catch(() => {});
+    };
+
+    if (vpProgressTimer) clearInterval(vpProgressTimer);
+    vpProgressTimer = setInterval(saveVpProgress, 5000);
+    v.onpause = saveVpProgress;
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function saveVpProgress() {
+  const v = document.getElementById('vpVideo');
+  if (!vpCurrent || !v || !v.duration || Number.isNaN(v.currentTime)) return;
+  try {
+    await api(`/api/media/${encodeURIComponent(vpCurrent.id)}/progress`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ position_s: v.currentTime, duration_s: v.duration }),
+    });
+  } catch (_) {}
+}
+
+function closeVideoPlayer() {
+  saveVpProgress();
+  if (vpProgressTimer) clearInterval(vpProgressTimer);
+  const v = document.getElementById('vpVideo');
+  v.pause();
+  v.removeAttribute('src');
+  v.load();
+  closeModal('videoPlayerModal');
+  vpCurrent = null;
+  if (currentTab === 'media') loadMediaHome();
+}
+
+function vpSeekRel(delta) {
+  const v = document.getElementById('vpVideo');
+  if (v && v.duration) v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + delta));
+}
+
+function vpSetSpeed(rate) {
+  document.getElementById('vpVideo').playbackRate = Number(rate) || 1;
+}
+
+function vpSelectSubtitle(lang) {
+  const tracks = document.getElementById('vpVideo').textTracks;
+  for (let i = 0; i < tracks.length; i++) {
+    tracks[i].mode = (lang && tracks[i].language === lang) ? 'showing' : 'disabled';
+  }
+}
+
+async function vpTriggerHls() {
+  if (!vpCurrent) return;
+  try {
+    await api(`/api/media/${encodeURIComponent(vpCurrent.id)}/hls/prepare`, { method: 'POST' });
+    toast('HLS job queued (check Settings → Background Jobs)', 'sync', 3200);
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function vpEnrichTmdb() {
+  if (!vpCurrent) return;
+  try {
+    await api(`/api/media/${encodeURIComponent(vpCurrent.id)}/tmdb`, { method: 'POST' });
+    toast('TMDB metadata updated', 'ok');
+    openVideoPlayer(vpCurrent.id);
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function vpToggleWatchlist() {
+  if (!vpCurrent) return;
+  const next = !vpCurrent.in_watchlist;
+  await quickToggleWatchlist(vpCurrent.id, next);
+  vpCurrent.in_watchlist = next;
+  document.getElementById('vpWlBtn').textContent = next ? '✓ In Watchlist' : '+ Watchlist';
+}
+
+async function vpCastCurrent() {
+  if (!vpCurrent) return;
+  try {
+    const d = await api(`/api/media/${encodeURIComponent(vpCurrent.id)}/cast-url`, { method: 'POST' });
+    const v = document.getElementById('vpVideo');
+    const canRemote = v && v.remote && typeof v.remote.prompt === 'function';
+    infoModal({
+      title: 'Cast to TV / Remote Player',
+      html: `<div class="stack">
+        <div class="muted" style="font-size:12.5px;">Signed LAN URL (valid 2h, no login needed on same Wi-Fi):</div>
+        <div class="row-nowrap"><input class="full mono" readonly value="${esc(d.url)}" /><button type="button" class="primary sm" onclick="copyText('${esc(d.url)}','Cast URL copied')">Copy</button></div>
+        ${canRemote ? `<button type="button" class="sm" onclick="document.getElementById('vpVideo').remote.prompt().catch(()=>toast('No Cast receiver available','warn'))">Open Browser Cast Picker</button>` : ''}
+      </div>`,
+    });
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function openCastModal() {
+  try {
+    const d = await api('/api/cast/devices');
+    const devs = d.devices || [];
+    const listHtml = devs.map((c) => `
+      <div class="list-item">
+        <div class="grow"><div class="item-title">${esc(c.name)}</div><div class="item-meta mono">${esc(c.ip)}:${c.port}</div></div>
+        <button type="button" class="xs danger" onclick="deleteCastDev('${esc(c.id)}')">Remove</button>
+      </div>`).join('') || '<div class="muted" style="font-size:12.5px;padding:8px 0;">No Cast TVs saved yet.</div>';
+    infoModal({
+      title: 'Chromecast & TV Devices',
+      html: `<div class="stack">
+        <div class="callout info"><div style="font-size:12px;">mDNS discovery works best on LAN; Android Wi-Fi sometimes filters multicast. You can always add a TV IP manually or use the browser's Cast menu from the player.</div></div>
+        <div class="list-clean">${listHtml}</div>
+        <div class="row">
+          <button type="button" class="sm grow" onclick="discoverCast()">Scan LAN (mDNS)</button>
+          <button type="button" class="sm primary grow" onclick="addCastDevicePrompt()">+ Add TV IP</button>
+        </div>
+      </div>`,
+    });
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function discoverCast() {
+  toast('Scanning LAN for Cast devices…', 'sync', 2500);
+  try {
+    const r = await api('/api/cast/discover', { method: 'POST' });
+    toast(r.found ? `Found ${r.found} device(s)` : (r.note || 'No devices answered'), r.found ? 'ok' : 'warn', 3500);
+    openCastModal();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function addCastDevicePrompt() {
+  closeGenericModal();
+  const res = await openFormModal({
+    title: 'Add Cast Device',
+    fields: [
+      { name: 'name', label: 'Friendly name', placeholder: 'Living Room TV', required: true },
+      { name: 'ip', label: 'LAN IP address', placeholder: '192.168.29.xxx', required: true },
+    ],
+    submitText: 'Save TV',
+  });
+  if (!res) return;
+  try {
+    await api('/api/cast/devices', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(res) });
+    toast('Cast TV saved', 'ok');
+    openCastModal();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function deleteCastDev(id) {
+  await api(`/api/cast/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  openCastModal();
+}
+
+// Persistent Music Mini-Player
+function playMusicTrack(idx) {
+  if (!musicTracks[idx]) return;
+  musicIdx = idx;
+  const t = musicTracks[idx];
+  const a = document.getElementById('musicAudio');
+  a.src = `/api/media/${encodeURIComponent(t.id)}/stream`;
+  a.play().catch(() => {});
+  document.getElementById('musicBar').classList.remove('hidden');
+  document.getElementById('musicTitle').textContent = t.artist ? `${t.title} — ${t.artist}` : t.title;
+  document.getElementById('musicPlayBtn').textContent = '❚❚';
+  a.ontimeupdate = () => {
+    if (a.duration) {
+      document.getElementById('musicScrub').value = String(Math.round((a.currentTime / a.duration) * 100));
+      document.getElementById('musicTime').textContent = `${fmtDuration(a.currentTime)} / ${fmtDuration(a.duration)}`;
+    }
+  };
+  a.onended = () => musicNext();
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist || '', album: t.album || 'Alpha Cloud' });
+    navigator.mediaSession.setActionHandler('previoustrack', musicPrev);
+    navigator.mediaSession.setActionHandler('nexttrack', musicNext);
+  }
+}
+function musicTogglePlay() {
+  const a = document.getElementById('musicAudio');
+  if (a.paused) { a.play(); document.getElementById('musicPlayBtn').textContent = '❚❚'; }
+  else { a.pause(); document.getElementById('musicPlayBtn').textContent = '▶'; }
+}
+function musicPrev() { if (musicTracks.length) playMusicTrack((musicIdx - 1 + musicTracks.length) % musicTracks.length); }
+function musicNext() { if (musicTracks.length) playMusicTrack((musicIdx + 1) % musicTracks.length); }
+function musicSeek(pct) { const a = document.getElementById('musicAudio'); if (a.duration) a.currentTime = (Number(pct) / 100) * a.duration; }
+function musicClose() { const a = document.getElementById('musicAudio'); a.pause(); document.getElementById('musicBar').classList.add('hidden'); }
+
+// ============================================================================
+// v4: ENCRYPTED WHATSAPP BACKUP VAULT
+// ============================================================================
+
+function updateVaultPwMeter(pw) {
+  const fill = document.getElementById('waPwMeterFill');
+  if (!fill) return;
+  let score = 0;
+  if (pw.length >= 8) score += 30;
+  if (pw.length >= 12) score += 25;
+  if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 20;
+  if (/\d|[^A-Za-z0-9]/.test(pw)) score += 25;
+  fill.style.width = `${Math.min(100, score)}%`;
+  fill.style.background = score >= 75 ? 'var(--ok)' : score >= 50 ? 'var(--warn)' : 'var(--danger)';
+}
+
+async function loadWhatsappVault() {
+  try {
+    const [st, items] = await Promise.all([api('/api/whatsapp/local-status'), api('/api/whatsapp/items')]);
+    const probe = document.getElementById('waLocalProbe');
+    if (probe) {
+      probe.textContent = st.accessible
+        ? `Host path accessible (${st.databases_found?.length || 0} local backup DB(s) found — explicit upload required)`
+        : `Host path status: restricted or absent (${st.android_path})`;
+    }
+    const list = items.items || [];
+    const box = document.getElementById('waItemsList');
+    box.innerHTML = list.length ? list.map((it) => `
+      <div class="list-item">
+        <div class="item-icon brand">${iconSvg('lock', 'ic ic-sm')}</div>
+        <div class="grow">
+          <div class="item-title truncate">${esc(it.title)} <span class="badge">${esc(it.kind)}</span></div>
+          <div class="item-meta tnum truncate">${fmtBytes(it.original_size)} → ${fmtBytes(it.encrypted_size)} enc${it.message_count ? ` · ${it.message_count} msgs` : ''}${it.date_range ? ` · ${esc(it.date_range)}` : ''}</div>
+        </div>
+        <div class="row-nowrap shrink-0" style="gap:4px;">
+          ${it.kind === 'chat_export' ? `<button type="button" class="xs primary" onclick="unlockWhatsappChat('${esc(it.id)}','${esc(it.title)}')">Read</button>` : ''}
+          <button type="button" class="xs" onclick="verifyVaultItem('${esc(it.id)}')">Verify</button>
+          <a class="btn xs" href="/api/whatsapp/items/${esc(it.id)}/download-encrypted" title="Download encrypted archive">.acv1</a>
+          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteVaultItem('${esc(it.id)}','${esc(it.title)}')" aria-label="Delete">${iconSvg('trash', 'ic ic-sm')}</button>
+        </div>
+      </div>`).join('') : '<div class="empty-state" style="padding:28px;"><span>No encrypted WhatsApp backups stored yet.</span></div>';
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function uploadWhatsappBackup() {
+  const fileEl = document.getElementById('waFileIn');
+  const f = fileEl.files[0];
+  const pass = document.getElementById('waPassIn').value;
+  if (!f || pass.length < 8) return toast('Select a file and passphrase (8+ chars)', 'warn');
+  const waKind = document.getElementById('waKindSel').value;
+  const waTitle = document.getElementById('waTitleIn').value.trim() || f.name;
+  // Route backups > 4 MiB through the Turbo v2 resumable chunk engine (no 64 MiB limit!)
+  if (window.AlphaUpload && f.size > 4 * 1024 * 1024) {
+    initUploadEngineOnce();
+    window.AlphaUpload.enqueue([f], {
+      dirPath: '/Backups/WhatsApp',
+      volumeId: 'auto',
+      visibility: 'private',
+      targetKind: 'whatsapp',
+      targetMeta: { kind: waKind, title: waTitle },
+      passphrase: pass, // RAM only — never stored in IndexedDB or SQLite
+      onComplete: () => {
+        toast('Encrypted & stored in Vault', 'ok');
+        loadWhatsappVault();
+        loadOverview();
+      },
+    });
+    document.getElementById('waPassIn').value = '';
+    document.getElementById('waTitleIn').value = '';
+    fileEl.value = '';
+    updateVaultPwMeter('');
+    toast('Uploading large backup via Turbo Engine…', 'sync', 2800);
+    return;
+  }
+  const btn = document.getElementById('waUploadBtn');
+  btn.disabled = true;
+  btn.textContent = 'Encrypting & Uploading…';
+  try {
+    const fd = new FormData();
+    fd.append('kind', waKind);
+    fd.append('title', waTitle);
+    fd.append('passphrase', pass);
+    fd.append('volume_id', 'auto');
+    fd.append('file', f);
+    await api('/api/whatsapp/upload', { method: 'POST', body: fd });
+    document.getElementById('waPassIn').value = '';
+    document.getElementById('waTitleIn').value = '';
+    fileEl.value = '';
+    updateVaultPwMeter('');
+    toast('Encrypted & stored in Vault', 'ok');
+    loadWhatsappVault();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
+  finally {
+    btn.disabled = false;
+    btn.textContent = 'Encrypt & Upload to Vault';
+  }
+}
+
+async function unlockWhatsappChat(id, title) {
+  const res = await openFormModal({
+    title: `Unlock "${title}"`,
+    note: 'Decrypted strictly in RAM for viewing — plaintext is never saved to disk.',
+    fields: [{ name: 'pass', label: 'Vault passphrase', type: 'password', required: true }],
+    submitText: 'Unlock',
+  });
+  if (!res) return;
+  try {
+    const d = await api(`/api/whatsapp/items/${encodeURIComponent(id)}/decrypt-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: res.pass, offset: 0, limit: 150 }),
+    });
+    const msgsHtml = (d.messages || []).map((m) => m.system
+      ? `<div class="chat-msg system">${esc(m.text)}</div>`
+      : `<div class="chat-msg"><div class="chat-sender">${esc(m.sender)}</div>${esc(m.text)}<div class="chat-ts">${esc(m.ts)}</div></div>`).join('');
+    infoModal({
+      title: `${title} (${d.total} messages)`,
+      html: `<div class="chat-stream">${msgsHtml || '<div class="muted">No messages found.</div>'}</div>
+        <div class="muted" style="font-size:11.5px;margin-top:6px;">Showing up to ${d.messages.length} of ${d.total} messages. Close to lock immediately.</div>`,
+    });
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function verifyVaultItem(id) {
+  try {
+    const r = await api(`/api/whatsapp/items/${encodeURIComponent(id)}/verify`, { method: 'POST' });
+    infoModal({
+      title: r.ok ? 'Vault Integrity Verified' : 'Vault Integrity Warning',
+      html: `<span class="badge ${r.ok ? 'ok' : 'danger'}">${esc(r.detail)}</span><pre class="log-terminal" style="background:var(--bg-subtle);color:var(--text-sec);border:1px solid var(--border);border-radius:10px;min-height:auto;margin-top:8px;">${esc(r.actual_sha256)}</pre>`,
+    });
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function deleteVaultItem(id, title) {
+  const ok = await confirmModal({ title: 'Delete Encrypted Backup?', message: `"${title}" will be permanently removed from disk.`, confirmText: 'Delete Forever', danger: true });
+  if (!ok) return;
+  try {
+    await api(`/api/whatsapp/items/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('Vault backup deleted', 'ok');
+    loadWhatsappVault();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+// ============================================================================
+// v4: BACKGROUND JOBS, THERMAL & OPTIONAL TMDB SETTINGS
+// ============================================================================
+
+async function loadJobsPanel() {
+  try {
+    const [jr, hr] = await Promise.all([api('/api/jobs'), api('/api/system/health-detail')]);
+    const sub = document.getElementById('jobsThermalSub');
+    if (sub) {
+      const ff = hr.ffmpeg || {};
+      sub.textContent = `Thermal: ${hr.thermal_state}${hr.battery_temp_c != null ? ` (${hr.battery_temp_c}°C)` : ''} · FFmpeg: ${ff.ffmpeg ? (ff.h264_mediacodec ? 'MediaCodec HW' : 'CPU x264') : 'Missing'}`;
+    }
+    const jobs = jr.jobs || [];
+    const box = document.getElementById('jobsList');
+    if (box) {
+      box.innerHTML = jobs.length ? jobs.map((j) => `
+        <div class="list-item">
+          <div class="grow">
+            <div class="item-title">${esc(j.kind)} <span class="badge ${j.status === 'done' ? 'ok' : j.status === 'failed' ? 'danger' : 'brand'}">${esc(j.status)}</span></div>
+            <div class="item-meta truncate">${esc(j.message)}</div>
+          </div>
+          <span class="mono tnum muted" style="font-size:11.5px;">${j.progress_pct}%</span>
+        </div>`).join('') : '<div class="muted" style="padding:14px 20px;font-size:12.5px;">No background jobs yet.</div>';
+    }
+  } catch (_) {}
+}
+
+async function loadTmdbSetting() {
+  if (!currentUser || currentUser.role !== 'admin') return;
+  try {
+    const d = await api('/api/settings/tmdb');
+    const b = document.getElementById('tmdbStatusBadge');
+    if (b) { b.textContent = d.configured ? 'Enabled' : 'Offline'; b.className = `badge ${d.configured ? 'ok' : ''}`; }
+  } catch (_) {}
+}
+
+async function saveTmdbKey() {
+  if (!currentUser || currentUser.role !== 'admin') return toast('Admin only', 'warn');
+  try {
+    const r = await api('/api/settings/tmdb', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ api_key: document.getElementById('tmdbKeyIn').value.trim() }),
+    });
+    document.getElementById('tmdbKeyIn').value = '';
+    toast(r.configured ? 'TMDB enabled' : 'TMDB disabled (offline mode)', 'ok');
+    loadTmdbSetting();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+// Boot Alpha Cloud
+boot();

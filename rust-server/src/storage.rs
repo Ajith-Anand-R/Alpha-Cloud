@@ -1,0 +1,1186 @@
+use crate::config::{AppConfig, StorageRootCfg};
+use crate::db::{now_ts, Database};
+use crate::security::{normalize_virtual_path, safe_join_root};
+use regex::Regex;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+pub const VFAT_MAX_FILE_BYTES: i64 = 4_294_967_295;
+
+/// Hardware-accelerated streaming SHA-256 (uses ARMv8 SHA2 instructions on Redmi A3x).
+pub fn compute_sha256(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn detect_fs_type(path: &Path) -> String {
+    let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
+        return "local".into();
+    };
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target_s = target.to_string_lossy();
+    let mut best_mnt = "";
+    let mut best_fs = "unknown";
+    for line in mounts.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(_), Some(mnt), Some(fstype)) = (it.next(), it.next(), it.next()) else { continue };
+        let prefix = if mnt == "/" { "/".to_string() } else { format!("{}/", mnt.trim_end_matches('/')) };
+        if target_s.as_ref() == mnt || target_s.starts_with(&prefix) {
+            if mnt.len() > best_mnt.len() {
+                best_mnt = mnt;
+                best_fs = fstype;
+            }
+        }
+    }
+    best_fs.to_string()
+}
+
+#[cfg(unix)]
+fn disk_usage(path: &Path) -> Option<(i64, i64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = stat.f_frsize as i128;
+    let total = (stat.f_blocks as i128 * frsize).max(0) as i64;
+    let free = (stat.f_bavail as i128 * frsize).max(0) as i64;
+    Some((total, free))
+}
+
+#[cfg(not(unix))]
+fn disk_usage(_path: &Path) -> Option<(i64, i64)> {
+    Some((100 * 1024 * 1024 * 1024, 50 * 1024 * 1024 * 1024))
+}
+
+fn probe_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".alpha_cloud_probe");
+    if fs::write(&probe, b"ok").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn guess_mime(name: &str) -> String {
+    mime_guess::from_path(name)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
+}
+
+fn file_row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "virtual_path": r.get::<_, String>(1)?,
+        "parent_path": r.get::<_, String>(2)?,
+        "name": r.get::<_, String>(3)?,
+        "is_dir": r.get::<_, i64>(4)?,
+        "volume_id": r.get::<_, String>(5)?,
+        "rel_path": r.get::<_, String>(6)?,
+        "size_bytes": r.get::<_, i64>(7)?,
+        "mime_type": r.get::<_, String>(8)?,
+        "sha256": r.get::<_, Option<String>>(9)?,
+        "is_favorite": r.get::<_, i64>(10)?,
+        "is_trashed": r.get::<_, i64>(11)?,
+        "trashed_at": r.get::<_, Option<i64>>(12)?,
+        "replicated_to": r.get::<_, Option<String>>(13)?,
+        "created_at": r.get::<_, i64>(14)?,
+        "updated_at": r.get::<_, i64>(15)?,
+        "owner_id": r.get::<_, Option<i64>>(16).unwrap_or(None),
+        "visibility": r.get::<_, String>(17).unwrap_or_else(|_| "shared".into()),
+        "version_num": r.get::<_, i64>(18).unwrap_or(1),
+    }))
+}
+
+const FILE_COLS: &str = "id, virtual_path, parent_path, name, is_dir, volume_id, rel_path, size_bytes, mime_type, sha256, is_favorite, is_trashed, trashed_at, replicated_to, created_at, updated_at, owner_id, visibility, version_num";
+
+#[derive(Clone)]
+pub struct StorageManager {
+    pub db: Database,
+    cfg: AppConfig,
+    pub uploads_tmp: PathBuf,
+}
+
+impl StorageManager {
+    pub fn new(db: Database, cfg: AppConfig) -> Self {
+        let uploads_tmp = cfg.paths.uploads_tmp.clone();
+        let mgr = Self { db, cfg, uploads_tmp };
+        let _ = mgr.refresh_volumes();
+        mgr
+    }
+
+    pub fn refresh_volumes(&self) -> Vec<Value> {
+        let now = now_ts();
+        let mut configured: Vec<StorageRootCfg> = self.cfg.storage.roots.clone();
+
+        if self.cfg.storage.auto_discover_external && Path::new("/storage").is_dir() {
+            if let Ok(re) = Regex::new(r"^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$") {
+                if let Ok(entries) = fs::read_dir("/storage") {
+                    for ent in entries.flatten() {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        if re.is_match(&name) {
+                            let base = ent.path().to_string_lossy().to_string();
+                            if !configured.iter().any(|r| r.path.starts_with(&base)) {
+                                configured.push(StorageRootCfg {
+                                    id: format!("ext_{}", name.to_lowercase()),
+                                    label: format!("External Volume ({name})"),
+                                    path: ent.path().join("CloudHub").to_string_lossy().to_string(),
+                                    priority: 3,
+                                    min_free_mb: 512,
+                                    max_file_size_bytes: VFAT_MAX_FILE_BYTES,
+                                    role: "external".into(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let conn = self.db.lock();
+        let _ = conn.execute("UPDATE storage_volumes SET online = 0", []);
+
+        for root in &configured {
+            let raw_path = Path::new(&root.path);
+            let parent_exists = raw_path.parent().map(|p| p.exists()).unwrap_or(raw_path.exists());
+            let mut writable = false;
+            let mut online = false;
+            let mut total_b = 0i64;
+            let mut free_b = 0i64;
+            let mut fs_type = "unknown".to_string();
+
+            if parent_exists || raw_path.exists() {
+                writable = probe_writable(raw_path);
+                if raw_path.exists() {
+                    if let Some((t, f)) = disk_usage(raw_path) {
+                        total_b = t;
+                        free_b = f;
+                        online = true;
+                        fs_type = detect_fs_type(raw_path);
+                    }
+                }
+            }
+
+            let mut max_file = root.max_file_size_bytes;
+            if (fs_type == "vfat" || fs_type == "msdos") && max_file == 0 {
+                max_file = VFAT_MAX_FILE_BYTES;
+            } else if matches!(fs_type.as_str(), "exfat" | "f2fs" | "ext4" | "ntfs") && max_file == VFAT_MAX_FILE_BYTES {
+                // Remove stale FAT32 4 GiB limit automatically when an exFAT/f2fs/ext4 card is mounted
+                max_file = 0;
+            }
+            let label = if root.label.is_empty() { root.id.clone() } else { root.label.clone() };
+
+            let _ = conn.execute(
+                "INSERT INTO storage_volumes (id, label, path, fs_type, role, priority, min_free_mb, max_file_size, enabled, online, writable, total_bytes, free_bytes, last_seen_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(id) DO UPDATE SET label=excluded.label, path=excluded.path, fs_type=excluded.fs_type, role=excluded.role, \
+                 priority=excluded.priority, min_free_mb=excluded.min_free_mb, max_file_size=excluded.max_file_size, \
+                 online=excluded.online, writable=excluded.writable, total_bytes=excluded.total_bytes, free_bytes=excluded.free_bytes, last_seen_at=excluded.last_seen_at",
+                params![
+                    root.id, label, root.path, fs_type, root.role, root.priority, root.min_free_mb, max_file,
+                    if online { 1 } else { 0 }, if writable { 1 } else { 0 }, total_b, free_b, now
+                ],
+            );
+        }
+
+        let mut stmt = match conn.prepare(
+            "SELECT id, label, path, fs_type, role, priority, min_free_mb, max_file_size, enabled, online, writable, total_bytes, free_bytes, last_seen_at \
+             FROM storage_volumes ORDER BY priority ASC, id ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "label": r.get::<_, String>(1)?,
+                "path": r.get::<_, String>(2)?,
+                "fs_type": r.get::<_, String>(3)?,
+                "role": r.get::<_, String>(4)?,
+                "priority": r.get::<_, i64>(5)?,
+                "min_free_mb": r.get::<_, i64>(6)?,
+                "max_file_size": r.get::<_, i64>(7)?,
+                "enabled": r.get::<_, i64>(8)?,
+                "online": r.get::<_, i64>(9)?,
+                "writable": r.get::<_, i64>(10)?,
+                "total_bytes": r.get::<_, i64>(11)?,
+                "free_bytes": r.get::<_, i64>(12)?,
+                "last_seen_at": r.get::<_, i64>(13)?,
+            }))
+        })
+        .map(|it| it.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn get_volume(&self, volume_id: &str) -> Option<Value> {
+        let conn = self.db.lock();
+        conn.query_row(
+            "SELECT id, label, path, fs_type, role, priority, min_free_mb, max_file_size, enabled, online, writable, total_bytes, free_bytes, last_seen_at \
+             FROM storage_volumes WHERE id = ?",
+            params![volume_id],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "label": r.get::<_, String>(1)?,
+                    "path": r.get::<_, String>(2)?,
+                    "online": r.get::<_, i64>(9)?,
+                    "writable": r.get::<_, i64>(10)?,
+                    "free_bytes": r.get::<_, i64>(12)?,
+                }))
+            },
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
+    pub fn select_volume(&self, size_bytes: i64, preferred: Option<&str>, vpath: &str) -> Result<Value, String> {
+        let volumes = self.refresh_volumes();
+        let mut candidates: Vec<Value> = volumes
+            .into_iter()
+            .filter(|v| {
+                v["enabled"].as_i64().unwrap_or(0) == 1
+                    && v["online"].as_i64().unwrap_or(0) == 1
+                    && v["writable"].as_i64().unwrap_or(0) == 1
+                    && (v["free_bytes"].as_i64().unwrap_or(0) - size_bytes
+                        >= v["min_free_mb"].as_i64().unwrap_or(512) * 1024 * 1024)
+                    && {
+                        let mf = v["max_file_size"].as_i64().unwrap_or(0);
+                        mf == 0 || size_bytes <= mf
+                    }
+            })
+            .collect();
+
+        if let Some(pref) = preferred {
+            if !pref.is_empty() && pref != "auto" {
+                if let Some(found) = candidates.into_iter().find(|c| c["id"].as_str() == Some(pref)) {
+                    return Ok(found);
+                }
+                return Err(format!("Requested storage volume '{pref}' is unavailable or has insufficient space"));
+            }
+        }
+        if candidates.is_empty() {
+            return Err("No online storage volume has sufficient free space or supports this file size".into());
+        }
+
+        if size_bytes >= 50 * 1024 * 1024 || vpath.starts_with("/Backups") || vpath.starts_with("/CCTV") {
+            candidates.sort_by(|a, b| {
+                b["free_bytes"].as_i64().cmp(&a["free_bytes"].as_i64())
+                    .then_with(|| a["priority"].as_i64().cmp(&b["priority"].as_i64()))
+            });
+        } else {
+            candidates.sort_by(|a, b| {
+                a["priority"].as_i64().cmp(&b["priority"].as_i64())
+                    .then_with(|| b["free_bytes"].as_i64().cmp(&a["free_bytes"].as_i64()))
+            });
+        }
+        Ok(candidates.remove(0))
+    }
+
+    pub fn resolve_physical_path(&self, volume_id: &str, rel_path: &str) -> Result<PathBuf, String> {
+        let vol = self
+            .get_volume(volume_id)
+            .ok_or_else(|| format!("Unknown storage volume: {volume_id}"))?;
+        if vol["online"].as_i64().unwrap_or(0) != 1 {
+            let lbl = vol["label"].as_str().unwrap_or(volume_id);
+            return Err(format!("Storage volume '{lbl}' is currently disconnected/offline"));
+        }
+        safe_join_root(Path::new(vol["path"].as_str().unwrap_or("")), rel_path)
+    }
+
+    pub fn ensure_dir(&self, virtual_dir: &str, volume_id: &str) -> Result<Value, String> {
+        let vpath = normalize_virtual_path(virtual_dir)?;
+        if vpath == "/" {
+            return Ok(json!({ "virtual_path": "/", "is_dir": 1 }));
+        }
+        let parts: Vec<&str> = vpath.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        let mut cur = String::new();
+        let mut last_rec = json!({ "virtual_path": vpath, "is_dir": 1 });
+
+        for part in parts {
+            let parent = if cur.is_empty() { "/".to_string() } else { cur.clone() };
+            cur = format!("{cur}/{part}");
+
+            let existing = {
+                let conn = self.db.lock();
+                conn.query_row(
+                    &format!("SELECT {FILE_COLS} FROM files WHERE virtual_path = ?"),
+                    params![cur],
+                    file_row_to_json,
+                )
+                .optional()
+                .unwrap_or(None)
+            };
+
+            if let Some(rec) = existing {
+                if rec["is_dir"].as_i64().unwrap_or(0) != 1 {
+                    return Err(format!("Path conflict: '{cur}' is a file"));
+                }
+                last_rec = rec;
+                continue;
+            }
+
+            let pref = if volume_id == "auto" { None } else { Some(volume_id) };
+            let vol = self.select_volume(0, pref, &cur)?;
+            let rel = cur.trim_start_matches('/');
+            let phys = safe_join_root(Path::new(vol["path"].as_str().unwrap_or("")), rel)?;
+            fs::create_dir_all(&phys).map_err(|e| format!("mkdir failed: {e}"))?;
+            let fid = Uuid::new_v4().simple().to_string();
+            let now = now_ts();
+            let vid = vol["id"].as_str().unwrap_or("").to_string();
+            let conn = self.db.lock();
+            let _ = conn.execute(
+                "INSERT INTO files (id, virtual_path, parent_path, name, is_dir, volume_id, rel_path, size_bytes, mime_type, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, 1, ?, ?, 0, 'inode/directory', ?, ?)",
+                params![fid, cur, parent, part, vid, rel, now, now],
+            );
+            last_rec = conn
+                .query_row(
+                    &format!("SELECT {FILE_COLS} FROM files WHERE id = ?"),
+                    params![fid],
+                    file_row_to_json,
+                )
+                .unwrap_or(last_rec);
+        }
+        Ok(last_rec)
+    }
+
+    pub fn list_dir(&self, parent_vpath: &str, include_trashed: bool, search: Option<&str>, favorites_only: bool) -> Result<Vec<Value>, String> {
+        let vols: HashMap<String, Value> = self
+            .refresh_volumes()
+            .into_iter()
+            .filter_map(|v| {
+                let id = v["id"].as_str().map(|s| s.to_string())?;
+                Some((id, v))
+            })
+            .collect();
+        let parent = normalize_virtual_path(parent_vpath)?;
+        let trashed_i = if include_trashed { 1 } else { 0 };
+        let conn = self.db.lock();
+
+        let (sql, q_opt): (String, Option<String>) = if let Some(s) = search.filter(|x| !x.is_empty()) {
+            (
+                format!("SELECT {FILE_COLS} FROM files WHERE is_trashed = ? AND (name LIKE ? OR virtual_path LIKE ?) ORDER BY is_dir DESC, updated_at DESC LIMIT 500"),
+                Some(format!("%{s}%")),
+            )
+        } else if favorites_only {
+            (
+                format!("SELECT {FILE_COLS} FROM files WHERE is_trashed = ? AND is_favorite = 1 ORDER BY is_dir DESC, updated_at DESC LIMIT 500"),
+                None,
+            )
+        } else if !include_trashed {
+            (
+                format!("SELECT {FILE_COLS} FROM files WHERE is_trashed = ? AND parent_path = ? ORDER BY is_dir DESC, updated_at DESC LIMIT 500"),
+                Some(parent),
+            )
+        } else {
+            (
+                format!("SELECT {FILE_COLS} FROM files WHERE is_trashed = ? ORDER BY is_dir DESC, updated_at DESC LIMIT 500"),
+                None,
+            )
+        };
+
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut rows: Vec<Value> = if search.is_some_and(|x| !x.is_empty()) {
+            let q = q_opt.unwrap_or_default();
+            stmt.query_map(params![trashed_i, q, q], file_row_to_json)
+        } else if let Some(p) = q_opt {
+            stmt.query_map(params![trashed_i, p], file_row_to_json)
+        } else {
+            stmt.query_map(params![trashed_i], file_row_to_json)
+        }
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+        for item in &mut rows {
+            let vid = item["volume_id"].as_str().unwrap_or("").to_string();
+            let v = vols.get(&vid);
+            let online = v.map(|x| x["online"].as_i64().unwrap_or(0) == 1).unwrap_or(false);
+            let lbl = v.and_then(|x| x["label"].as_str()).unwrap_or(&vid).to_string();
+            if let Some(m) = item.as_object_mut() {
+                m.insert("volume_online".into(), json!(online));
+                m.insert("volume_label".into(), json!(lbl));
+            }
+        }
+        Ok(rows)
+    }
+
+    pub fn list_recent(&self, limit: i64) -> Vec<Value> {
+        let vols: HashMap<String, Value> = self
+            .refresh_volumes()
+            .into_iter()
+            .filter_map(|v| {
+                let id = v["id"].as_str().map(|s| s.to_string())?;
+                Some((id, v))
+            })
+            .collect();
+        let conn = self.db.lock();
+        let mut stmt = match conn.prepare(
+            &format!("SELECT {FILE_COLS} FROM files WHERE is_dir = 0 AND is_trashed = 0 ORDER BY updated_at DESC LIMIT ?"),
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let mut out: Vec<Value> = stmt
+            .query_map(params![limit], file_row_to_json)
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        for item in &mut out {
+            let vid = item["volume_id"].as_str().unwrap_or("").to_string();
+            let online = vols.get(&vid).map(|x| x["online"].as_i64().unwrap_or(0) == 1).unwrap_or(false);
+            if let Some(m) = item.as_object_mut() {
+                m.insert("volume_online".into(), json!(online));
+            }
+        }
+        out
+    }
+
+    fn should_replicate(&self, vpath: &str) -> bool {
+        if !self.cfg.storage.replicate_critical {
+            return false;
+        }
+        self.cfg
+            .storage
+            .critical_folders
+            .iter()
+            .any(|f| vpath.starts_with(&format!("/{}/", f.trim_matches('/'))))
+    }
+
+    fn replicate_file(&self, src_phys: &Path, rel: &str, primary_vid: &str, size_bytes: i64) -> Option<String> {
+        for v in self.refresh_volumes() {
+            let vid = v["id"].as_str().unwrap_or("");
+            if vid == primary_vid || v["online"].as_i64().unwrap_or(0) != 1 || v["writable"].as_i64().unwrap_or(0) != 1 {
+                continue;
+            }
+            if v["free_bytes"].as_i64().unwrap_or(0) - size_bytes < v["min_free_mb"].as_i64().unwrap_or(512) * 1024 * 1024 {
+                continue;
+            }
+            let mf = v["max_file_size"].as_i64().unwrap_or(0);
+            if mf > 0 && size_bytes > mf {
+                continue;
+            }
+            if let Ok(dst) = safe_join_root(Path::new(v["path"].as_str().unwrap_or("")), &format!("_replicas/{rel}")) {
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::copy(src_phys, &dst).is_ok() {
+                    return Some(vid.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn save_uploaded_stream(
+        &self,
+        virtual_dest_dir: &str,
+        filename: &str,
+        src_path: &Path,
+        volume_id: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<Value, String> {
+        self.finalize_staged_file(
+            virtual_dest_dir,
+            filename,
+            src_path,
+            volume_id,
+            None,
+            "shared",
+            expected_sha256,
+            false,
+        )
+    }
+
+    /// Finalize an uploaded/staged file into its destination path.
+    /// When `fast_async_post` is true and no `expected_sha256` was provided, skips synchronous
+    /// full-file SHA-256 re-read and critical-folder replication so HTTP 200 returns in <20ms
+    /// (background worker fills `sha256` and runs replication immediately afterward).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_staged_file(
+        &self,
+        virtual_dest_dir: &str,
+        filename: &str,
+        src_path: &Path,
+        volume_id: &str,
+        owner_id: Option<i64>,
+        visibility: &str,
+        expected_sha256: Option<&str>,
+        fast_async_post: bool,
+    ) -> Result<Value, String> {
+        let clean_name = Path::new(filename)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if clean_name.is_empty() || clean_name == "." || clean_name == ".." {
+            return Err("Invalid filename".into());
+        }
+        let parent_vpath = normalize_virtual_path(virtual_dest_dir)?;
+        self.ensure_dir(&parent_vpath, "auto")?;
+        let target_vpath = normalize_virtual_path(&format!("{}/{}", parent_vpath.trim_end_matches('/'), clean_name))?;
+        let size_bytes = fs::metadata(src_path).map_err(|e| format!("stat failed: {e}"))?.len() as i64;
+        let vis = if visibility == "private" { "private" } else { "shared" };
+
+        let actual_sha: Option<String> = if expected_sha256.is_some_and(|s| !s.is_empty()) || !fast_async_post {
+            let h = compute_sha256(src_path)?;
+            if let Some(exp) = expected_sha256.filter(|s| !s.is_empty()) {
+                if !h.eq_ignore_ascii_case(exp) {
+                    return Err("Checksum mismatch: upload corrupted".into());
+                }
+            }
+            Some(h)
+        } else {
+            None
+        };
+
+        let pref = if volume_id == "auto" { None } else { Some(volume_id) };
+        let vol = self.select_volume(size_bytes, pref, &target_vpath)?;
+        let vid = vol["id"].as_str().unwrap_or("").to_string();
+        let rel = target_vpath.trim_start_matches('/');
+        let phys = safe_join_root(Path::new(vol["path"].as_str().unwrap_or("")), rel)?;
+        if let Some(parent) = phys.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        }
+
+        let now = now_ts();
+        // Look up existing record & archive its physical file BEFORE overwriting `phys`!
+        let existing: Option<(String, String, String, i64, Option<String>, i64)> = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT id, volume_id, rel_path, size_bytes, sha256, version_num FROM files WHERE virtual_path = ?",
+                params![target_vpath],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let should_archive = match (&existing, &actual_sha) {
+            (Some((_, _, _, old_size, old_sha, _)), Some(new_sha)) => {
+                *old_size > 0 && old_sha.as_deref() != Some(new_sha.as_str())
+            }
+            (Some((_, _, _, old_size, _, _)), None) => *old_size > 0,
+            _ => false,
+        };
+
+        if let Some((ref id, ref old_vid, ref old_rel, old_size, ref old_sha, old_ver)) = existing {
+            if should_archive {
+                let conn = self.db.lock();
+                if let Some(old_vol) = conn
+                    .query_row("SELECT path FROM storage_volumes WHERE id = ? AND online = 1", params![old_vid], |r| r.get::<_, String>(0))
+                    .optional()
+                    .unwrap_or(None)
+                {
+                    let ver_rel = format!("_versions/{id}/v{old_ver}");
+                    if let (Ok(old_p), Ok(ver_p)) = (safe_join_root(Path::new(&old_vol), old_rel), safe_join_root(Path::new(&old_vol), &ver_rel)) {
+                        if let Some(vp) = ver_p.parent() {
+                            let _ = fs::create_dir_all(vp);
+                        }
+                        if old_p.is_file() && fs::copy(&old_p, &ver_p).is_ok() {
+                            let _ = conn.execute(
+                                "INSERT INTO file_versions (id, file_id, version_num, volume_id, rel_path, size_bytes, sha256, created_by, created_at) \
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                params![Uuid::new_v4().simple().to_string(), id, old_ver, old_vid, ver_rel, old_size, old_sha, owner_id, now],
+                            );
+                            // Keep latest 5 versions to preserve Android SD/internal space
+                            let excess: Vec<(String, String, String)> = conn
+                                .prepare("SELECT id, volume_id, rel_path FROM file_versions WHERE file_id = ? ORDER BY version_num DESC LIMIT -1 OFFSET 5")
+                                .and_then(|mut st| {
+                                    let rs = st.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                                    Ok(rs.filter_map(Result::ok).collect())
+                                })
+                                .unwrap_or_default();
+                            for (ev_id, ev_vid, ev_rel) in excess {
+                                if let Some(ev_root) = conn
+                                    .query_row("SELECT path FROM storage_volumes WHERE id = ?", params![ev_vid], |r| r.get::<_, String>(0))
+                                    .optional()
+                                    .unwrap_or(None)
+                                {
+                                    if let Ok(ep) = safe_join_root(Path::new(&ev_root), &ev_rel) {
+                                        let _ = fs::remove_file(ep);
+                                    }
+                                }
+                                let _ = conn.execute("DELETE FROM file_versions WHERE id = ?", params![ev_id]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // O(1) instant atomic rename when staged on the same volume! Falls back to copy if cross-device.
+        if fs::rename(src_path, &phys).is_err() {
+            fs::copy(src_path, &phys).map_err(|e| format!("move failed: {e}"))?;
+            let _ = fs::remove_file(src_path);
+        }
+
+        let mime = guess_mime(&clean_name);
+        let replicated_to = if !fast_async_post && self.should_replicate(&target_vpath) {
+            self.replicate_file(&phys, rel, &vid, size_bytes)
+        } else {
+            None
+        };
+
+        let conn = self.db.lock();
+        let fid = if let Some((id, _, _, _, _, old_ver)) = existing {
+            let next_ver = if should_archive { old_ver + 1 } else { old_ver };
+            let _ = conn.execute(
+                "UPDATE files SET volume_id=?, rel_path=?, size_bytes=?, mime_type=?, sha256=?, is_trashed=0, trashed_at=NULL, replicated_to=?, owner_id=COALESCE(?, owner_id), visibility=?, version_num=?, updated_at=? WHERE id=?",
+                params![vid, rel, size_bytes, mime, actual_sha, replicated_to, owner_id, vis, next_ver, now, id],
+            );
+            let _ = conn.execute("DELETE FROM search_fts WHERE entity_type='file' AND entity_id=?", params![id]);
+            let _ = conn.execute("INSERT INTO search_fts (entity_type, entity_id, title, subtitle) VALUES ('file', ?, ?, ?)", params![id, clean_name, target_vpath]);
+            id
+        } else {
+            let id = Uuid::new_v4().simple().to_string();
+            let _ = conn.execute(
+                "INSERT INTO files (id, virtual_path, parent_path, name, is_dir, volume_id, rel_path, size_bytes, mime_type, sha256, replicated_to, owner_id, visibility, version_num, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                params![id, target_vpath, parent_vpath, clean_name, vid, rel, size_bytes, mime, actual_sha, replicated_to, owner_id, vis, now, now],
+            );
+            let _ = conn.execute("INSERT INTO search_fts (entity_type, entity_id, title, subtitle) VALUES ('file', ?, ?, ?)", params![id, clean_name, target_vpath]);
+            id
+        };
+        conn.query_row(
+            &format!("SELECT {FILE_COLS} FROM files WHERE id = ?"),
+            params![fid],
+            file_row_to_json,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Background helper: computes SHA-256 and replicates critical-folder files after fast upload ACK.
+    pub fn post_process_file(&self, file_id: &str) -> Result<Option<String>, String> {
+        let rec = self.get_file(file_id).ok_or("File not found")?;
+        let vid = rec["volume_id"].as_str().unwrap_or("").to_string();
+        let rel = rec["rel_path"].as_str().unwrap_or("").to_string();
+        let vpath = rec["virtual_path"].as_str().unwrap_or("").to_string();
+        let sz = rec["size_bytes"].as_i64().unwrap_or(0);
+        let phys = self.resolve_physical_path(&vid, &rel)?;
+        if !phys.is_file() {
+            return Err("File missing on disk".into());
+        }
+        let sha = if rec["sha256"].as_str().is_none_or(|s| s.is_empty()) {
+            let h = compute_sha256(&phys)?;
+            let _ = self.db.lock().execute("UPDATE files SET sha256=? WHERE id=?", params![h, file_id]);
+            Some(h)
+        } else {
+            rec["sha256"].as_str().map(|s| s.to_string())
+        };
+        if self.should_replicate(&vpath) && rec["replicated_to"].as_str().is_none() {
+            if let Some(rep_vid) = self.replicate_file(&phys, &rel, &vid, sz) {
+                let _ = self.db.lock().execute("UPDATE files SET replicated_to=? WHERE id=?", params![rep_vid, file_id]);
+            }
+        }
+        Ok(sha)
+    }
+
+    /// Safe staging dir on the chosen target volume so finalize is an O(1) atomic rename.
+    pub fn staging_dir_for_volume(&self, volume_id: &str, use_target: bool) -> PathBuf {
+        if use_target {
+            let path_opt: Option<String> = self
+                .db
+                .lock()
+                .query_row("SELECT path FROM storage_volumes WHERE id = ? AND online = 1 AND writable = 1", params![volume_id], |r| r.get(0))
+                .optional()
+                .unwrap_or(None);
+            if let Some(root) = path_opt {
+                let p = PathBuf::from(root).join(".alpha_uploads");
+                if fs::create_dir_all(&p).is_ok() {
+                    return p;
+                }
+            }
+        }
+        let _ = fs::create_dir_all(&self.uploads_tmp);
+        self.uploads_tmp.clone()
+    }
+
+    /// Find an accessible non-trashed file matching SHA-256 (never leaks another user's private file).
+    pub fn find_accessible_by_sha256(&self, sha256: &str, user_id: i64, is_admin: bool) -> Option<Value> {
+        if sha256.len() != 64 {
+            return None;
+        }
+        let lower = sha256.to_ascii_lowercase();
+        let candidates: Vec<String> = self
+            .db
+            .lock()
+            .prepare("SELECT id FROM files WHERE lower(sha256) = ? AND is_dir = 0 AND is_trashed = 0 LIMIT 10")
+            .and_then(|mut s| {
+                let rs = s.query_map(params![lower], |r| r.get(0))?;
+                Ok(rs.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        for id in candidates {
+            if self.can_access(&id, user_id, is_admin, false) {
+                return self.get_file(&id);
+            }
+        }
+        None
+    }
+
+    pub fn get_file(&self, file_id: &str) -> Option<Value> {
+        let conn = self.db.lock();
+        conn.query_row(
+            &format!("SELECT {FILE_COLS} FROM files WHERE id = ?"),
+            params![file_id],
+            file_row_to_json,
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
+    /// Check per-user file ACL. Admin always allowed; existing 'shared' files readable by all users.
+    pub fn can_access(&self, file_id: &str, user_id: i64, is_admin: bool, need_write: bool) -> bool {
+        if is_admin {
+            return true;
+        }
+        let conn = self.db.lock();
+        let row: Option<(Option<i64>, String)> = conn
+            .query_row("SELECT owner_id, visibility FROM files WHERE id = ?", params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .unwrap_or(None);
+        let Some((owner_id, visibility)) = row else { return false };
+        if owner_id == Some(user_id) {
+            return true;
+        }
+        let explicit: Option<String> = conn
+            .query_row(
+                "SELECT level FROM file_permissions WHERE file_id = ? AND user_id = ?",
+                params![file_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some(lvl) = explicit {
+            return if need_write { matches!(lvl.as_str(), "write" | "admin") } else { true };
+        }
+        if visibility == "shared" {
+            return true;
+        }
+        false
+    }
+
+    pub fn set_owner_and_visibility(&self, file_id: &str, owner_id: Option<i64>, visibility: &str) -> Result<(), String> {
+        let vis = if visibility == "private" { "private" } else { "shared" };
+        self.db
+            .lock()
+            .execute(
+                "UPDATE files SET owner_id = COALESCE(?, owner_id), visibility = ?, updated_at = ? WHERE id = ?",
+                params![owner_id, vis, now_ts(), file_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_permissions(&self, file_id: &str) -> Vec<Value> {
+        let conn = self.db.lock();
+        conn.prepare(
+            "SELECT fp.user_id, u.username, fp.level, fp.granted_at \
+             FROM file_permissions fp JOIN users u ON u.id = fp.user_id WHERE fp.file_id = ? ORDER BY u.username ASC",
+        )
+        .and_then(|mut st| {
+            let rs = st.query_map(params![file_id], |r| {
+                Ok(json!({
+                    "user_id": r.get::<_, i64>(0)?,
+                    "username": r.get::<_, String>(1)?,
+                    "level": r.get::<_, String>(2)?,
+                    "granted_at": r.get::<_, i64>(3)?,
+                }))
+            })?;
+            Ok(rs.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn grant_permission(&self, file_id: &str, user_id: i64, level: &str) -> Result<(), String> {
+        if !matches!(level, "read" | "write" | "admin") {
+            return Err("Invalid permission level".into());
+        }
+        self.db
+            .lock()
+            .execute(
+                "INSERT INTO file_permissions (file_id, user_id, level, granted_at) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT(file_id, user_id) DO UPDATE SET level = excluded.level, granted_at = excluded.granted_at",
+                params![file_id, user_id, level, now_ts()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn revoke_permission(&self, file_id: &str, user_id: i64) -> Result<(), String> {
+        self.db
+            .lock()
+            .execute("DELETE FROM file_permissions WHERE file_id = ? AND user_id = ?", params![file_id, user_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_versions(&self, file_id: &str) -> Vec<Value> {
+        let conn = self.db.lock();
+        conn.prepare(
+            "SELECT id, version_num, volume_id, rel_path, size_bytes, sha256, created_at \
+             FROM file_versions WHERE file_id = ? ORDER BY version_num DESC",
+        )
+        .and_then(|mut st| {
+            let rs = st.query_map(params![file_id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "version_num": r.get::<_, i64>(1)?,
+                    "volume_id": r.get::<_, String>(2)?,
+                    "rel_path": r.get::<_, String>(3)?,
+                    "size_bytes": r.get::<_, i64>(4)?,
+                    "sha256": r.get::<_, Option<String>>(5)?,
+                    "created_at": r.get::<_, i64>(6)?,
+                }))
+            })?;
+            Ok(rs.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn restore_version(&self, file_id: &str, version_id: &str) -> Result<Value, String> {
+        let ver: (String, String, i64) = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT volume_id, rel_path, size_bytes FROM file_versions WHERE id = ? AND file_id = ?",
+                params![version_id, file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| "Version not found")?;
+        let ver_phys = self.resolve_physical_path(&ver.0, &ver.1)?;
+        if !ver_phys.is_file() {
+            return Err("Version file missing on storage".into());
+        }
+        let rec = self.get_file(file_id).ok_or("File not found")?;
+        let tmp = self.uploads_tmp.join(format!("restore_{}.tmp", Uuid::new_v4().simple()));
+        fs::copy(&ver_phys, &tmp).map_err(|e| format!("Copy error: {e}"))?;
+        let parent = rec["parent_path"].as_str().unwrap_or("/");
+        let name = rec["name"].as_str().unwrap_or("file");
+        let vid = rec["volume_id"].as_str().unwrap_or("auto");
+        self.save_uploaded_stream(parent, name, &tmp, vid, None)
+    }
+
+    pub fn delete_version(&self, file_id: &str, version_id: &str) -> Result<bool, String> {
+        let ver_opt: Option<(String, String)> = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT volume_id, rel_path FROM file_versions WHERE id = ? AND file_id = ?",
+                params![version_id, file_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((vid, rel)) = ver_opt else { return Ok(false) };
+        if let Ok(p) = self.resolve_physical_path(&vid, &rel) {
+            let _ = fs::remove_file(p);
+        }
+        self.db.lock().execute("DELETE FROM file_versions WHERE id = ?", params![version_id]).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Sub-millisecond SQLite FTS5 prefix search across files & media.
+    pub fn fts_search(&self, query: &str, limit: i64) -> Vec<Value> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .filter_map(|t| {
+                let clean: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
+                if clean.is_empty() { None } else { Some(format!("\"{clean}\"*")) }
+            })
+            .collect();
+        if tokens.is_empty() {
+            return vec![];
+        }
+        let match_expr = tokens.join(" AND ");
+        let conn = self.db.lock();
+        conn.prepare(
+            "SELECT entity_type, entity_id, title, subtitle FROM search_fts WHERE search_fts MATCH ? ORDER BY rank LIMIT ?",
+        )
+        .and_then(|mut st| {
+            let rs = st.query_map(params![match_expr, limit.clamp(1, 100)], |r| {
+                Ok(json!({
+                    "type": r.get::<_, String>(0)?,
+                    "id": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "subtitle": r.get::<_, String>(3)?,
+                }))
+            })?;
+            Ok(rs.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn rename_or_move(&self, file_id: &str, new_name: Option<&str>, new_parent: Option<&str>) -> Result<Value, String> {
+        let rec = self.get_file(file_id).ok_or("File not found")?;
+        if rec["is_dir"].as_i64().unwrap_or(0) == 1 {
+            return Err("Directory rename/move not supported when non-empty".into());
+        }
+        let target_name = new_name
+            .and_then(|n| Path::new(n).file_name().map(|x| x.to_string_lossy().to_string()))
+            .unwrap_or_else(|| rec["name"].as_str().unwrap_or("").to_string());
+        let target_parent = match new_parent {
+            Some(p) => normalize_virtual_path(p)?,
+            None => rec["parent_path"].as_str().unwrap_or("/").to_string(),
+        };
+        self.ensure_dir(&target_parent, "auto")?;
+        let new_vpath = normalize_virtual_path(&format!("{}/{}", target_parent.trim_end_matches('/'), target_name))?;
+        let new_rel = new_vpath.trim_start_matches('/');
+
+        let vid = rec["volume_id"].as_str().unwrap_or("");
+        let old_phys = self.resolve_physical_path(vid, rec["rel_path"].as_str().unwrap_or(""))?;
+        let new_phys = self.resolve_physical_path(vid, new_rel)?;
+        if let Some(p) = new_phys.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        if fs::rename(&old_phys, &new_phys).is_err() {
+            fs::copy(&old_phys, &new_phys).map_err(|e| format!("move failed: {e}"))?;
+            let _ = fs::remove_file(&old_phys);
+        }
+        let mime = guess_mime(&target_name);
+        let conn = self.db.lock();
+        let _ = conn.execute(
+            "UPDATE files SET virtual_path=?, parent_path=?, name=?, rel_path=?, mime_type=?, updated_at=? WHERE id=?",
+            params![new_vpath, target_parent, target_name, new_rel, mime, now_ts(), file_id],
+        );
+        let _ = conn.execute("DELETE FROM search_fts WHERE entity_type='file' AND entity_id=?", params![file_id]);
+        let _ = conn.execute("INSERT INTO search_fts (entity_type, entity_id, title, subtitle) VALUES ('file', ?, ?, ?)", params![file_id, target_name, new_vpath]);
+        conn.query_row(
+            &format!("SELECT {FILE_COLS} FROM files WHERE id = ?"),
+            params![file_id],
+            file_row_to_json,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_favorite(&self, file_id: &str, fav: bool) -> Result<Value, String> {
+        let conn = self.db.lock();
+        conn.execute("UPDATE files SET is_favorite=?, updated_at=? WHERE id=?", params![if fav { 1 } else { 0 }, now_ts(), file_id])
+            .map_err(|e| e.to_string())?;
+        conn.query_row(
+            &format!("SELECT {FILE_COLS} FROM files WHERE id = ?"),
+            params![file_id],
+            file_row_to_json,
+        )
+        .map_err(|_| "File not found".into())
+    }
+
+    pub fn trash_or_restore(&self, file_id: &str, trashed: bool) -> Result<Value, String> {
+        let now = now_ts();
+        let conn = self.db.lock();
+        conn.execute(
+            "UPDATE files SET is_trashed=?, trashed_at=?, updated_at=? WHERE id=?",
+            params![if trashed { 1 } else { 0 }, if trashed { Some(now) } else { None }, now, file_id],
+        )
+        .map_err(|e| e.to_string())?;
+        if trashed {
+            let _ = conn.execute("DELETE FROM search_fts WHERE entity_type='file' AND entity_id=?", params![file_id]);
+        } else if let Ok((name, vp)) = conn.query_row("SELECT name, virtual_path FROM files WHERE id=?", params![file_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            let _ = conn.execute("INSERT INTO search_fts (entity_type, entity_id, title, subtitle) VALUES ('file', ?, ?, ?)", params![file_id, name, vp]);
+        }
+        conn.query_row(
+            &format!("SELECT {FILE_COLS} FROM files WHERE id = ?"),
+            params![file_id],
+            file_row_to_json,
+        )
+        .map_err(|_| "File not found".into())
+    }
+
+    pub fn purge_file(&self, file_id: &str) -> Result<(), String> {
+        self.purge_file_opt(file_id, false)
+    }
+
+    pub fn purge_file_opt(&self, file_id: &str, recursive: bool) -> Result<(), String> {
+        let rec = self.get_file(file_id).ok_or("File not found")?;
+        if rec["is_dir"].as_i64().unwrap_or(0) == 1 {
+            let vpath = rec["virtual_path"].as_str().unwrap_or("");
+            let child_ids: Vec<String> = self
+                .db
+                .lock()
+                .prepare("SELECT id FROM files WHERE parent_path = ?")
+                .and_then(|mut st| {
+                    let rs = st.query_map(params![vpath], |r| r.get::<_, String>(0))?;
+                    Ok(rs.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            if !child_ids.is_empty() {
+                if !recursive {
+                    return Err("Folder is not empty".into());
+                }
+                for cid in child_ids {
+                    self.purge_file_opt(&cid, true)?;
+                }
+            }
+            if let Ok(p) = self.resolve_physical_path(rec["volume_id"].as_str().unwrap_or(""), rec["rel_path"].as_str().unwrap_or("")) {
+                let _ = fs::remove_dir(p);
+            }
+        } else if let Ok(p) = self.resolve_physical_path(rec["volume_id"].as_str().unwrap_or(""), rec["rel_path"].as_str().unwrap_or("")) {
+            let _ = fs::remove_file(p);
+        }
+        let conn = self.db.lock();
+        let _ = conn.execute("DELETE FROM search_fts WHERE entity_type='file' AND entity_id=?", params![file_id]);
+        conn.execute("DELETE FROM files WHERE id = ?", params![file_id])
+            .map_err(|e| format!("Failed deleting record: {e}"))?;
+        Ok(())
+    }
+
+    pub fn empty_trash(&self) -> Result<usize, String> {
+        let ids: Vec<String> = self
+            .db
+            .lock()
+            .prepare("SELECT id FROM files WHERE is_trashed = 1 ORDER BY is_dir ASC")
+            .and_then(|mut st| {
+                let rs = st.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rs.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        let mut count = 0usize;
+        for id in ids {
+            if self.purge_file_opt(&id, true).is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn find_duplicates(&self) -> Vec<Value> {
+        let conn = self.db.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT sha256, COUNT(*) AS cnt, SUM(size_bytes) AS total_bytes FROM files \
+             WHERE is_dir = 0 AND is_trashed = 0 AND sha256 IS NOT NULL \
+             GROUP BY sha256 HAVING cnt > 1 ORDER BY total_bytes DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let groups: Vec<(String, i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (sha, cnt, total) in groups {
+            let files: Vec<Value> = conn
+                .prepare("SELECT id, virtual_path, volume_id, size_bytes, updated_at FROM files WHERE sha256 = ? AND is_trashed = 0")
+                .and_then(|mut st| {
+                    let rows = st.query_map(params![sha], |r| {
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "virtual_path": r.get::<_, String>(1)?,
+                            "volume_id": r.get::<_, String>(2)?,
+                            "size_bytes": r.get::<_, i64>(3)?,
+                            "updated_at": r.get::<_, i64>(4)?,
+                        }))
+                    })?;
+                    Ok(rows.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            out.push(json!({ "sha256": sha, "count": cnt, "total_bytes": total, "files": files }));
+        }
+        out
+    }
+
+    pub fn verify_integrity(&self, file_id: &str) -> Result<Value, String> {
+        let rec = self.get_file(file_id).ok_or("File not found")?;
+        if rec["is_dir"].as_i64().unwrap_or(0) == 1 {
+            return Err("File not found".into());
+        }
+        let phys = self.resolve_physical_path(rec["volume_id"].as_str().unwrap_or(""), rec["rel_path"].as_str().unwrap_or(""))?;
+        if !phys.is_file() {
+            return Ok(json!({ "file_id": file_id, "ok": false, "reason": "missing_on_disk" }));
+        }
+        let actual = compute_sha256(&phys)?;
+        let expected = rec["sha256"].as_str().map(|s| s.to_string());
+        let ok = expected.as_ref().map(|e| e == &actual).unwrap_or(true);
+        let size = fs::metadata(&phys).map(|m| m.len() as i64).unwrap_or(0);
+        Ok(json!({
+            "file_id": file_id,
+            "ok": ok,
+            "expected_sha256": expected,
+            "actual_sha256": actual,
+            "size_bytes": size,
+        }))
+    }
+
+    pub fn scan_existing_files(&self) -> Value {
+        let mut added = 0i64;
+        let mut updated = 0i64;
+        for vol in self.refresh_volumes() {
+            if vol["online"].as_i64().unwrap_or(0) != 1 {
+                continue;
+            }
+            let vid = vol["id"].as_str().unwrap_or("").to_string();
+            let root = PathBuf::from(vol["path"].as_str().unwrap_or(""));
+            if !root.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(&root).into_iter().filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                e.depth() == 0 || (!name.starts_with('.') && !name.starts_with("_replicas"))
+            }).flatten() {
+                let fpath = entry.path();
+                if fpath == root {
+                    continue;
+                }
+                let Ok(rel_os) = fpath.strip_prefix(&root) else { continue };
+                let rel_str = rel_os.to_string_lossy().replace('\\', "/");
+                if entry.file_type().is_dir() {
+                    let _ = self.ensure_dir(&format!("/{rel_str}"), &vid);
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_string();
+                let Ok(v_file) = normalize_virtual_path(&format!("/{rel_str}")) else { continue };
+                let v_dir = Path::new(&v_file).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|| "/".into());
+                let Ok(meta) = fs::metadata(fpath) else { continue };
+                let sz = meta.len() as i64;
+                let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or_else(now_ts);
+
+                let existing: Option<(String, i64)> = self.db.lock()
+                    .query_row("SELECT id, size_bytes FROM files WHERE virtual_path = ?", params![v_file], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()
+                    .unwrap_or(None);
+
+                if let Some((eid, old_sz)) = existing {
+                    if old_sz != sz {
+                        let sha = compute_sha256(fpath).ok();
+                        let _ = self.db.lock().execute("UPDATE files SET size_bytes=?, sha256=?, updated_at=? WHERE id=?", params![sz, sha, mtime, eid]);
+                        updated += 1;
+                    }
+                    continue;
+                }
+                let sha = if sz <= 256 * 1024 * 1024 { compute_sha256(fpath).ok() } else { None };
+                let fid = Uuid::new_v4().simple().to_string();
+                let mime = guess_mime(&fname);
+                let _ = self.db.lock().execute(
+                    "INSERT INTO files (id, virtual_path, parent_path, name, is_dir, volume_id, rel_path, size_bytes, mime_type, sha256, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                    params![fid, v_file, v_dir, fname, vid, rel_str, sz, mime, sha, mtime, mtime],
+                );
+                added += 1;
+            }
+        }
+        json!({ "added": added, "updated": updated })
+    }
+}

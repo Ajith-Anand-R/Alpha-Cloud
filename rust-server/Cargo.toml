@@ -1,0 +1,48 @@
+[package]
+name = "alpha-cloud"
+version = "2.0.0"
+edition = "2021"
+description = "Alpha Cloud — ultra-fast, low-memory Rust personal cloud server with real-time cross-device sync"
+
+[dependencies]
+argon2 = "0.5"
+axum = { version = "0.7", features = ["multipart", "json", "macros"] }
+bytes = "1"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+kamadak-exif = "0.6"
+mime_guess = "2"
+parking_lot = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac", "simple"] }
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "cookies"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shell-words = "1"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time", "signal", "net"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.5", features = ["compression-br", "compression-gzip"] }
+urlencoding = "2"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

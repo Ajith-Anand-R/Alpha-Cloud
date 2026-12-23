@@ -1,0 +1,55 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8090,
+    "session_ttl_seconds": 86400,
+    "max_upload_chunk_mb": 4,
+    "rate_limit_login_per_min": 10
+  },
+  "storage": {
+    "roots": [
+      {
+        "id": "internal",
+        "label": "Internal Storage (f2fs)",
+        "path": "/storage/emulated/0/CloudHub",
+        "priority": 1,
+        "min_free_mb": 2048,
+        "max_file_size_bytes": 0,
+        "role": "hot"
+      },
+      {
+        "id": "sdcard0",
+        "label": "microSD Card (0CCF-6C4F)",
+        "path": "/storage/0CCF-6C4F/CloudHub",
+        "priority": 2,
+        "min_free_mb": 512,
+        "max_file_size_bytes": 4294967295,
+        "role": "archive"
+      }
+    ],
+    "auto_discover_external": true,
+    "replicate_critical": true,
+    "critical_folders": ["Backups", "Important"]
+  },
+  "cctv": {
+    "cameras": [
+      {
+        "id": "m01-core",
+        "name": "Galaxy M01 Core (HomeCam Pro)",
+        "base_url": "http://192.168.29.121:8080",
+        "rtsp_url": "rtsp://192.168.29.121:8554",
+        "username": "homecam",
+        "password_env": "HOMECAM_M01_PASS",
+        "sync_recordings": true,
+        "sync_interval_seconds": 120,
+        "retention_days": 7,
+        "auto_delete_expired": false
+      }
+    ]
+  },
+  "thermal": {
+    "warn_temp_c": 40.0,
+    "throttle_temp_c": 43.0,
+    "critical_temp_c": 46.0
+  }
+}

@@ -1,0 +1,4 @@
+[target.aarch64-linux-android]
+linker = "C:/Users/ajith/AppData/Local/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android28-clang.cmd"
+ar = "C:/Users/ajith/AppData/Local/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+rustflags = ["-C", "target-feature=+sha2,+aes"]
