@@ -1677,24 +1677,18 @@ tbody tr:hover td { background: var(--surface-hover); }
   border: 1px solid var(--border-strong);
   position: relative;
 }
-.cctv-stage img {
+.cctv-stage img,
+.cctv-stage video {
   max-width: 100%;
   max-height: 100%;
   width: 100%;
   height: 100%;
   object-fit: contain;
   display: block;
+  transition: transform 0.2s ease;
 }
 .cctv-stage img:not([src]), .cctv-stage img[src=""] { display: none; }
-.cctv-placeholder {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  color: #64748b;
-  padding: 32px 20px;
-  text-align: center;
-}
+.cctv-stage video.hidden, .cctv-stage img.hidden { display: none; }
 .cctv-hud-top {
   position: absolute;
   inset: 10px 10px auto 10px;
@@ -1703,6 +1697,7 @@ tbody tr:hover td { background: var(--surface-hover); }
   justify-content: space-between;
   pointer-events: none;
   gap: 8px;
+  z-index: 2;
 }
 .cctv-hud-bot {
   position: absolute;
@@ -1712,6 +1707,7 @@ tbody tr:hover td { background: var(--surface-hover); }
   justify-content: space-between;
   pointer-events: none;
   gap: 8px;
+  z-index: 2;
 }
 .hud-pill {
   background: rgba(9, 13, 20, 0.72);
@@ -1728,6 +1724,84 @@ tbody tr:hover td { background: var(--surface-hover); }
   font-variant-numeric: tabular-nums;
 }
 .hud-pill.live { color: #4ade80; border-color: rgba(74, 222, 128, 0.35); }
+.hud-pill.danger { color: #fca5a5; border-color: rgba(239, 68, 68, 0.55); background: rgba(127, 29, 29, 0.75); }
+.cctv-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+.cctv-kpi {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+}
+.cctv-kpi-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.cctv-kpi-val {
+  font-size: 13px;
+  font-weight: 600;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+.cctv-ctrl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+.cctv-ctrl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--divider);
+  font-size: 13px;
+}
+.cctv-ctrl-row:last-child { border-bottom: none; padding-bottom: 0; }
+.cctv-ctrl-row input[type="range"] { flex: 1; max-width: 160px; }
+.cctv-events-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 10px;
+  padding: 14px;
+}
+.cctv-ev-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  font-size: 12px;
+}
+.cctv-ev-card img {
+  width: 100%;
+  height: 104px;
+  object-fit: cover;
+  background: #03060a;
+  display: block;
+  cursor: pointer;
+}
+.cctv-ev-body { padding: 8px 10px; }
+.cctv-btn-active {
+  background: rgba(59, 130, 246, 0.22) !important;
+  border-color: rgba(59, 130, 246, 0.65) !important;
+  color: #93c5fd !important;
+}
+.cctv-code-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 12px;
+  font-size: 12px;
+  overflow-x: auto;
+  margin-top: 10px;
+  text-align: left;
+}
 .control-dock {
   display: flex;
   align-items: center;

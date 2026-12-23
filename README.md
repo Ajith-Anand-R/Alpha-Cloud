@@ -10,7 +10,28 @@ Self-hosted, hardware-aware personal cloud platform written in **100% pure Rust*
 - **Photos & Perceptual Dedup**: EXIF timeline + orientation rotation + GPS extraction + albums + local-timezone `YYYY/MM` auto-organization + pure-Rust **64-bit perceptual dHash** similar-photo detector.
 - **Passphrase-Encrypted WhatsApp Backup Vault**: Streaming **XChaCha20-Poly1305 + Argon2id** (`ACV1`) encrypted storage for chat exports (`.txt`/`.zip`), media bundles, and local DB copies, with in-memory chat viewer and honest Android Scoped Storage / restore warnings (server briefly handles plaintext during ingest/preview; never promises direct push-restore into WhatsApp).
 - **Security & Reliability**: **Argon2id** password hashing (transparent PBKDF2 upgrade), encrypted secrets at rest (`acsec1:` XChaCha20-Poly1305), **RFC 6238 TOTP 2FA** with replay protection, Active Sessions & App Passwords Manager, per-user quotas, **Zstandard + XChaCha20-Poly1305 encrypted** daily online SQLite **`VACUUM INTO`** backups mirrored to archive storage, trusted-proxy rate limiting, **`escJs`/delegated XSS protection**, **Automation Rules**, graceful `SIGTERM` WAL checkpointing, native Rust watchdog, and **GitHub Actions CI**.
-- **CCTV & App Hosting**: HomeCam Pro LAN proxy (encrypted creds, streaming recording sync, continuous live MJPEG) + managed hosted-app supervisor with tail-seeking logs.
+- **Live Cam (Alpha Cam Integration)** with WebRTC/MJPEG live view, full camera controls, telemetry, motion/AI events, phone recording access, and automated backup archiving, plus a managed hosted-app supervisor.
+
+## Live Cam (Alpha Cam)
+
+Open **Live Cam** in Alpha Cloud (admin-only) to view and control an Alpha Cam phone over your private network — live **WebRTC H.264** or **MJPEG** video, snapshot capture, lens flip, torch, night mode, quality profile, rotation, zoom, exposure, bitrate/MJPEG quality, adaptive bitrate, motion/tamper sensitivity, Edge AI detection, audio flags, phone recording mode, pairing PIN, motion/AI event snapshots, direct phone recording playback/delete, and archived backups under `/Backups/Alpha Cam/<source>/<date>/`.
+
+1. On the camera phone, enable local recording and password protection. Use Alpha Cam's internal or app-managed microSD recording destination.
+2. In Alpha Cloud's local `configs/cloudhub.json`, add a camera source pointing to the phone's reachable private-network address:
+
+   ```json
+   {
+     "cctv": {
+       "cameras": [
+         { "id": "m01-core", "name": "Galaxy M01 Core", "base_url": "http://192.168.1.42:8080", "rtsp_url": "rtsp://192.168.1.42:8554/stream", "username": "homecam" }
+       ],
+       "backup_interval_seconds": 0
+     }
+   }
+   ```
+
+3. Restart Alpha Cloud, sign in as administrator, open **Live Cam**, click **Camera Auth** to save the password, then click **Start Live**. Set `backup_interval_seconds` (minimum `60`) to run scheduled clip backups automatically.
+4. Two-way mic talk-back (`WS /api/cctv/:cam_id/talk`) works directly inside Alpha Cloud over HTTPS (`tailscale serve`) or `localhost` (browser requirement for microphone access).
 
 ## Build, Test & Deploy (Android ARM64 via Termux)
 ```powershell

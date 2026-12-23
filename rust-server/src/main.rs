@@ -29,6 +29,7 @@ use upload::{InitUploadReq, PostProcessJob, UploadErr, UploadManager};
 use webdav::WebDavHandler;
 use whatsapp::VaultManager;
 use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -40,7 +41,7 @@ use cctv::CctvManager;
 use config::{load_config, AppConfig};
 use db::{now_ts, Database};
 use futures_util::stream::{self};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use photos::{is_media_name, PhotoManager};
 use rusqlite::{params, OptionalExtension};
 use rust_embed::RustEmbed;
@@ -307,7 +308,7 @@ async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
     h.insert("Referrer-Policy", HeaderValue::from_static("same-origin"));
     h.insert(
         "Permissions-Policy",
-        HeaderValue::from_static("geolocation=(), microphone=(), camera=(), usb=()"),
+        HeaderValue::from_static("geolocation=(), microphone=(self), camera=(), usb=()"),
     );
     if https {
         h.insert(
@@ -1902,16 +1903,18 @@ async fn delete_album(
 }
 
 // ============================================================================
-// CCTV
+// CCTV (LIVE VIEW, CONTROLS, EVENTS, REMOTE CLIPS & BACKUPS)
 // ============================================================================
 
 async fn list_cameras(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
     let mut cams = st.cctv.list_cameras();
     if q.get("refresh").map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false) {
         for c in &cams {
-            if let Some(id) = c["id"].as_str() {
-                st.cctv.poll_status(id).await;
+            if c["configured"].as_bool() == Some(true) {
+                if let Some(id) = c["id"].as_str() {
+                    st.cctv.poll_status(id).await;
+                }
             }
         }
         cams = st.cctv.list_cameras();
@@ -1924,7 +1927,9 @@ async fn set_cam_creds(State(st): State<AppState>, headers: HeaderMap, AxPath(ca
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
     let user = b.get("username").and_then(|v| v.as_str()).unwrap_or("homecam");
     let pw = match req_str(&b, "password", 1, 256) { Ok(s) => s, Err(r) => return r };
-    st.cctv.set_credentials(&cam_id, user, pw);
+    if let Err(e) = st.cctv.set_credentials(&cam_id, user, pw) {
+        return api_err(StatusCode::BAD_REQUEST, e);
+    }
     let res = st.cctv.poll_status(&cam_id).await;
     st.db.audit(&u.username, "cctv_credentials", "ok", Some(&cam_id), Some(&client_ip(&headers, None)), None);
     st.sync.publish("cctv_updated", "cctv", json!({"camera_id": cam_id, "action": "credentials"}), &u.username, dev_id(&headers, None).as_deref(), None, true);
@@ -1934,78 +1939,309 @@ async fn set_cam_creds(State(st): State<AppState>, headers: HeaderMap, AxPath(ca
 async fn set_cam_retention(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
-    let days = match req_i64(&b, "retention_days", 1, 365, Some(7)) { Ok(n) => n, Err(r) => return r };
+    let days = match req_i64(&b, "retention_days", 1, 3650, Some(7)) { Ok(n) => n, Err(r) => return r };
     let auto_del = b.get("auto_delete_expired").and_then(|v| v.as_bool()).unwrap_or(false);
-    st.cctv.update_retention(&cam_id, days, auto_del);
+    if let Err(e) = st.cctv.update_retention(&cam_id, days, auto_del) {
+        return api_err(StatusCode::BAD_REQUEST, e);
+    }
     st.db.audit(&u.username, "cctv_retention", "ok", Some(&cam_id), Some(&client_ip(&headers, None)), None);
     st.sync.publish("cctv_updated", "cctv", json!({"camera_id": cam_id, "retention_days": days, "auto_delete_expired": auto_del}), &u.username, dev_id(&headers, None).as_deref(), None, true);
     Json(json!({ "ok": true })).into_response()
 }
 
+async fn cam_status(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    Json(st.cctv.poll_status(&cam_id).await).into_response()
+}
+
 async fn control_cam(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
-    match st.cctv.request_camera(&cam_id, "/api/control", reqwest::Method::POST, Some(b.to_string().into_bytes()), 8).await {
-        Ok(resp) => match resp.json::<Value>().await {
-            Ok(v) => Json(v).into_response(),
-            Err(_) => Json(json!({ "ok": true })).into_response(),
-        },
+    let action = b.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match st.cctv.request_camera_json(&cam_id, "/api/control", reqwest::Method::POST, Some(b.clone()), std::time::Duration::from_secs(10)).await {
+        Ok(v) => {
+            if v.get("cameraState").is_some() || v.get("streaming").is_some() {
+                st.cctv.save_status(&cam_id, &v);
+            }
+            if !action.is_empty() {
+                st.db.audit(&u.username, "cctv_control", "ok", Some(&format!("{cam_id}:{action}")), Some(&client_ip(&headers, None)), None);
+            }
+            st.sync.publish("cctv_updated", "cctv", json!({"camera_id": cam_id, "action": action}), &u.username, dev_id(&headers, None).as_deref(), None, true);
+            Json(v).into_response()
+        }
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
     }
 }
 
 async fn cam_snapshot(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
-    match st.cctv.request_camera(&cam_id, "/snapshot.jpg", reqwest::Method::GET, None, 5).await {
-        Ok(resp) => match resp.bytes().await {
-            Ok(bytes) => (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response(),
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    match st.cctv.request_camera(&cam_id, "/snapshot.jpg", reqwest::Method::GET, None, None, Some(std::time::Duration::from_secs(6))).await {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg")),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                ],
+                bytes,
+            ).into_response(),
             Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
         },
+        Ok(resp) => api_err(StatusCode::BAD_GATEWAY, format!("Alpha Cam snapshot returned HTTP {}", resp.status())),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
     }
 }
 
 async fn cam_stream(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
-    // timeout_s=0 disables total-body cutoff so live MJPEG streams stay open!
-    match st.cctv.request_camera(&cam_id, "/stream/mjpeg", reqwest::Method::GET, None, 0).await {
-        Ok(resp) => {
-            let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("multipart/x-mixed-replace; boundary=frame").to_string();
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    // timeout=None disables total-body cutoff so live MJPEG streams stay open
+    match st.cctv.request_camera(&cam_id, "/stream/mjpeg", reqwest::Method::GET, None, None, None).await {
+        Ok(resp) if resp.status().is_success() => {
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("multipart/x-mixed-replace; boundary=frame")
+                .to_string();
             let body = Body::from_stream(resp.bytes_stream());
-            (StatusCode::OK, [(header::CONTENT_TYPE, ct)], body).into_response()
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, ct),
+                    (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate".to_string()),
+                ],
+                body,
+            ).into_response()
+        }
+        Ok(resp) => api_err(StatusCode::BAD_GATEWAY, format!("Alpha Cam stream returned HTTP {}", resp.status())),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn cam_webrtc_offer(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
+    match st.cctv.request_camera_json(&cam_id, "/api/webrtc/offer", reqwest::Method::POST, Some(b), std::time::Duration::from_secs(12)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn cam_webrtc_ice(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
+    match st.cctv.request_camera_json(&cam_id, "/api/webrtc/ice", reqwest::Method::POST, Some(b), std::time::Duration::from_secs(6)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn cam_webrtc_close(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::DELETE, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let sid = q.get("id").map(|s| s.as_str()).unwrap_or("");
+    if sid.is_empty() || sid.len() > 128 {
+        return api_err(StatusCode::BAD_REQUEST, "Invalid session ID");
+    }
+    let path = format!("/api/webrtc/session?id={}", urlencoding::encode(sid));
+    match st.cctv.request_camera_json(&cam_id, &path, reqwest::Method::DELETE, None, std::time::Duration::from_secs(5)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn cam_talk_ws(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxPath(cam_id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (ws_url, auth_header) = match st.cctv.talk_ws_target(&cam_id) {
+        Ok(t) => t,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, e),
+    };
+    let ip = client_ip(&headers, None);
+    let username = u.username.clone();
+    st.db.audit(&username, "cctv_talk_start", "ok", Some(&cam_id), Some(&ip), None);
+    ws.max_message_size(64 * 1024)
+        .on_upgrade(move |socket| proxy_cam_talk(socket, ws_url, auth_header))
+        .into_response()
+}
+
+async fn proxy_cam_talk(client: WebSocket, ws_url: String, auth_header: Option<String>) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message as UpMsg;
+
+    let Ok(mut req) = ws_url.into_client_request() else {
+        let _ = client.close().await;
+        return;
+    };
+    if let Some(auth) = auth_header {
+        if let Ok(hv) = HeaderValue::from_str(&auth) {
+            req.headers_mut().insert(header::AUTHORIZATION, hv);
+        }
+    }
+    let Some((upstream, _)) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    else {
+        let _ = client.close().await;
+        return;
+    };
+
+    let (mut up_tx, mut up_rx) = upstream.split();
+    let (mut cl_tx, mut cl_rx) = client.split();
+
+    let c2u = async {
+        while let Some(Ok(msg)) = cl_rx.next().await {
+            match msg {
+                WsMessage::Binary(data) => {
+                    if data.len() > 32_768 {
+                        break;
+                    }
+                    if up_tx.send(UpMsg::Binary(data)).await.is_err() {
+                        break;
+                    }
+                }
+                WsMessage::Ping(p) => {
+                    let _ = up_tx.send(UpMsg::Ping(p)).await;
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    };
+    let u2c = async {
+        while let Some(Ok(msg)) = up_rx.next().await {
+            match msg {
+                UpMsg::Close(_) => break,
+                UpMsg::Binary(b) => {
+                    if cl_tx.send(WsMessage::Binary(b)).await.is_err() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = c2u => {},
+        _ = u2c => {},
+    }
+    let _ = up_tx.close().await;
+    let _ = cl_tx.close().await;
+}
+
+async fn cam_pair_create(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    match st.cctv.request_camera_json(&cam_id, "/api/pair/create", reqwest::Method::POST, None, std::time::Duration::from_secs(6)).await {
+        Ok(v) => {
+            st.db.audit(&u.username, "cctv_pair_pin", "ok", Some(&cam_id), Some(&client_ip(&headers, None)), None);
+            Json(v).into_response()
         }
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
     }
 }
 
 async fn cam_events(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
-    match st.cctv.request_camera(&cam_id, "/api/events", reqwest::Method::GET, None, 5).await {
-        Ok(resp) => match resp.json::<Value>().await {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-        },
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    match st.cctv.request_camera_json(&cam_id, "/api/events", reqwest::Method::GET, None, std::time::Duration::from_secs(6)).await {
+        Ok(v) => Json(v).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
     }
 }
 
 async fn cam_event_snapshot(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
     let name = q.get("name").map(|s| s.as_str()).unwrap_or("");
+    if !CctvManager::is_valid_snapshot_name(name) {
+        return api_err(StatusCode::BAD_REQUEST, "Invalid snapshot filename");
+    }
     let path = format!("/api/events/snapshot?name={}", urlencoding::encode(name));
-    match st.cctv.request_camera(&cam_id, &path, reqwest::Method::GET, None, 5).await {
-        Ok(resp) => match resp.bytes().await {
-            Ok(bytes) => (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response(),
+    match st.cctv.request_camera(&cam_id, &path, reqwest::Method::GET, None, None, Some(std::time::Duration::from_secs(6))).await {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg")),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600")),
+                ],
+                bytes,
+            ).into_response(),
             Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
         },
+        Ok(resp) => api_err(StatusCode::NOT_FOUND, format!("Snapshot unavailable (HTTP {})", resp.status())),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn cam_remote_recordings(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    match st.cctv.request_camera_json(&cam_id, "/api/recordings", reqwest::Method::GET, None, std::time::Duration::from_secs(8)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn cam_remote_recording_download(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let file = q.get("file").map(|s| s.as_str()).unwrap_or("");
+    if !CctvManager::is_valid_recording_path(file) {
+        return api_err(StatusCode::BAD_REQUEST, "Invalid recording path");
+    }
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let path = format!("/api/recordings/download?file={}", urlencoding::encode(file));
+    match st.cctv.request_camera(&cam_id, &path, reqwest::Method::GET, None, range, Some(std::time::Duration::from_secs(120))).await {
+        Ok(resp) if resp.status().is_success() => {
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            let mut out_headers = HeaderMap::new();
+            out_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+            out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+            for h in [header::CONTENT_LENGTH, header::CONTENT_RANGE, header::CONTENT_DISPOSITION] {
+                if let Some(val) = resp.headers().get(&h) {
+                    if let Ok(hv) = HeaderValue::from_bytes(val.as_bytes()) {
+                        out_headers.insert(h, hv);
+                    }
+                }
+            }
+            (status, out_headers, Body::from_stream(resp.bytes_stream())).into_response()
+        }
+        Ok(resp) => api_err(StatusCode::BAD_GATEWAY, format!("Alpha Cam returned HTTP {}", resp.status())),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn cam_remote_recording_delete(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::DELETE, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let file = q.get("file").map(|s| s.as_str()).unwrap_or("");
+    if !CctvManager::is_valid_recording_path(file) {
+        return api_err(StatusCode::BAD_REQUEST, "Invalid recording path");
+    }
+    let path = format!("/api/recordings?file={}", urlencoding::encode(file));
+    match st.cctv.request_camera_json(&cam_id, &path, reqwest::Method::DELETE, None, std::time::Duration::from_secs(8)).await {
+        Ok(v) => {
+            st.db.audit(&u.username, "cctv_delete_remote_recording", "ok", Some(file), Some(&client_ip(&headers, None)), None);
+            Json(v).into_response()
+        }
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
     }
 }
 
 async fn sync_cam_recordings(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>) -> Response {
-    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
     match st.cctv.sync_recordings(&cam_id).await {
         Ok(res) => {
+            st.db.audit(&u.username, "cctv_backup", "ok", Some(&cam_id), Some(&client_ip(&headers, None)), None);
             st.sync.publish("cctv_synced", "cctv", json!({"camera_id": cam_id, "synced": res["synced"], "purged": res["purged"]}), &u.username, dev_id(&headers, None).as_deref(), None, true);
             Json(res).into_response()
         }
@@ -2014,7 +2250,7 @@ async fn sync_cam_recordings(State(st): State<AppState>, headers: HeaderMap, AxP
 }
 
 async fn list_cam_recordings(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
     Json(json!({ "recordings": st.cctv.list_archived_recordings(&cam_id) })).into_response()
 }
 
@@ -2023,7 +2259,7 @@ async fn delete_cam_recording(
     headers: HeaderMap,
     AxPath((cam_id, rec_id)): AxPath<(String, String)>,
 ) -> Response {
-    let u = match auth_user(&st, &headers, &Method::DELETE, None, false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::DELETE, None, true) { Ok(u) => u, Err(r) => return r };
     match st.cctv.delete_recording(&cam_id, &rec_id) {
         Ok(true) => {
             st.db.audit(&u.username, "cctv_delete_recording", "ok", Some(&rec_id), Some(&client_ip(&headers, None)), None);
@@ -3545,6 +3781,7 @@ async fn main() {
     let webdav_handler = WebDavHandler::new(db.clone(), storage.clone());
     let (post_tx, mut post_rx) = tokio::sync::mpsc::channel::<PostProcessJob>(128);
     let cctv = CctvManager::new(db.clone(), storage.clone(), &cfg);
+    cctv.start_scheduled_backups(&cfg.cctv);
     let apps = AppManager::new(db.clone(), &cfg);
     let sync = SyncHub::new(db.clone());
     let jobs_mgr = JobManager::new(db.clone(), cfg_arc.clone(), sync.clone());
@@ -3729,7 +3966,8 @@ async fn main() {
         .and(NotForContentType::const_new("audio/"))
         .and(NotForContentType::const_new("text/event-stream"))
         .and(NotForContentType::const_new("application/octet-stream"))
-        .and(NotForContentType::const_new("application/zip"));
+        .and(NotForContentType::const_new("application/zip"))
+        .and(NotForContentType::const_new("multipart/x-mixed-replace"));
 
     let router = Router::new()
         .route("/", get(serve_index))
@@ -3854,11 +4092,19 @@ async fn main() {
         .route("/api/cctv/cameras", get(list_cameras))
         .route("/api/cctv/:cam_id/credentials", post(set_cam_creds))
         .route("/api/cctv/:cam_id/retention", post(set_cam_retention))
+        .route("/api/cctv/:cam_id/status", get(cam_status))
         .route("/api/cctv/:cam_id/control", post(control_cam))
         .route("/api/cctv/:cam_id/snapshot", get(cam_snapshot))
         .route("/api/cctv/:cam_id/stream", get(cam_stream))
+        .route("/api/cctv/:cam_id/webrtc/offer", post(cam_webrtc_offer))
+        .route("/api/cctv/:cam_id/webrtc/ice", post(cam_webrtc_ice))
+        .route("/api/cctv/:cam_id/webrtc/session", delete(cam_webrtc_close))
+        .route("/api/cctv/:cam_id/talk", get(cam_talk_ws))
+        .route("/api/cctv/:cam_id/pair/create", post(cam_pair_create))
         .route("/api/cctv/:cam_id/events", get(cam_events))
         .route("/api/cctv/:cam_id/events/snapshot", get(cam_event_snapshot))
+        .route("/api/cctv/:cam_id/remote-recordings", get(cam_remote_recordings).delete(cam_remote_recording_delete))
+        .route("/api/cctv/:cam_id/remote-recordings/download", get(cam_remote_recording_download))
         .route("/api/cctv/:cam_id/sync", post(sync_cam_recordings))
         .route("/api/cctv/:cam_id/recordings", get(list_cam_recordings))
         .route("/api/cctv/:cam_id/recordings/:rec_id", delete(delete_cam_recording))

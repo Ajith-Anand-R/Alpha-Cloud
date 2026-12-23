@@ -27,8 +27,8 @@ Because Android 16 (HyperOS) protects system permissions and VPN creation, the f
 4. **Initial CloudHub Admin Account:**
    - Open `http://192.168.29.30:8090` (or via Tailscale IP) in a browser.
    - Create your admin username and strong password (minimum 8 characters).
-5. **Link Galaxy M01 Core CCTV Camera:**
-   - In CloudHub Dashboard → **Security Cameras** → click **Camera Auth** and enter your `homecam` username and password.
+5. **Optional Galaxy M01 Core backups**
+   - Add the phone as a recording source using the [Alpha Cam backup setup](README.md#optional-alpha-cam-backups).
 
 ---
 

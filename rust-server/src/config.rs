@@ -187,6 +187,8 @@ fn default_true() -> bool { true }
 pub struct CctvConfig {
     #[serde(default)]
     pub cameras: Vec<CameraCfg>,
+    #[serde(default)]
+    pub backup_interval_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

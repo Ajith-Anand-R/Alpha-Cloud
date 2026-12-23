@@ -30,7 +30,7 @@
  │    ├─ Media Engine (Direct Play, Range, SRT→VTT, HLS + hls.js)  │
  │    ├─ Photos (EXIF Orient/GPS, Local YYYY/MM, 64-bit dHash)     │
  │    ├─ Encrypted WhatsApp Vault (ACV1 XChaCha20-Poly1305)        │
- │    ├─ CCTV Proxy (encrypted creds, streaming recording sync)    │
+ │    ├─ Alpha Cam Live View, Controls, WebRTC/MJPEG & Backups    │
  │    ├─ Hosted App Supervisor + Streaming Reverse Proxy           │
  │    └─ Graceful SIGTERM WAL Checkpoint + Automation Rules        │
  │  • Native Rust Watchdog (`alpha-cloud watchdog`) + Termux:Boot  │
@@ -40,10 +40,10 @@
  │   • /storage/6BD3-31ED/CloudHub  (microSD exFAT, 119 GB / 117G free)
  │   • /storage/<USB_UUID>/CloudHub (Auto-discovered USB OTG)      │
  └──────────────────────────────┬──────────────────────────────────┘
-                                │ Private LAN (192.168.29.0/24)
+                                │ Optional backup import over private network
                                 ▼
  ┌─────────────────────────────────────────────────────────────────┐
- │ CCTV NODE: Samsung Galaxy M01 Core (HomeCam Pro, LAN only)      │
+ │ ALPHA CAM: Samsung Galaxy M01 Core (local recording)      │
  │  • HTTP/MJPEG Console (:8080, Auth) & RTSP H.264 (:8554)        │
  └─────────────────────────────────────────────────────────────────┘
 ```

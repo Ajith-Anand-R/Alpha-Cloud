@@ -12,7 +12,7 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/static/assets/favicon-64.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/assets/apple-touch-icon.png" />
   <link rel="manifest" href="/static/manifest.json?v=4" />
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
@@ -543,55 +543,198 @@
                 <h3>Live Camera</h3>
                 <select id="camSelect" onchange="selectCamera(this.value)" aria-label="Select camera"></select>
                 <span id="camOnlineBadge" class="badge warn">--</span>
+                <span id="camProtoBadge" class="badge hidden">--</span>
+                <span id="camTamperBadge" class="badge danger hidden">TAMPER</span>
               </div>
-              <div class="row">
+              <div class="row" id="camBackupActions">
                 <button type="button" class="sm" onclick="toggleCctvFullscreen()">Fullscreen</button>
-                <button type="button" class="sm" onclick="openCamCredsModal()">Camera Auth</button>
+                <button type="button" class="sm" onclick="refreshAllCameraData()">Refresh</button>
+                <button type="button" class="sm" id="camCredentialsButton" onclick="openCamCredsModal()">Camera Auth</button>
+                <button type="button" class="sm" id="camRetentionButton" onclick="openRetentionModal()">Retention</button>
+                <button type="button" class="sm" id="camPairButton" onclick="createCamPairingPin()">Pair PIN</button>
               </div>
             </div>
 
-            <div class="cctv-stage" id="cctvStage">
-              <div class="cctv-hud-top">
-                <span class="hud-pill" id="cctvHudLive"><span class="status-dot"></span> STANDBY</span>
-                <span class="hud-pill mono" id="cctvHudStats">--</span>
-              </div>
-              <img id="cctvImg" alt="Live camera feed" />
-              <div class="cctv-placeholder" id="cctvPlaceholder">
-                <svg class="ic ic-xl" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
-                <strong style="color:#e2e8f0;font-size:15px;">Ready to stream</strong>
-                <span style="font-size:13px;">Start the live feed or take an instant snapshot</span>
-              </div>
-              <div class="cctv-hud-bot">
-                <span class="hud-pill mono" id="camTelemetry">--</span>
-              </div>
+            <div id="camSetupHint" class="empty-state hidden" style="padding:24px;">
+              <strong>No Alpha Cam source configured yet</strong>
+              <span class="muted" style="max-width:560px;">Add your camera phone to <code>configs/cloudhub.json</code> and restart Alpha Cloud to unlock live video, controls, events, and backups.</span>
+              <pre class="cctv-code-box mono">"cctv": {
+  "cameras": [
+    {
+      "id": "m01-core",
+      "name": "Galaxy M01 Core",
+      "base_url": "http://192.168.29.121:8080",
+      "rtsp_url": "rtsp://192.168.29.121:8554/stream",
+      "username": "homecam",
+      "password_env": "HOMECAM_M01_PASS",
+      "retention_days": 7
+    }
+  ],
+  "backup_interval_seconds": 0
+}</pre>
             </div>
 
-            <div class="control-dock">
-              <button type="button" class="sm primary" id="cctvStartBtn" onclick="startLiveCctv()">Start Stream</button>
-              <button type="button" class="sm" onclick="camControl('stop'); stopLiveCctv()">Stop</button>
-              <button type="button" class="sm" onclick="snapCctv()">Snapshot</button>
-              <button type="button" class="sm" onclick="camControl('switch_camera')">Flip Lens</button>
-              <button type="button" class="sm" onclick="camControl('set_night_mode')">Night Mode</button>
-              <button type="button" class="sm" onclick="camControl('toggle_torch')">Torch</button>
-              <select id="camProfileSel" aria-label="Stream quality profile" onchange="camControl('set_profile',{profile:this.value})">
-                <option value="ultra_eco">Ultra Eco · 240p</option>
-                <option value="eco">Eco · 480p 10fps</option>
-                <option value="balanced">Balanced · 480p 15fps</option>
-                <option value="high">High · 720p 15fps</option>
-              </select>
-              <div class="grow topbar-hide-sm"></div>
-              <button type="button" class="sm" onclick="syncCamRecordings()">Sync Clips</button>
-              <button type="button" class="sm" onclick="openRetentionModal()">Retention</button>
+            <div id="camMainPanel">
+              <div class="cctv-stage" id="cctvStage">
+                <div class="cctv-hud-top">
+                  <span class="hud-pill" id="cctvHudLive"><span class="status-dot"></span> STANDBY</span>
+                  <span class="hud-pill mono" id="cctvHudStats">--</span>
+                </div>
+                <video id="cctvRtcVideo" class="hidden" autoplay playsinline controls muted></video>
+                <img id="cctvImg" alt="Live camera feed" />
+                <div class="cctv-placeholder" id="cctvPlaceholder">
+                  <svg class="ic ic-xl" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
+                  <strong style="color:#e2e8f0;font-size:15px;">Ready to stream</strong>
+                  <span style="font-size:13px;">Start WebRTC or MJPEG live view, or take a snapshot</span>
+                </div>
+                <div class="cctv-hud-bot">
+                  <span class="hud-pill mono" id="camTelemetry">--</span>
+                </div>
+              </div>
+
+              <div class="control-dock">
+                <button type="button" class="sm primary" id="cctvStartBtn" onclick="startLiveCctv()">Start Live</button>
+                <button type="button" class="sm" id="cctvStopBtn" onclick="stopLiveCctv(true)">Stop Cam</button>
+                <button type="button" class="sm" id="cctvModeBtn" onclick="toggleCctvTransport()">Mode: WebRTC</button>
+                <button type="button" class="sm" id="cctvMuteBtn" onclick="toggleCctvAudio()">Unmute</button>
+                <button type="button" class="sm" id="cctvTalkBtn" onclick="toggleCctvTalk()">Talk</button>
+                <button type="button" class="sm" onclick="snapCctv()">Snapshot</button>
+                <button type="button" class="sm" id="cctvFlipBtn" onclick="camControl('switch_camera')">Flip Lens</button>
+                <button type="button" class="sm" id="cctvTorchBtn" onclick="camControl('toggle_torch')">Torch</button>
+                <button type="button" class="sm" id="cctvNightBtn" onclick="camControl('set_night_mode')">Night Mode</button>
+                <button type="button" class="sm" onclick="camControl('request_keyframe')">Keyframe</button>
+                <select id="camProfileSel" aria-label="Stream quality profile" onchange="camControl('set_profile',{profile:this.value})">
+                  <option value="ultra_eco">Ultra Eco · 240p 5fps</option>
+                  <option value="eco">Eco · 480p 10fps</option>
+                  <option value="balanced">Balanced · 480p 15fps</option>
+                  <option value="high">High · 720p 15fps</option>
+                </select>
+                <select id="camRotSel" aria-label="Rotation" onchange="camControl('set_params',{rotationDegrees:parseInt(this.value,10)})">
+                  <option value="0">0°</option>
+                  <option value="90">90°</option>
+                  <option value="180">180°</option>
+                  <option value="270">270°</option>
+                </select>
+                <div class="grow topbar-hide-sm"></div>
+                <button type="button" class="sm primary" id="camBackupButton" onclick="syncCamRecordings()">Back up now</button>
+              </div>
+              <div id="camBackupStatus" class="muted" role="status" style="margin-top:8px;font-size:12px;"></div>
             </div>
           </div>
 
+          <div class="card section-gap" id="camTelemetryCard">
+            <div class="cctv-kpi-grid">
+              <div class="cctv-kpi"><div class="cctv-kpi-label">FPS / Bitrate</div><div class="cctv-kpi-val" id="camKpiFps">--</div></div>
+              <div class="cctv-kpi"><div class="cctv-kpi-label">WebRTC</div><div class="cctv-kpi-val" id="camKpiRtc">--</div></div>
+              <div class="cctv-kpi"><div class="cctv-kpi-label">Battery &amp; Temp</div><div class="cctv-kpi-val" id="camKpiBat">--</div></div>
+              <div class="cctv-kpi"><div class="cctv-kpi-label">CPU / RAM</div><div class="cctv-kpi-val" id="camKpiRam">--</div></div>
+              <div class="cctv-kpi"><div class="cctv-kpi-label">AI / Motion</div><div class="cctv-kpi-val" id="camKpiAi">--</div></div>
+              <div class="cctv-kpi"><div class="cctv-kpi-label">Phone Storage</div><div class="cctv-kpi-val" id="camKpiStor">--</div></div>
+            </div>
+          </div>
+
+          <div class="card section-gap" id="camControlsCard">
+            <div class="card-hdr">
+              <h3>Camera Controls &amp; Settings</h3>
+              <div class="row">
+                <button type="button" class="sm" onclick="copyCamRtspUrl()">Copy RTSP</button>
+                <button type="button" class="sm" onclick="openCamZonesModal()">ROI Zones</button>
+                <button type="button" class="sm" onclick="openCamSyncUrlModal()">Sync URL</button>
+                <button type="button" class="sm" onclick="camControl('sync_to_nvr')">Trigger Phone Sync</button>
+                <button type="button" class="sm" onclick="openCamWebRtcModal()">WebRTC Settings</button>
+              </div>
+            </div>
+            <div class="muted mono" id="camRtspLine" style="font-size:11px;margin-bottom:10px;"></div>
+            <div class="cctv-ctrl-grid">
+              <div>
+                <div class="cctv-ctrl-row">
+                  <span>Digital Zoom (<strong id="camZoomVal">1.0×</strong>)</span>
+                  <input id="camZoomRng" type="range" min="1" max="4" step="0.2" value="1" oninput="document.getElementById('camZoomVal').textContent=Number(this.value).toFixed(1)+'×'" onchange="camControl('set_zoom',{zoom:parseFloat(this.value)})" />
+                </div>
+                <div class="cctv-ctrl-row">
+                  <span>Exposure (<strong id="camExpVal">0</strong>)</span>
+                  <input id="camExpRng" type="range" min="-4" max="4" step="1" value="0" oninput="document.getElementById('camExpVal').textContent=this.value" onchange="camControl('set_exposure',{value:parseInt(this.value,10)})" />
+                </div>
+                <div class="cctv-ctrl-row">
+                  <span>Custom W×H / FPS</span>
+                  <div class="row" style="gap:6px;">
+                    <input id="camWidthIn" type="number" min="176" max="1920" step="16" style="width:66px;" aria-label="Width" placeholder="W" />
+                    <input id="camHeightIn" type="number" min="144" max="1080" step="16" style="width:66px;" aria-label="Height" placeholder="H" />
+                    <input id="camFpsIn" type="number" min="1" max="30" step="1" style="width:52px;" aria-label="FPS" placeholder="FPS" />
+                    <button type="button" class="sm" onclick="applyCamCustomRes()">Set</button>
+                  </div>
+                </div>
+                <div class="cctv-ctrl-row">
+                  <span>Bitrate / MJPEG Q</span>
+                  <div class="row" style="gap:6px;">
+                    <input id="camBitrateIn" type="number" min="100" max="4000" step="50" style="width:82px;" aria-label="Bitrate kbps" placeholder="kbps" />
+                    <input id="camQualityIn" type="number" min="20" max="95" step="5" style="width:64px;" aria-label="MJPEG quality" placeholder="Q" />
+                    <button type="button" class="sm" onclick="applyCamEncodeParams()">Apply</button>
+                  </div>
+                </div>
+                <div class="cctv-ctrl-row">
+                  <label for="camAdaptiveChk">Adaptive Bitrate</label>
+                  <input id="camAdaptiveChk" type="checkbox" onchange="camControl('set_adaptive',{enabled:this.checked})" />
+                </div>
+              </div>
+              <div>
+                <div class="cctv-ctrl-row">
+                  <label for="camMotionChk">Motion Detection &amp; Tamper</label>
+                  <div class="row" style="gap:10px;">
+                    <input id="camMotionChk" type="checkbox" title="Motion detection" onchange="saveCamMotion()" />
+                    <label style="font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:4px;"><input id="camTamperChk" type="checkbox" onchange="saveCamMotion()" /> Tamper</label>
+                  </div>
+                </div>
+                <div class="cctv-ctrl-row">
+                  <span>Motion Sensitivity (<strong id="camSensVal">50</strong>)</span>
+                  <input id="camSensRng" type="range" min="1" max="100" step="1" value="50" oninput="document.getElementById('camSensVal').textContent=this.value" onchange="saveCamMotion()" />
+                </div>
+                <div class="cctv-ctrl-row">
+                  <label for="camEdgeAiChk">Edge AI Object Detection</label>
+                  <input id="camEdgeAiChk" type="checkbox" onchange="camControl('set_edge_ai',{enabled:this.checked})" />
+                </div>
+                <div class="cctv-ctrl-row">
+                  <label for="camAudioChk">Audio / Two-Way Ready</label>
+                  <div class="row" style="gap:10px;">
+                    <label style="font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:4px;"><input id="camAudioChk" type="checkbox" onchange="saveCamAudio()" /> Mic</label>
+                    <label style="font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:4px;"><input id="camTwoWayChk" type="checkbox" onchange="saveCamAudio()" /> 2-Way</label>
+                  </div>
+                </div>
+                <div class="cctv-ctrl-row">
+                  <label for="camRecModeSel">Phone Recording Mode</label>
+                  <select id="camRecModeSel" onchange="camControl('set_recording',{mode:this.value})">
+                    <option value="off">Off</option>
+                    <option value="continuous">Continuous</option>
+                    <option value="motion">Motion</option>
+                    <option value="ai">Edge AI</option>
+                    <option value="scheduled">Scheduled</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card card-flush section-gap" id="camEventsCard">
+            <div class="card-hdr">
+              <h3>Motion &amp; AI Events</h3>
+              <button type="button" class="ghost sm" onclick="loadCamEvents()">Refresh</button>
+            </div>
+            <div id="camEventsBox" class="cctv-events-grid"></div>
+          </div>
+
           <div class="grid-2 section-gap">
-            <div class="card card-flush">
-              <div class="card-hdr"><h3>Motion Events</h3><button type="button" class="ghost sm" onclick="loadCamEvents()">Refresh</button></div>
-              <div id="camEventsBox" class="list-clean"></div>
+            <div class="card card-flush" id="camRemoteRecsCard">
+              <div class="card-hdr">
+                <h3>Phone Recordings (Alpha Cam)</h3>
+                <button type="button" class="ghost sm" onclick="loadRemoteCamRecordings()">Refresh</button>
+              </div>
+              <div id="camRemoteRecsBox" class="list-clean"></div>
             </div>
             <div class="card card-flush">
-              <div class="card-hdr"><h3>Archived Recordings</h3><button type="button" class="ghost sm" onclick="loadCamRecordings()">Refresh</button></div>
+              <div class="card-hdr">
+                <h3>Archived Backups (Alpha Cloud)</h3>
+                <button type="button" class="ghost sm" onclick="loadCamRecordings()">Refresh</button>
+              </div>
               <div id="camRecsBox" class="list-clean"></div>
             </div>
           </div>
@@ -1366,6 +1509,6 @@
   <script src="/static/vendor/hls.min.js?v=1"></script>
   <script src="/static/upload_engine.js?v=2"></script>
   <script src="/static/v6_ui.js?v=2"></script>
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

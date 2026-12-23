@@ -6,7 +6,7 @@ description = "Alpha Cloud — ultra-fast, low-memory Rust personal cloud server
 
 [dependencies]
 argon2 = "0.5"
-axum = { version = "0.7", features = ["multipart", "json", "macros"] }
+axum = { version = "0.7", features = ["ws", "multipart", "json", "macros"] }
 base64 = "0.22"
 blake3 = "1.5"
 bytes = "1"
@@ -32,6 +32,7 @@ sha2 = "0.10"
 shell-words = "1"
 subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time", "signal", "net"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.5", features = ["compression-br", "compression-gzip"] }
 tracing = "0.1"

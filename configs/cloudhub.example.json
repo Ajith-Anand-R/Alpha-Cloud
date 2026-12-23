@@ -32,20 +32,8 @@
     "critical_folders": ["Backups", "Important"]
   },
   "cctv": {
-    "cameras": [
-      {
-        "id": "m01-core",
-        "name": "Galaxy M01 Core (HomeCam Pro)",
-        "base_url": "http://192.168.29.121:8080",
-        "rtsp_url": "rtsp://192.168.29.121:8554",
-        "username": "homecam",
-        "password_env": "HOMECAM_M01_PASS",
-        "sync_recordings": true,
-        "sync_interval_seconds": 120,
-        "retention_days": 7,
-        "auto_delete_expired": false
-      }
-    ]
+    "cameras": [],
+    "backup_interval_seconds": 0
   },
   "thermal": {
     "warn_temp_c": 40.0,
