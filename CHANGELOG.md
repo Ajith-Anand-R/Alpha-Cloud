@@ -1,5 +1,26 @@
 # Alpha Cloud — Changelog
 
+## v7.0 (2026-12-23) — Principal Architecture, Security & Performance Upgrade
+- **Security Hardening**:
+  - Eliminated **101 inline `onclick` JS-string XSS vectors** across `app.js` via `escJs()` and rewrote `v6_ui.js` to pure delegated `data-v6` event handlers.
+  - Closed multi-user **ACL & quota bypasses** across `upload_file`, `upload_init`, `upload_chunk`, `v2/uploads`, `duplicate_files`, `toggle_favorite`, `empty_trash`, `verify_file`, `create_share`, `files_batch` (`visibility`), `photos/*`, `media/*`, `fts_search` (media), and `wa_upload`.
+  - Fixed `storage::scan_existing_files()` so `_vault/`, `_versions/`, `_backups/`, `_replicas/`, `_trash/`, and `.alpha_uploads/` are **never** indexed into shared Drive.
+  - Upgraded password hashing to **Argon2id** with transparent on-login upgrade from legacy PBKDF2-SHA256.
+  - Encrypted `cctv_cameras.password_enc`, `users.totp_secret` (`acsec1:` XChaCha20-Poly1305), and **daily SQLite backups** (`.db.zst.acbk` = Zstandard level 3 + XChaCha20-Poly1305) at rest.
+  - Added **TOTP replay protection** (`last_totp_step`), auth gate on resetting enabled 2FA, **per-device WebDAV App Passwords** (so WebDAV works cleanly alongside 2FA), trusted-proxy-gated `X-Forwarded-For` (`ConnectInfo<SocketAddr>`), rate limiting on password-protected shares & 2FA/WebDAV auth, dynamic `Secure` cookies & HSTS on HTTPS, `Permissions-Policy`, hex validation on session revoke, and ancestor canonicalization in `safe_join_root()`.
+- **Performance & Hardware Efficiency (Redmi A3x)**:
+  - Replaced hand-rolled `TtlCache` with lock-free bounded **`moka::sync::Cache`**.
+  - Added **`blake3`** streaming file integrity hashing (5–10× faster than SHA-256 on Cortex-A55) alongside SHA-256 compatibility.
+  - Added **Zstandard** compression for archived text/code/log file versions and SQLite backups.
+  - Eliminated **~28,800 microSD writes/day** by caching `probe_writable()` (5-min TTL) and fixed Android FUSE `detect_fs_type()` to inspect `/mnt/media_rw/<UUID>`.
+  - Released `db.lock()` before copying/compressing file versions; added separate read-only SQLite connection (`db.read()`).
+  - Replaced `ifconfig` subprocess with native `libc::getifaddrs`, cached `termux-battery-status` (30s), added `OnceLock<Regex>` across `media.rs`/`telemetry.rs`/`storage.rs`, reused shared `reqwest::Client`, streamed CCTV recordings & app proxy responses, and added **graceful `SIGTERM`/`SIGINT` shutdown with `PRAGMA wal_checkpoint(TRUNCATE)`**.
+  - Added structured logging via **`tracing` + `tracing-subscriber`**.
+- **Bug Fixes & Features**:
+  - Fixed **HLS transcoding bug** (`seg_0000.ts` checked after FFmpeg runs) and bundled offline **`hls.min.js`** for Chrome/Firefox/Edge playback.
+  - Fixed `jobs.rs` thermal `"throttle"` mismatch, `photos.rs` UTC→Local timezone in `YYYY/MM` organizer, `photos.rs` EXIF Orientation + GPS + fast `into_dimensions()` + **64-bit perceptual dHash similar-photo finder**, Drive `Select All` + table/list checkboxes, streaming ZIP token download (zero browser RAM blob), FTS5 "Open" outside current folder, Music Playlists card moved to Media tab with working `AlphaMusic` queue/shuffle/repeat, `backupPhotos()` routed to Turbo `AlphaUpload`, subtitle selector by track index, CCTV live MJPEG timeout, `pgrep -x sshd` in Rust watchdog, smart daily backup (>20h age check), lightweight **Automation Rules**, TV/D-pad focus CSS, and **GitHub Actions CI** (`.github/workflows/ci.yml`).
+  - Updated WhatsApp Vault UI copy to honestly reflect server-side passphrase encryption during ingest/preview.
+
 ## v6.0 (2026-12-23)
 - **WebDAV Server (`/dav/`)**: Pure-Rust HTTP Basic Auth WebDAV supporting `OPTIONS`, `PROPFIND`, `GET`/`HEAD` (with HTTP `206` seeking), `PUT`, `MKCOL`, `DELETE` (trash), and `MOVE` — mount directly in Windows Explorer, VLC, or Kodi.
 - **Fast-Stage Hot → Archive Uploads**: Stages archive-targeted uploads on fast `hot` internal `f2fs` storage (`150 MB/s`) and moves them asynchronously to `archive` microSD (`33.6 MB/s`) after HTTP `200`.

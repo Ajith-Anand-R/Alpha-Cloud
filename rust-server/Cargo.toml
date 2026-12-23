@@ -7,8 +7,9 @@ description = "Alpha Cloud — ultra-fast, low-memory Rust personal cloud server
 [dependencies]
 argon2 = "0.5"
 axum = { version = "0.7", features = ["multipart", "json", "macros"] }
-bytes = "1"
 base64 = "0.22"
+blake3 = "1.5"
+bytes = "1"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
@@ -17,6 +18,7 @@ hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 kamadak-exif = "0.6"
 mime_guess = "2"
+moka = { version = "0.12", default-features = false, features = ["sync"] }
 parking_lot = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac", "simple"] }
 rand = "0.8"
@@ -32,10 +34,13 @@ subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time", "signal", "net"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.5", features = ["compression-br", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

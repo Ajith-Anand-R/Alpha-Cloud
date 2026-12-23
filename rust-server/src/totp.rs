@@ -146,19 +146,28 @@ pub fn totp_code(secret_b32: &str, unix_ts: i64) -> Option<String> {
     Some(format!("{:06}", bin % 1_000_000))
 }
 
-pub fn verify_totp(secret_b32: &str, code: &str, unix_ts: i64) -> bool {
+/// Verify TOTP code within ±1 30s drift step and return the matched step counter
+/// (callers should persist `last_totp_step` to block code replay attacks).
+pub fn verify_totp_step(secret_b32: &str, code: &str, unix_ts: i64) -> Option<i64> {
     let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
     if clean.len() != 6 {
-        return false;
+        return None;
     }
     for delta in [-30i64, 0, 30] {
-        if let Some(expected) = totp_code(secret_b32, unix_ts + delta) {
+        let t = (unix_ts + delta).max(0);
+        let step = t / 30;
+        if let Some(expected) = totp_code(secret_b32, t) {
             if constant_time_eq(&expected, &clean) {
-                return true;
+                return Some(step);
             }
         }
     }
-    false
+    None
+}
+
+#[allow(dead_code)]
+pub fn verify_totp(secret_b32: &str, code: &str, unix_ts: i64) -> bool {
+    verify_totp_step(secret_b32, code, unix_ts).is_some()
 }
 
 pub fn otpauth_uri(issuer: &str, account: &str, secret_b32: &str) -> String {

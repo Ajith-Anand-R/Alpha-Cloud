@@ -39,17 +39,23 @@ pub struct AppManager {
     apps_dir: PathBuf,
     logs_dir: PathBuf,
     procs: Arc<Mutex<HashMap<String, Child>>>,
+    http: reqwest::Client,
 }
 
 impl AppManager {
     pub fn new(db: Database, cfg: &AppConfig) -> Self {
         let logs_dir = cfg.paths.logs.join("apps");
         let _ = fs::create_dir_all(&logs_dir);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             db,
             apps_dir: cfg.paths.hosted_apps.clone(),
             logs_dir,
             procs: Arc::new(Mutex::new(HashMap::new())),
+            http,
         }
     }
 
@@ -70,7 +76,16 @@ impl AppManager {
             return Err("Port must be between 1024 and 65535".into());
         }
         let app_id = Uuid::new_v4().simple().to_string()[..10].to_string();
-        let app_cwd = cwd.map(PathBuf::from).unwrap_or_else(|| self.apps_dir.join(&app_id));
+        let app_cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if lower.contains(".ssh") || lower.contains("/secrets") || lower.contains("\\secrets") {
+                    return Err("Working directory cannot point to sensitive credential folders".into());
+                }
+                PathBuf::from(raw)
+            }
+            None => self.apps_dir.join(&app_id),
+        };
         fs::create_dir_all(&app_cwd).map_err(|e| format!("Failed creating cwd: {e}"))?;
         let now = now_ts();
         let conn = self.db.lock();
@@ -254,15 +269,24 @@ impl AppManager {
     pub async fn check_health(&self, app_id: &str) -> Result<Value, String> {
         let app = self.get_app(app_id)?;
         let url = format!("http://127.0.0.1:{}{}", app["port"].as_i64().unwrap_or(0), app["health_path"].as_str().unwrap_or("/"));
-        match reqwest::Client::new().get(&url).timeout(Duration::from_secs(3)).send().await {
+        match self.http.get(&url).send().await {
             Ok(r) => Ok(json!({ "id": app_id, "healthy": r.status().as_u16() < 500, "http_status": r.status().as_u16() })),
             Err(e) => Ok(json!({ "id": app_id, "healthy": false, "error": e.to_string() })),
         }
     }
 
     pub fn get_logs(&self, app_id: &str) -> String {
+        use std::io::{Read, Seek, SeekFrom};
         let Ok(p) = safe_join_root(&self.logs_dir, &format!("{app_id}.log")) else { return String::new() };
-        let Ok(text) = fs::read_to_string(p) else { return String::new() };
+        let Ok(mut f) = fs::File::open(p) else { return String::new() };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let tail_bytes: u64 = 64 * 1024;
+        if len > tail_bytes {
+            let _ = f.seek(SeekFrom::Start(len - tail_bytes));
+        }
+        let mut buf = Vec::new();
+        let _ = f.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf);
         let lines: Vec<&str> = text.lines().collect();
         let start = lines.len().saturating_sub(120);
         lines[start..].join("\n")

@@ -1,0 +1,43 @@
+name: Alpha Cloud CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  rust-check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-server
+      - name: Run unit & integration tests
+        run: cargo test
+      - name: Check clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+  frontend-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify JS syntax
+        run: |
+          node --check frontend/app.js
+          node --check frontend/v6_ui.js
+          node --check frontend/upload_engine.js
+          node --check frontend/sw.js
+      - name: Check no unescaped inline onclick esc() XSS
+        run: |
+          ! grep -rnE "onclick=\"[^\"]*'\$\{esc\(" frontend/app.js frontend/v6_ui.js

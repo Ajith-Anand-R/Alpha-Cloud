@@ -14,6 +14,11 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 static FFMPEG_CAPS: OnceLock<Value> = OnceLock::new();
+static SRT_TS_RE: OnceLock<Regex> = OnceLock::new();
+static TRACK_RE: OnceLock<Regex> = OnceLock::new();
+static EP_RE: OnceLock<Regex> = OnceLock::new();
+static ALT_EP_RE: OnceLock<Regex> = OnceLock::new();
+static YEAR_RE: OnceLock<Regex> = OnceLock::new();
 
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "m4v", "mov", "avi", "ts"];
 const AUDIO_EXTS: &[&str] = &["mp3", "flac", "m4a", "aac", "opus", "ogg", "wav"];
@@ -73,7 +78,9 @@ pub fn probe_ffmpeg_capabilities() -> Value {
 /// Pure-Rust SRT -> WebVTT converter (handles UTF-8 BOM, CRLF, comma->dot timestamps).
 pub fn srt_to_vtt(srt: &str) -> String {
     let clean = srt.strip_prefix('\u{feff}').unwrap_or(srt).replace("\r\n", "\n").replace('\r', "\n");
-    let ts_re = Regex::new(r"^(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})(.*)$").unwrap();
+    let ts_re = SRT_TS_RE.get_or_init(|| {
+        Regex::new(r"^(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})(.*)$").unwrap()
+    });
     let mut out = String::from("WEBVTT\n\n");
     for line in clean.lines() {
         if let Some(cap) = ts_re.captures(line.trim()) {
@@ -135,7 +142,7 @@ pub fn parse_media_path(vpath: &str, name: &str) -> ParsedMediaMeta {
         } else {
             (None, None)
         };
-        let track_re = Regex::new(r"^(\d{1,3})\s*[-._)]\s*(.+)$").unwrap();
+        let track_re = TRACK_RE.get_or_init(|| Regex::new(r"^(\d{1,3})\s*[-._)]\s*(.+)$").unwrap());
         let (track_num, title) = if let Some(cap) = track_re.captures(stem) {
             (cap[1].parse::<i64>().ok(), cap[2].trim().to_string())
         } else {
@@ -155,8 +162,8 @@ pub fn parse_media_path(vpath: &str, name: &str) -> ParsedMediaMeta {
     }
 
     // Series episodes: S01E02 or 1x02
-    let ep_re = Regex::new(r"(?i)^(.*?)[\s._\-]*S(\d{1,2})E(\d{1,3})(?:[\s._\-]+(.*))?$").unwrap();
-    let alt_re = Regex::new(r"(?i)^(.*?)[\s._\-]*(\d{1,2})x(\d{1,3})(?:[\s._\-]+(.*))?$").unwrap();
+    let ep_re = EP_RE.get_or_init(|| Regex::new(r"(?i)^(.*?)[\s._\-]*S(\d{1,2})E(\d{1,3})(?:[\s._\-]+(.*))?$").unwrap());
+    let alt_re = ALT_EP_RE.get_or_init(|| Regex::new(r"(?i)^(.*?)[\s._\-]*(\d{1,2})x(\d{1,3})(?:[\s._\-]+(.*))?$").unwrap());
     if let Some(cap) = ep_re.captures(stem).or_else(|| alt_re.captures(stem)) {
         let raw_show = clean_title(&cap[1]);
         let season = cap[2].parse::<i64>().ok();
@@ -195,7 +202,7 @@ pub fn parse_media_path(vpath: &str, name: &str) -> ParsedMediaMeta {
     }
 
     // Movies: Title (Year) or Title.Year
-    let yr_re = Regex::new(r"^(.*?)[\s._(\-]+((?:19|20)\d{2})[\s.)\]]*.*$").unwrap();
+    let yr_re = YEAR_RE.get_or_init(|| Regex::new(r"^(.*?)[\s._(\-]+((?:19|20)\d{2})[\s.)\]]*.*$").unwrap());
     if let Some(cap) = yr_re.captures(stem) {
         let t = clean_title(&cap[1]);
         let y = cap[2].parse::<i64>().ok();
@@ -256,10 +263,15 @@ pub struct MediaManager {
     pub posters_dir: PathBuf,
     pub subs_dir: PathBuf,
     pub hls_dir: PathBuf,
+    http: reqwest::Client,
 }
 
 impl MediaManager {
     pub fn new(db: Database, storage: StorageManager, cfg: &AppConfig) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             db,
             storage,
@@ -267,6 +279,7 @@ impl MediaManager {
             posters_dir: cfg.paths.posters.clone(),
             subs_dir: cfg.paths.subs.clone(),
             hls_dir: cfg.paths.hls.clone(),
+            http,
         }
     }
 
@@ -401,16 +414,12 @@ impl MediaManager {
                 continue;
             }
             let in_lib_folder = folders.iter().any(|f| vpath.to_ascii_lowercase().starts_with(&format!("{}/", f.trim_end_matches('/').to_ascii_lowercase())));
-            // Skip CCTV motion recordings inside Media Netflix shelves
-            if vpath.starts_with("/CCTV/") {
+            // Skip CCTV, backups, and internal folders inside Media Netflix shelves
+            let v_low = vpath.to_ascii_lowercase();
+            if v_low.starts_with("/cctv/") || v_low.starts_with("/backups/") || v_low.starts_with("/private/") {
                 continue;
             }
-            if !in_lib_folder && !is_aud && !vpath.starts_with("/Videos/") && !is_vid {
-                continue;
-            }
-            // Only index videos if inside /Movies, /Series, /Videos OR audio anywhere non-CCTV
-            let is_media_video = is_vid && (in_lib_folder || vpath.to_ascii_lowercase().starts_with("/videos/") || vpath.split('/').count() <= 3);
-            if is_vid && !is_media_video && !in_lib_folder {
+            if is_vid && !in_lib_folder && !v_low.starts_with("/videos/") {
                 continue;
             }
             let Ok(phys) = self.storage.resolve_physical_path(&vid, &rel) else { continue };
@@ -544,15 +553,14 @@ impl MediaManager {
         if let Some(y) = year {
             url.push_str(&format!("&year={y}"));
         }
-        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
-        let resp: Value = client.get(&url).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
+        let resp: Value = self.http.get(&url).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
         let first = resp["results"].as_array().and_then(|a| a.first()).ok_or("No match found on TMDB")?;
         let overview = first["overview"].as_str().unwrap_or("").to_string();
         let tmdb_id = first["id"].as_i64();
         let mut poster_file = None;
         if let Some(pp) = first["poster_path"].as_str() {
             let img_url = format!("https://image.tmdb.org/t/p/w500{pp}");
-            if let Ok(resp_img) = client.get(&img_url).send().await {
+            if let Ok(resp_img) = self.http.get(&img_url).send().await {
                 if let Ok(b) = resp_img.bytes().await {
                     let fname = format!("{media_id}.jpg");
                     let dst = self.posters_dir.join(&fname);
@@ -809,7 +817,11 @@ impl MediaManager {
         }
 
         if source == "sidecar" {
-            let p = PathBuf::from(fpath.ok_or("Missing subtitle path")?);
+            let raw_p = fpath.ok_or("Missing subtitle path")?;
+            let p = {
+                let direct = PathBuf::from(&raw_p);
+                if direct.is_absolute() { direct } else { self.subs_dir.join(raw_p) }
+            };
             let raw = fs::read_to_string(&p).map_err(|e| format!("Failed reading subtitle: {e}"))?;
             let vtt = if fmt == "srt" { srt_to_vtt(&raw) } else { raw };
             let _ = fs::write(&cache_file, &vtt);
@@ -915,9 +927,10 @@ impl MediaManager {
                         "-hls_segment_filename", &seg_pat,
                         "-f", "hls", &master_s,
                     ]);
+                    let status = cmd.status();
                     let seg0 = out_dir_c.join("seg_0000.ts");
                     let has_seg = fs::metadata(&seg0).map(|m| m.len() > 1024).unwrap_or(false);
-                    match cmd.status() {
+                    match status {
                         Ok(s) if s.success() && Path::new(&master_s).is_file() && has_seg => return Ok(enc.to_string()),
                         Ok(s) => last_err = format!("{enc} exited with {s} (empty output)"),
                         Err(e) => last_err = format!("{enc} error: {e}"),
@@ -968,6 +981,14 @@ impl MediaManager {
     pub fn save_custom_poster(&self, media_id: &str, bytes: &[u8]) -> Result<Value, String> {
         if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
             return Err("Poster must be 1 byte to 8 MiB".into());
+        }
+        // Guard against image decompression bombs on low-RAM Android
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("Invalid image format: {e}"))?;
+        let (w, h) = reader.into_dimensions().map_err(|e| format!("Invalid image header: {e}"))?;
+        if w == 0 || h == 0 || (w as u64) * (h as u64) > 36_000_000 {
+            return Err("Poster dimensions exceed 36MP safety limit".into());
         }
         let img = image::load_from_memory(bytes).map_err(|e| format!("Invalid image: {e}"))?;
         let resized = img.thumbnail(600, 900);

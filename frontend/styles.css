@@ -2783,3 +2783,17 @@ tbody tr:hover td { background: var(--surface-hover); }
   .poster-card.wide { flex: 0 0 200px; }
   .media-hero { min-height: 210px; }
 }
+
+/* 10-foot / Smart TV & Keyboard D-pad focus enhancement */
+@media (min-width: 1600px) {
+  .poster-card:focus-visible,
+  .file-card:focus-visible,
+  .photo-tile:focus-visible,
+  .nav-btn:focus-visible,
+  button:focus-visible {
+    outline: 3px solid var(--brand);
+    outline-offset: 3px;
+    transform: scale(1.03);
+    transition: transform 0.14s ease, outline-color 0.14s ease;
+  }
+}

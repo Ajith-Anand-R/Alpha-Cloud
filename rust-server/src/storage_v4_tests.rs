@@ -99,6 +99,21 @@ mod v4_integration_tests {
         let ver_res = mgr.verify_integrity(&fid).unwrap();
         assert_eq!(ver_res["ok"], true);
 
+        // 7b. scan_existing_files MUST skip _vault, _versions, _backups, _replicas, .alpha_uploads
+        let vol_root = dir.join("internal");
+        for sys in ["_vault", "_backups", "_trash", ".alpha_uploads"] {
+            fs::create_dir_all(vol_root.join(sys)).unwrap();
+            fs::write(vol_root.join(sys).join("secret.bin"), b"sensitive").unwrap();
+        }
+        let scan_res = mgr.scan_existing_files();
+        assert_eq!(scan_res["added"], 0, "System dirs must never be indexed into shared Drive");
+
+        // 7c. post_process_file populates fast BLAKE3 checksum & verify_integrity uses blake3
+        mgr.post_process_file(&fid).unwrap();
+        let ver_b3 = mgr.verify_integrity(&fid).unwrap();
+        assert_eq!(ver_b3["ok"], true);
+        assert_eq!(ver_b3["algorithm"], "blake3");
+
         // 8. Delete file removes it from FTS5 too
         mgr.purge_file(&fid).unwrap();
         let hits_after = mgr.fts_search("note", 10);

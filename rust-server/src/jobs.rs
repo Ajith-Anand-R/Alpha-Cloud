@@ -44,7 +44,7 @@ impl JobManager {
         let state = t["thermal_state"].as_str().unwrap_or("normal").to_string();
         let safe = match temp {
             Some(c) => c < self.cfg.thermal.throttle_temp_c,
-            None => state != "critical" && state != "throttling",
+            None => state != "critical" && state != "throttle",
         };
         (safe, state, temp)
     }

@@ -1,6 +1,6 @@
 use crate::cache::{make_weak_etag, parse_byte_range, TtlCache};
 use crate::db::{now_ts, Database};
-use crate::security::{normalize_virtual_path, verify_password};
+use crate::security::{normalize_virtual_path, verify_password, SlidingRateLimiter};
 use crate::storage::StorageManager;
 use crate::upload::UploadManager;
 use axum::body::Body;
@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 use tokio_util::io::ReaderStream;
 
 #[derive(Clone)]
@@ -20,6 +21,7 @@ pub struct WebDavHandler {
     db: Database,
     storage: StorageManager,
     auth_cache: TtlCache<String, (i64, String, bool)>,
+    limiter: Arc<SlidingRateLimiter>,
 }
 
 fn xml_esc(s: &str) -> String {
@@ -68,47 +70,91 @@ impl WebDavHandler {
             db,
             storage,
             auth_cache: TtlCache::new(60, 64),
+            limiter: Arc::new(SlidingRateLimiter::new(20, 60)),
         }
     }
 
-    fn auth_basic(&self, headers: &HeaderMap) -> Option<(i64, String, bool)> {
-        let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-        let b64 = auth.strip_prefix("Basic ")?;
-        let raw = STANDARD.decode(b64.trim()).ok()?;
-        let cred = std::str::from_utf8(&raw).ok()?;
-        let (username, password) = cred.split_once(':')?;
+    pub fn invalidate_auth_cache(&self) {
+        self.auth_cache.clear();
+    }
+
+    fn auth_basic_sync(&self, auth_header: &str, client_key: &str) -> Result<(i64, String, bool), StatusCode> {
+        let Some(b64) = auth_header.strip_prefix("Basic ") else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        let Ok(raw) = STANDARD.decode(b64.trim()) else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        let Ok(cred) = std::str::from_utf8(&raw) else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        let Some((username, password)) = cred.split_once(':') else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
         if username.is_empty() || password.is_empty() {
-            return None;
+            return Err(StatusCode::UNAUTHORIZED);
         }
         let cache_key = hex::encode(Sha256::digest(cred.as_bytes()));
         if let Some(hit) = self.auth_cache.get(&cache_key) {
-            return Some(hit);
+            return Ok(hit);
         }
-        let row: Option<(i64, String, String, String, i64)> = self
+        if !self.limiter.allow(client_key) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let row: Option<(i64, String, String, String, i64, i64)> = self
             .db
-            .lock()
+            .read()
             .query_row(
-                "SELECT id, username, password_hash, role, disabled FROM users WHERE username = ?",
+                "SELECT id, username, password_hash, role, disabled, COALESCE(totp_enabled, 0) FROM users WHERE username = ?",
                 params![username],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()
             .unwrap_or(None);
-        let (uid, uname, pw_hash, role, disabled) = row?;
-        if disabled != 0 || !verify_password(password, &pw_hash) {
-            return None;
+        let Some((uid, uname, pw_hash, role, disabled, totp_enabled)) = row else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        if disabled != 0 {
+            return Err(StatusCode::UNAUTHORIZED);
         }
+        // 1. Check per-device App Passwords (ALWAYS allowed, even when TOTP 2FA is enabled!)
+        let app_pw_hash = hex::encode(Sha256::digest(password.as_bytes()));
+        let app_pw_id: Option<String> = self
+            .db
+            .read()
+            .query_row(
+                "SELECT id FROM app_passwords WHERE user_id = ? AND token_hash = ? AND scope = 'webdav'",
+                params![uid, app_pw_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some(apid) = app_pw_id {
+            let _ = self.db.lock().execute("UPDATE app_passwords SET last_used_at=? WHERE id=?", params![now_ts(), apid]);
+            self.limiter.reset(client_key);
+            let val = (uid, uname, role == "admin");
+            self.auth_cache.insert(cache_key, val.clone());
+            return Ok(val);
+        }
+        // 2. If TOTP 2FA is enabled, block raw account password over WebDAV Basic Auth
+        if totp_enabled != 0 {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !verify_password(password, &pw_hash) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        self.limiter.reset(client_key);
         let val = (uid, uname, role == "admin");
         self.auth_cache.insert(cache_key, val.clone());
-        Some(val)
+        Ok(val)
     }
 
-    pub async fn handle(&self, method: Method, headers: HeaderMap, raw_subpath: &str, body: Body) -> Response {
+    pub async fn handle(&self, method: Method, headers: HeaderMap, raw_subpath: &str, client_ip: &str, body: Body) -> Response {
         if method == Method::OPTIONS {
             return (
                 StatusCode::OK,
                 [
-                    (header::ALLOW, "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MOVE, PROPFIND"),
+                    (header::ALLOW, "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MOVE, COPY, LOCK, UNLOCK, PROPFIND"),
                     (header::HeaderName::from_static("dav"), "1"),
                     (header::HeaderName::from_static("ms-author-via"), "DAV"),
                 ],
@@ -117,8 +163,23 @@ impl WebDavHandler {
                 .into_response();
         }
 
-        let Some((uid, uname, is_admin)) = self.auth_basic(&headers) else {
+        let auth_hdr = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if auth_hdr.is_empty() {
             return unauth_challenge();
+        }
+        let me = self.clone();
+        let ck = format!("dav:{client_ip}");
+        let auth_res = tokio::task::spawn_blocking(move || me.auth_basic_sync(&auth_hdr, &ck))
+            .await
+            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR));
+        let (uid, uname, is_admin) = match auth_res {
+            Ok(v) => v,
+            Err(StatusCode::TOO_MANY_REQUESTS) => return (StatusCode::TOO_MANY_REQUESTS, "Too many WebDAV auth attempts").into_response(),
+            Err(_) => return unauth_challenge(),
         };
 
         let decoded = urlencoding::decode(raw_subpath)
@@ -136,6 +197,17 @@ impl WebDavHandler {
             "MKCOL" => self.mkcol(&vpath),
             "DELETE" => self.delete_item(&vpath, uid, is_admin),
             "MOVE" => self.move_item(&vpath, &headers, uid, is_admin),
+            "COPY" => self.copy_item(&vpath, &headers, uid, is_admin).await,
+            "LOCK" => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/xml; charset=utf-8"),
+                    (header::HeaderName::from_static("lock-token"), "<opaquelocktoken:alpha-cloud-lock>"),
+                ],
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth><D:timeout>Second-300</D:timeout><D:locktoken><D:href>opaquelocktoken:alpha-cloud-lock</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>",
+            )
+                .into_response(),
+            "UNLOCK" => StatusCode::NO_CONTENT.into_response(),
             _ => (StatusCode::METHOD_NOT_ALLOWED, "Method not allowed").into_response(),
         }
     }
@@ -449,6 +521,56 @@ impl WebDavHandler {
         let new_name = dp.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         match self.storage.rename_or_move(&fid, Some(&new_name), Some(&new_parent)) {
             Ok(_) => StatusCode::CREATED.into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+        }
+    }
+
+    async fn copy_item(&self, vpath: &str, headers: &HeaderMap, uid: i64, is_admin: bool) -> Response {
+        let Some(dest_hdr) = headers.get("destination").and_then(|v| v.to_str().ok()) else {
+            return (StatusCode::BAD_REQUEST, "Missing Destination header").into_response();
+        };
+        let dest_raw = if let Some(idx) = dest_hdr.find("/dav/") {
+            &dest_hdr[idx + 5..]
+        } else {
+            dest_hdr.trim_start_matches('/')
+        };
+        let decoded = urlencoding::decode(dest_raw).map(|c| c.into_owned()).unwrap_or_else(|_| dest_raw.to_string());
+        let Ok(dest_vp) = normalize_virtual_path(&format!("/{}", decoded.trim_start_matches('/'))) else {
+            return (StatusCode::BAD_REQUEST, "Invalid Destination").into_response();
+        };
+        let fid_opt: Option<String> = self
+            .db
+            .read()
+            .query_row("SELECT id FROM files WHERE virtual_path = ? AND is_dir = 0 AND is_trashed = 0", params![vpath], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        let Some(fid) = fid_opt else { return StatusCode::NOT_FOUND.into_response() };
+        if !self.storage.can_access(&fid, uid, is_admin, false) {
+            return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+        }
+        let Some(rec) = self.storage.get_file(&fid) else { return StatusCode::NOT_FOUND.into_response() };
+        let sz = rec["size_bytes"].as_i64().unwrap_or(0);
+        if let Err(msg) = self.storage.check_user_quota(uid, is_admin, sz) {
+            return (StatusCode::INSUFFICIENT_STORAGE, msg).into_response();
+        }
+        let stor = self.storage.clone();
+        let vid = rec["volume_id"].as_str().unwrap_or("").to_string();
+        let rel = rec["rel_path"].as_str().unwrap_or("").to_string();
+        let vis = rec["visibility"].as_str().unwrap_or("shared").to_string();
+        let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let src = stor.resolve_physical_path(&vid, &rel)?;
+            let tmp = stor.uploads_tmp.join(format!("davcp_{}.bin", uuid::Uuid::new_v4().simple()));
+            fs::copy(&src, &tmp).map_err(|e| e.to_string())?;
+            let dp = Path::new(&dest_vp);
+            let new_parent = dp.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|| "/".into());
+            let new_name = dp.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            stor.finalize_staged_file(&new_parent, &new_name, &tmp, "auto", Some(uid), &vis, None, true)?;
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match res {
+            Ok(()) => StatusCode::CREATED.into_response(),
             Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
         }
     }

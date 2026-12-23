@@ -1,19 +1,25 @@
 use crate::config::AppConfig;
 use crate::db::{now_ts, Database};
+use crate::security::{decrypt_secret, encrypt_secret};
 use crate::storage::StorageManager;
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 use reqwest::Client;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+const CCTV_SEC_CTX: &str = "alpha-cloud:cctv-password:v1";
 
 #[derive(Clone)]
 pub struct CctvManager {
     db: Database,
     storage: StorageManager,
+    master_key: String,
     clients: Arc<Mutex<HashMap<String, Client>>>,
 }
 
@@ -22,6 +28,7 @@ impl CctvManager {
         let mgr = Self {
             db,
             storage,
+            master_key: cfg.paths.session_key.clone(),
             clients: Arc::new(Mutex::new(HashMap::new())),
         };
         for cam in &cfg.cctv.cameras {
@@ -31,6 +38,11 @@ impl CctvManager {
                 .and_then(|k| std::env::var(k).ok())
                 .or_else(|| cam.password.clone())
                 .unwrap_or_default();
+            let pw_enc = if pw.is_empty() {
+                String::new()
+            } else {
+                encrypt_secret(&mgr.master_key, CCTV_SEC_CTX, &pw).unwrap_or(pw)
+            };
             let _ = mgr.db.lock().execute(
                 "INSERT INTO cctv_cameras (id, name, base_url, rtsp_url, username, password_enc, retention_days, auto_delete_expired) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
@@ -43,11 +55,23 @@ impl CctvManager {
                     cam.base_url.trim_end_matches('/'),
                     cam.rtsp_url,
                     cam.username,
-                    pw,
+                    pw_enc,
                     cam.retention_days,
                     if cam.auto_delete_expired { 1 } else { 0 }
                 ],
             );
+        }
+        // Auto-upgrade any legacy plaintext CCTV passwords at rest
+        let legacy_rows: Vec<(String, String)> = mgr
+            .db
+            .lock()
+            .prepare("SELECT id, password_enc FROM cctv_cameras WHERE password_enc IS NOT NULL AND password_enc != '' AND password_enc NOT LIKE 'acsec1:%'")
+            .and_then(|mut s| Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(Result::ok).collect()))
+            .unwrap_or_default();
+        for (cid, plain) in legacy_rows {
+            if let Ok(enc) = encrypt_secret(&mgr.master_key, CCTV_SEC_CTX, &plain) {
+                let _ = mgr.db.lock().execute("UPDATE cctv_cameras SET password_enc=? WHERE id=?", params![enc, cid]);
+            }
         }
         mgr
     }
@@ -59,7 +83,7 @@ impl CctvManager {
         }
         let c = Client::builder()
             .cookie_store(true)
-            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| Client::new());
         map.insert(cam_id.to_string(), c.clone());
@@ -67,7 +91,8 @@ impl CctvManager {
     }
 
     fn get_camera(&self, cam_id: &str) -> Result<(String, String, String, i64, i64), String> {
-        self.db
+        let (base_url, username, stored_pw, ret, auto_d): (String, String, String, i64, i64) = self
+            .db
             .lock()
             .query_row(
                 "SELECT base_url, username, COALESCE(password_enc,''), retention_days, auto_delete_expired FROM cctv_cameras WHERE id = ?",
@@ -76,7 +101,9 @@ impl CctvManager {
             )
             .optional()
             .unwrap_or(None)
-            .ok_or_else(|| format!("Unknown camera '{cam_id}'"))
+            .ok_or_else(|| format!("Unknown camera '{cam_id}'"))?;
+        let (pw, _was_legacy) = decrypt_secret(&self.master_key, CCTV_SEC_CTX, &stored_pw).unwrap_or((String::new(), false));
+        Ok((base_url, username, pw, ret, auto_d))
     }
 
     pub fn list_cameras(&self) -> Vec<Value> {
@@ -109,9 +136,10 @@ impl CctvManager {
     }
 
     pub fn set_credentials(&self, cam_id: &str, username: &str, password: &str) {
+        let enc = encrypt_secret(&self.master_key, CCTV_SEC_CTX, password).unwrap_or_default();
         let _ = self.db.lock().execute(
             "UPDATE cctv_cameras SET username=?, password_enc=? WHERE id=?",
-            params![username, password, cam_id],
+            params![username, enc, cam_id],
         );
         self.clients.lock().remove(cam_id);
     }
@@ -146,7 +174,11 @@ impl CctvManager {
         let url = format!("{base_url}{path}");
         for attempt in 0..2 {
             let client = self.client_for(cam_id);
-            let mut req = client.request(method.clone(), &url).timeout(Duration::from_secs(timeout_s));
+            let mut req = client.request(method.clone(), &url);
+            // timeout_s == 0 disables total-body timeout for live MJPEG streams
+            if timeout_s > 0 {
+                req = req.timeout(Duration::from_secs(timeout_s));
+            }
             if let Some(b) = &body {
                 req = req.header("Content-Type", "application/json").body(b.clone());
             }
@@ -199,20 +231,42 @@ impl CctvManager {
             if exists {
                 continue;
             }
+            let safe_name = std::path::Path::new(fname)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if safe_name.is_empty() {
+                continue;
+            }
             let dl_path = format!("/api/recordings/download?file={}", urlencoding::encode(fname));
-            let blob = self
-                .request_camera(cam_id, &dl_path, reqwest::Method::GET, None, 30)
-                .await?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
+            let resp = self
+                .request_camera(cam_id, &dl_path, reqwest::Method::GET, None, 120)
+                .await?;
             let tmp_path = self.storage.uploads_tmp.join(format!("cctv_{}.mp4", Uuid::new_v4().simple()));
-            std::fs::write(&tmp_path, &blob).map_err(|e| e.to_string())?;
-            let stored = self.storage.save_uploaded_stream(&format!("/CCTV/{cam_id}"), fname, &tmp_path, "auto", None)?;
+            let mut f = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+            let mut stream = resp.bytes_stream();
+            let mut total_bytes = 0i64;
+            while let Some(chunk) = stream.next().await {
+                let bytes = match chunk {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(e.to_string());
+                    }
+                };
+                total_bytes += bytes.len() as i64;
+                if f.write_all(&bytes).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err("CCTV disk write failed".into());
+                }
+            }
+            let _ = f.flush();
+            drop(f);
+            let stored = self.storage.save_uploaded_stream(&format!("/CCTV/{cam_id}"), &safe_name, &tmp_path, "auto", None)?;
             let now = now_ts();
             let _ = self.db.lock().execute(
                 "INSERT OR IGNORE INTO cctv_recordings (id, camera_id, remote_filename, local_file_id, size_bytes, recorded_at, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![Uuid::new_v4().simple().to_string(), cam_id, fname, stored["id"].as_str(), blob.len() as i64, now, now],
+                params![Uuid::new_v4().simple().to_string(), cam_id, fname, stored["id"].as_str(), total_bytes, now, now],
             );
             synced += 1;
         }

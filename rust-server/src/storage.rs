@@ -1,6 +1,7 @@
+use crate::cache::TtlCache;
 use crate::config::{AppConfig, StorageRootCfg};
 use crate::db::{now_ts, Database};
-use crate::security::{normalize_virtual_path, safe_join_root};
+use crate::security::{compute_blake3, normalize_virtual_path, safe_join_root};
 use regex::Regex;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -9,10 +10,28 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 pub const VFAT_MAX_FILE_BYTES: i64 = 4_294_967_295;
+const COMPRESSIBLE_EXTS: &[&str] = &[
+    "txt", "md", "json", "log", "csv", "tsv", "xml", "yaml", "yml", "toml",
+    "sql", "html", "css", "js", "ts", "rs", "py", "sh", "ini", "cfg", "svg",
+];
+const SYSTEM_SKIP_DIRS: &[&str] = &[
+    "_replicas", "_versions", "_vault", "_backups", "_trash", ".alpha_uploads",
+];
+static VOL_PROBE_CACHE: OnceLock<TtlCache<String, bool>> = OnceLock::new();
+static EXT_UUID_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
+fn is_compressible_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| COMPRESSIBLE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
 
 /// Hardware-accelerated streaming SHA-256 (uses ARMv8 SHA2 instructions on Redmi A3x).
 pub fn compute_sha256(path: &Path) -> Result<String, String> {
@@ -35,6 +54,19 @@ fn detect_fs_type(path: &Path) -> String {
     };
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let target_s = target.to_string_lossy();
+    // On Android 11-16, /storage/<UUID> is exposed as `fuse`, while /mnt/media_rw/<UUID> shows real fs (exfat/vfat)
+    if let Some(rest) = target_s.strip_prefix("/storage/") {
+        if let Some(uuid) = rest.split('/').next() {
+            let rw_mnt = format!("/mnt/media_rw/{uuid}");
+            for line in mounts.lines() {
+                let mut it = line.split_whitespace();
+                let (Some(_), Some(mnt), Some(fstype)) = (it.next(), it.next(), it.next()) else { continue };
+                if mnt == rw_mnt && fstype != "fuse" {
+                    return fstype.to_string();
+                }
+            }
+        }
+    }
     let mut best_mnt = "";
     let mut best_fs = "unknown";
     for line in mounts.lines() {
@@ -73,16 +105,27 @@ fn disk_usage(_path: &Path) -> Option<(i64, i64)> {
 }
 
 fn probe_writable(dir: &Path) -> bool {
-    if fs::create_dir_all(dir).is_err() {
-        return false;
+    let cache = VOL_PROBE_CACHE.get_or_init(|| TtlCache::new(300, 32));
+    let key = dir.to_string_lossy().to_string();
+    if let Some(hit) = cache.get(&key) {
+        if dir.exists() {
+            return hit;
+        }
+        cache.remove(&key);
     }
-    let probe = dir.join(".alpha_cloud_probe");
-    if fs::write(&probe, b"ok").is_ok() {
-        let _ = fs::remove_file(&probe);
-        true
-    } else {
+    let ok = if fs::create_dir_all(dir).is_err() {
         false
-    }
+    } else {
+        let probe = dir.join(".alpha_cloud_probe");
+        if fs::write(&probe, b"ok").is_ok() {
+            let _ = fs::remove_file(&probe);
+            true
+        } else {
+            false
+        }
+    };
+    cache.insert(key, ok);
+    ok
 }
 
 pub fn guess_mime(name: &str) -> String {
@@ -113,10 +156,11 @@ fn file_row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "owner_id": r.get::<_, Option<i64>>(16).unwrap_or(None),
         "visibility": r.get::<_, String>(17).unwrap_or_else(|_| "shared".into()),
         "version_num": r.get::<_, i64>(18).unwrap_or(1),
+        "blake3": r.get::<_, Option<String>>(19).unwrap_or(None),
     }))
 }
 
-const FILE_COLS: &str = "id, virtual_path, parent_path, name, is_dir, volume_id, rel_path, size_bytes, mime_type, sha256, is_favorite, is_trashed, trashed_at, replicated_to, created_at, updated_at, owner_id, visibility, version_num";
+const FILE_COLS: &str = "id, virtual_path, parent_path, name, is_dir, volume_id, rel_path, size_bytes, mime_type, sha256, is_favorite, is_trashed, trashed_at, replicated_to, created_at, updated_at, owner_id, visibility, version_num, blake3";
 
 #[derive(Clone)]
 pub struct StorageManager {
@@ -138,7 +182,7 @@ impl StorageManager {
         let mut configured: Vec<StorageRootCfg> = self.cfg.storage.roots.clone();
 
         if self.cfg.storage.auto_discover_external && Path::new("/storage").is_dir() {
-            if let Ok(re) = Regex::new(r"^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$") {
+            if let Some(re) = EXT_UUID_RE.get_or_init(|| Regex::new(r"^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$").ok()) {
                 if let Ok(entries) = fs::read_dir("/storage") {
                     for ent in entries.flatten() {
                         let name = ent.file_name().to_string_lossy().to_string();
@@ -566,68 +610,95 @@ impl StorageManager {
         }
 
         let now = now_ts();
-        // Look up existing record & archive its physical file BEFORE overwriting `phys`!
-        let existing: Option<(String, String, String, i64, Option<String>, i64)> = self
+        // Look up existing record & archive its physical file BEFORE overwriting `phys`
+        // (CRITICAL: never hold self.db.lock() during fs::copy or zstd compression!)
+        let existing: Option<(String, String, String, i64, Option<String>, i64, String)> = self
             .db
             .lock()
             .query_row(
-                "SELECT id, volume_id, rel_path, size_bytes, sha256, version_num FROM files WHERE virtual_path = ?",
+                "SELECT id, volume_id, rel_path, size_bytes, sha256, version_num, COALESCE(visibility,'shared') FROM files WHERE virtual_path = ?",
                 params![target_vpath],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()
             .unwrap_or(None);
 
         let should_archive = match (&existing, &actual_sha) {
-            (Some((_, _, _, old_size, old_sha, _)), Some(new_sha)) => {
+            (Some((_, _, _, old_size, old_sha, _, _)), Some(new_sha)) => {
                 *old_size > 0 && old_sha.as_deref() != Some(new_sha.as_str())
             }
-            (Some((_, _, _, old_size, _, _)), None) => *old_size > 0,
+            (Some((_, _, _, old_size, _, _, _)), None) => *old_size > 0,
             _ => false,
         };
 
-        if let Some((ref id, ref old_vid, ref old_rel, old_size, ref old_sha, old_ver)) = existing {
+        let mut archived_ver: Option<(String, i64, String, String, i64, Option<String>, i64)> = None;
+        if let Some((ref id, ref old_vid, ref old_rel, old_size, ref old_sha, old_ver, _)) = existing {
             if should_archive {
-                let conn = self.db.lock();
-                if let Some(old_vol) = conn
-                    .query_row("SELECT path FROM storage_volumes WHERE id = ? AND online = 1", params![old_vid], |r| r.get::<_, String>(0))
+                let old_vol_opt: Option<String> = self
+                    .db
+                    .read()
+                    .query_row("SELECT path FROM storage_volumes WHERE id = ? AND online = 1", params![old_vid], |r| r.get(0))
                     .optional()
-                    .unwrap_or(None)
-                {
-                    let ver_rel = format!("_versions/{id}/v{old_ver}");
+                    .unwrap_or(None);
+                if let Some(old_vol) = old_vol_opt {
+                    let compress_it = is_compressible_name(&clean_name) && old_size <= 8 * 1024 * 1024;
+                    let ver_rel = if compress_it {
+                        format!("_versions/{id}/v{old_ver}.zst")
+                    } else {
+                        format!("_versions/{id}/v{old_ver}")
+                    };
                     if let (Ok(old_p), Ok(ver_p)) = (safe_join_root(Path::new(&old_vol), old_rel), safe_join_root(Path::new(&old_vol), &ver_rel)) {
                         if let Some(vp) = ver_p.parent() {
                             let _ = fs::create_dir_all(vp);
                         }
-                        if old_p.is_file() && fs::copy(&old_p, &ver_p).is_ok() {
-                            let _ = conn.execute(
-                                "INSERT INTO file_versions (id, file_id, version_num, volume_id, rel_path, size_bytes, sha256, created_by, created_at) \
-                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                params![Uuid::new_v4().simple().to_string(), id, old_ver, old_vid, ver_rel, old_size, old_sha, owner_id, now],
-                            );
-                            // Keep latest 5 versions to preserve Android SD/internal space
-                            let excess: Vec<(String, String, String)> = conn
-                                .prepare("SELECT id, volume_id, rel_path FROM file_versions WHERE file_id = ? ORDER BY version_num DESC LIMIT -1 OFFSET 5")
-                                .and_then(|mut st| {
-                                    let rs = st.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                                    Ok(rs.filter_map(Result::ok).collect())
-                                })
-                                .unwrap_or_default();
-                            for (ev_id, ev_vid, ev_rel) in excess {
-                                if let Some(ev_root) = conn
-                                    .query_row("SELECT path FROM storage_volumes WHERE id = ?", params![ev_vid], |r| r.get::<_, String>(0))
-                                    .optional()
-                                    .unwrap_or(None)
-                                {
-                                    if let Ok(ep) = safe_join_root(Path::new(&ev_root), &ev_rel) {
-                                        let _ = fs::remove_file(ep);
-                                    }
-                                }
-                                let _ = conn.execute("DELETE FROM file_versions WHERE id = ?", params![ev_id]);
+                        if old_p.is_file() {
+                            let saved_ok = if compress_it {
+                                fs::read(&old_p)
+                                    .ok()
+                                    .and_then(|raw| zstd::bulk::compress(&raw, 3).ok())
+                                    .map(|z| fs::write(&ver_p, z).is_ok())
+                                    .unwrap_or(false)
+                            } else {
+                                fs::copy(&old_p, &ver_p).is_ok()
+                            };
+                            if saved_ok {
+                                let ver_sz = fs::metadata(&ver_p).map(|m| m.len() as i64).unwrap_or(old_size);
+                                archived_ver = Some((id.clone(), old_ver, old_vid.clone(), ver_rel, ver_sz, old_sha.clone(), if compress_it { 1 } else { 0 }));
                             }
                         }
                     }
                 }
+            }
+        }
+        if let Some((id, old_ver, old_vid, ver_rel, ver_sz, old_sha, is_zst)) = archived_ver {
+            let excess_paths: Vec<(String, String, String)> = {
+                let conn = self.db.lock();
+                let _ = conn.execute(
+                    "INSERT INTO file_versions (id, file_id, version_num, volume_id, rel_path, size_bytes, sha256, created_by, created_at, compressed) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![Uuid::new_v4().simple().to_string(), id, old_ver, old_vid, ver_rel, ver_sz, old_sha, owner_id, now, is_zst],
+                );
+                // Keep latest 5 versions to preserve Android SD/internal space
+                conn.prepare("SELECT id, volume_id, rel_path FROM file_versions WHERE file_id = ? ORDER BY version_num DESC LIMIT -1 OFFSET 5")
+                    .and_then(|mut st| {
+                        let rs = st.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                        Ok(rs.filter_map(Result::ok).collect())
+                    })
+                    .unwrap_or_default()
+            };
+            for (ev_id, ev_vid, ev_rel) in excess_paths {
+                let ev_root: Option<String> = self
+                    .db
+                    .read()
+                    .query_row("SELECT path FROM storage_volumes WHERE id = ?", params![ev_vid], |r| r.get(0))
+                    .optional()
+                    .unwrap_or(None);
+                if let Some(root) = ev_root {
+                    if let Ok(ep) = safe_join_root(Path::new(&root), &ev_rel) {
+                        let _ = fs::remove_file(ep);
+                    }
+                }
+                let _ = self.db.lock().execute("DELETE FROM file_versions WHERE id = ?", params![ev_id]);
             }
         }
 
@@ -645,11 +716,13 @@ impl StorageManager {
         };
 
         let conn = self.db.lock();
-        let fid = if let Some((id, _, _, _, _, old_ver)) = existing {
+        let fid = if let Some((id, _, _, _, _, old_ver, existing_vis)) = existing {
             let next_ver = if should_archive { old_ver + 1 } else { old_ver };
+            // Preserve existing private visibility unless explicitly set private
+            let keep_vis = if existing_vis == "private" { "private" } else { vis };
             let _ = conn.execute(
                 "UPDATE files SET volume_id=?, rel_path=?, size_bytes=?, mime_type=?, sha256=?, is_trashed=0, trashed_at=NULL, replicated_to=?, owner_id=COALESCE(?, owner_id), visibility=?, version_num=?, updated_at=? WHERE id=?",
-                params![vid, rel, size_bytes, mime, actual_sha, replicated_to, owner_id, vis, next_ver, now, id],
+                params![vid, rel, size_bytes, mime, actual_sha, replicated_to, owner_id, keep_vis, next_ver, now, id],
             );
             let _ = conn.execute("DELETE FROM search_fts WHERE entity_type='file' AND entity_id=?", params![id]);
             let _ = conn.execute("INSERT INTO search_fts (entity_type, entity_id, title, subtitle) VALUES ('file', ?, ?, ?)", params![id, clean_name, target_vpath]);
@@ -690,6 +763,11 @@ impl StorageManager {
         } else {
             rec["sha256"].as_str().map(|s| s.to_string())
         };
+        if rec["blake3"].as_str().is_none_or(|s| s.is_empty()) {
+            if let Ok(b3) = compute_blake3(&phys) {
+                let _ = self.db.lock().execute("UPDATE files SET blake3=? WHERE id=?", params![b3, file_id]);
+            }
+        }
         if self.should_replicate(&vpath) && rec["replicated_to"].as_str().is_none() {
             if let Some(rep_vid) = self.replicate_file(&phys, &rel, &vid, sz) {
                 let _ = self.db.lock().execute("UPDATE files SET replicated_to=? WHERE id=?", params![rep_vid, file_id]);
@@ -742,14 +820,22 @@ impl StorageManager {
     }
 
     pub fn user_used_bytes(&self, user_id: i64) -> i64 {
-        self.db
-            .lock()
+        let conn = self.db.read();
+        let files_b: i64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE owner_id = ? AND is_dir = 0 AND is_trashed = 0",
                 params![user_id],
                 |r| r.get(0),
             )
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let pending_b: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE user_id = ? AND state = 'uploading' AND expires_at > ?",
+                params![user_id, now_ts()],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        files_b + pending_b
     }
 
     pub fn user_quota_bytes(&self, user_id: i64) -> i64 {
@@ -828,6 +914,7 @@ impl StorageManager {
         if let Some(par) = dst_p.parent() {
             let _ = fs::create_dir_all(par);
         }
+        let src_updated = rec["updated_at"].as_i64().unwrap_or(0);
         let tmp_dst = dst_p.with_extension("ac_moving");
         fs::copy(&src_p, &tmp_dst).map_err(|e| format!("Archive copy failed: {e}"))?;
         let copied_sz = fs::metadata(&tmp_dst).map(|m| m.len() as i64).unwrap_or(-1);
@@ -835,8 +922,24 @@ impl StorageManager {
             let _ = fs::remove_file(&tmp_dst);
             return Err("Archive move size mismatch".into());
         }
-        fs::rename(&tmp_dst, &dst_p).map_err(|e| format!("Archive rename failed: {e}"))?;
-        let _ = self.db.lock().execute("UPDATE files SET volume_id=? WHERE id=?", params![target_vid, file_id]);
+        // Guard against file modified/trashed/deleted while copy was running
+        let changed = self
+            .db
+            .lock()
+            .execute(
+                "UPDATE files SET volume_id=? WHERE id=? AND volume_id=? AND updated_at=? AND is_trashed=0",
+                params![target_vid, file_id, src_vid, src_updated],
+            )
+            .unwrap_or(0);
+        if changed == 0 {
+            let _ = fs::remove_file(&tmp_dst);
+            return Ok(false);
+        }
+        if fs::rename(&tmp_dst, &dst_p).is_err() {
+            let _ = self.db.lock().execute("UPDATE files SET volume_id=? WHERE id=?", params![src_vid, file_id]);
+            let _ = fs::remove_file(&tmp_dst);
+            return Err("Archive rename failed".into());
+        }
         let _ = fs::remove_file(&src_p);
         Ok(true)
     }
@@ -962,13 +1065,13 @@ impl StorageManager {
     }
 
     pub fn restore_version(&self, file_id: &str, version_id: &str) -> Result<Value, String> {
-        let ver: (String, String, i64) = self
+        let ver: (String, String, i64, i64) = self
             .db
             .lock()
             .query_row(
-                "SELECT volume_id, rel_path, size_bytes FROM file_versions WHERE id = ? AND file_id = ?",
+                "SELECT volume_id, rel_path, size_bytes, COALESCE(compressed, 0) FROM file_versions WHERE id = ? AND file_id = ?",
                 params![version_id, file_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .map_err(|_| "Version not found")?;
         let ver_phys = self.resolve_physical_path(&ver.0, &ver.1)?;
@@ -977,11 +1080,19 @@ impl StorageManager {
         }
         let rec = self.get_file(file_id).ok_or("File not found")?;
         let tmp = self.uploads_tmp.join(format!("restore_{}.tmp", Uuid::new_v4().simple()));
-        fs::copy(&ver_phys, &tmp).map_err(|e| format!("Copy error: {e}"))?;
+        if ver.3 == 1 {
+            let zst_raw = fs::read(&ver_phys).map_err(|e| format!("Read error: {e}"))?;
+            let plain = zstd::bulk::decompress(&zst_raw, 64 * 1024 * 1024).map_err(|e| format!("Zstd decompress error: {e}"))?;
+            fs::write(&tmp, plain).map_err(|e| format!("Write error: {e}"))?;
+        } else {
+            fs::copy(&ver_phys, &tmp).map_err(|e| format!("Copy error: {e}"))?;
+        }
         let parent = rec["parent_path"].as_str().unwrap_or("/");
         let name = rec["name"].as_str().unwrap_or("file");
         let vid = rec["volume_id"].as_str().unwrap_or("auto");
-        self.save_uploaded_stream(parent, name, &tmp, vid, None)
+        let owner = rec["owner_id"].as_i64();
+        let vis = rec["visibility"].as_str().unwrap_or("shared");
+        self.finalize_staged_file(parent, name, &tmp, vid, owner, vis, None, false)
     }
 
     pub fn delete_version(&self, file_id: &str, version_id: &str) -> Result<bool, String> {
@@ -1137,8 +1248,35 @@ impl StorageManager {
             if let Ok(p) = self.resolve_physical_path(rec["volume_id"].as_str().unwrap_or(""), rec["rel_path"].as_str().unwrap_or("")) {
                 let _ = fs::remove_dir(p);
             }
-        } else if let Ok(p) = self.resolve_physical_path(rec["volume_id"].as_str().unwrap_or(""), rec["rel_path"].as_str().unwrap_or("")) {
-            let _ = fs::remove_file(p);
+        } else {
+            // Remove primary file
+            if let Ok(p) = self.resolve_physical_path(rec["volume_id"].as_str().unwrap_or(""), rec["rel_path"].as_str().unwrap_or("")) {
+                let _ = fs::remove_file(p);
+            }
+            // Clean up replica if present
+            if let Some(rep_vid) = rec["replicated_to"].as_str().filter(|s| !s.is_empty()) {
+                let rel = rec["rel_path"].as_str().unwrap_or("");
+                if let Ok(rp) = self.resolve_physical_path(rep_vid, &format!("_replicas/{rel}")) {
+                    let _ = fs::remove_file(rp);
+                }
+            }
+            // Clean up archived versions on disk
+            let vers: Vec<(String, String)> = self
+                .db
+                .read()
+                .prepare("SELECT volume_id, rel_path FROM file_versions WHERE file_id = ?")
+                .and_then(|mut s| Ok(s.query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(Result::ok).collect()))
+                .unwrap_or_default();
+            for (vvid, vrel) in vers {
+                if let Ok(vp) = self.resolve_physical_path(&vvid, &vrel) {
+                    let _ = fs::remove_file(vp);
+                }
+            }
+            // Clean up generated photo thumbnail
+            let thumb = self.cfg.paths.thumbs.join(format!("{file_id}.jpg"));
+            if thumb.is_file() {
+                let _ = fs::remove_file(thumb);
+            }
         }
         let conn = self.db.lock();
         let _ = conn.execute("DELETE FROM search_fts WHERE entity_type='file' AND entity_id=?", params![file_id]);
@@ -1211,12 +1349,28 @@ impl StorageManager {
         if !phys.is_file() {
             return Ok(json!({ "file_id": file_id, "ok": false, "reason": "missing_on_disk" }));
         }
+        let size = fs::metadata(&phys).map(|m| m.len() as i64).unwrap_or(0);
+        // Prefer ultra-fast BLAKE3 when baseline exists; fall back cleanly to SHA-256
+        if let Some(exp_b3) = rec["blake3"].as_str().filter(|s| !s.is_empty()) {
+            let actual_b3 = compute_blake3(&phys)?;
+            let ok = actual_b3 == exp_b3;
+            return Ok(json!({
+                "file_id": file_id,
+                "algorithm": "blake3",
+                "ok": ok,
+                "expected_blake3": exp_b3,
+                "actual_blake3": actual_b3,
+                "expected_sha256": rec["sha256"],
+                "actual_sha256": actual_b3,
+                "size_bytes": size,
+            }));
+        }
         let actual = compute_sha256(&phys)?;
         let expected = rec["sha256"].as_str().map(|s| s.to_string());
         let ok = expected.as_ref().map(|e| e == &actual).unwrap_or(true);
-        let size = fs::metadata(&phys).map(|m| m.len() as i64).unwrap_or(0);
         Ok(json!({
             "file_id": file_id,
+            "algorithm": "sha256",
             "ok": ok,
             "expected_sha256": expected,
             "actual_sha256": actual,
@@ -1238,7 +1392,7 @@ impl StorageManager {
             }
             for entry in WalkDir::new(&root).into_iter().filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
-                e.depth() == 0 || (!name.starts_with('.') && !name.starts_with("_replicas"))
+                e.depth() == 0 || (!name.starts_with('.') && !SYSTEM_SKIP_DIRS.contains(&name.as_ref()))
             }).flatten() {
                 let fpath = entry.path();
                 if fpath == root {
@@ -1271,12 +1425,18 @@ impl StorageManager {
                     continue;
                 }
                 let sha = if sz <= 256 * 1024 * 1024 { compute_sha256(fpath).ok() } else { None };
+                let b3 = if sz <= 512 * 1024 * 1024 { compute_blake3(fpath).ok() } else { None };
                 let fid = Uuid::new_v4().simple().to_string();
                 let mime = guess_mime(&fname);
-                let _ = self.db.lock().execute(
-                    "INSERT INTO files (id, virtual_path, parent_path, name, is_dir, volume_id, rel_path, size_bytes, mime_type, sha256, created_at, updated_at) \
-                     VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
-                    params![fid, v_file, v_dir, fname, vid, rel_str, sz, mime, sha, mtime, mtime],
+                let conn = self.db.lock();
+                let _ = conn.execute(
+                    "INSERT INTO files (id, virtual_path, parent_path, name, is_dir, volume_id, rel_path, size_bytes, mime_type, sha256, blake3, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![fid, v_file, v_dir, fname, vid, rel_str, sz, mime, sha, b3, mtime, mtime],
+                );
+                let _ = conn.execute(
+                    "INSERT INTO search_fts (entity_type, entity_id, title, subtitle) VALUES ('file', ?, ?, ?)",
+                    params![fid, fname, v_file],
                 );
                 added += 1;
             }

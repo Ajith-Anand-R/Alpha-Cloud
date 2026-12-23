@@ -87,6 +87,23 @@ function esc(s) {
   }[c]));
 }
 
+// Safe JS string-literal escaping inside HTML onclick/onkeydown attributes
+// (prevents HTML entity decoding from turning &#39; back into an unescaped quote).
+function escJs(s) {
+  return String(s ?? '').replace(/[\\'\"<>&\n\r\u2028\u2029]/g, (c) => ({
+    '\\': '\\\\',
+    "'": '\\u0027',
+    '"': '\\u0022',
+    '<': '\\u003c',
+    '>': '\\u003e',
+    '&': '\\u0026',
+    '\n': '\\n',
+    '\r': '\\r',
+    '\u2028': '\\u2028',
+    '\u2029': '\\u2029',
+  }[c]));
+}
+
 function fmtBytes(b) {
   if (b == null || Number.isNaN(Number(b))) return '--';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -1192,7 +1209,7 @@ function switchTab(tab, opts = {}) {
   }
 
   if (tab === 'overview') { loadOverview(); loadDevices(); }
-  else if (tab === 'media') { loadMediaHome(); }
+  else if (tab === 'media') { loadMediaHome(); if (window.V6UI && window.V6UI.loadPlaylists) window.V6UI.loadPlaylists(); }
   else if (tab === 'files') { loadVolumeSelect(); refreshCurrentDriveView({ fromHistory: true }); }
   else if (tab === 'photos') { loadAlbums(); loadPhotos(); }
   else if (tab === 'cctv') loadCameras();
@@ -1290,8 +1307,8 @@ function renderDevices() {
       </div>
       <div class="row-nowrap shrink-0" style="gap:4px;">
         ${showNetBadge ? netBadge : ''}
-        <button type="button" class="icon-btn sm ghost" onclick="renameDevice('${esc(d.device_id)}','${esc(d.device_name)}')" aria-label="Rename ${esc(d.device_name)}" title="Rename">${iconSvg('edit', 'ic ic-sm')}</button>
-        ${!isMe ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="revokeDevice('${esc(d.device_id)}','${esc(d.device_name)}')" aria-label="Sign out ${esc(d.device_name)}" title="Sign out remotely">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
+        <button type="button" class="icon-btn sm ghost" onclick="renameDevice('${escJs(d.device_id)}','${escJs(d.device_name)}')" aria-label="Rename ${esc(d.device_name)}" title="Rename">${iconSvg('edit', 'ic ic-sm')}</button>
+        ${!isMe ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="revokeDevice('${escJs(d.device_id)}','${escJs(d.device_name)}')" aria-label="Sign out ${esc(d.device_name)}" title="Sign out remotely">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
       </div>
     </div>`;
   };
@@ -1515,7 +1532,7 @@ function renderOverview(d) {
             <div class="item-title">${esc(label)}</div>
             <div class="item-meta mono truncate">${esc(i)}</div>
           </div>
-          ${ipUrl ? `<button type="button" class="sm ghost" onclick="copyText('${esc(ipUrl)}','URL copied')" aria-label="Copy ${esc(label)} URL">${iconSvg('copy', 'ic ic-sm')}</button>` : ''}
+          ${ipUrl ? `<button type="button" class="sm ghost" onclick="copyText('${escJs(ipUrl)}','URL copied')" aria-label="Copy ${esc(label)} URL">${iconSvg('copy', 'ic ic-sm')}</button>` : ''}
         </div>`;
       }).join('')
     : '<div class="empty-state" style="padding:20px;"><span>No active network interfaces reported.</span></div>';
@@ -1565,7 +1582,7 @@ function renderBreadcrumb(path, labelOverride = null) {
   parts.forEach((p, idx) => {
     acc += '/' + p;
     const isLast = idx === parts.length - 1;
-    html += `<span class="crumb-sep">/</span><button type="button" class="crumb-btn ${isLast ? 'current' : ''}" onclick="browsePath('${esc(acc)}')">${esc(p)}</button>`;
+    html += `<span class="crumb-sep">/</span><button type="button" class="crumb-btn ${isLast ? 'current' : ''}" onclick="browsePath('${escJs(acc)}')">${esc(p)}</button>`;
   });
   bc.innerHTML = html;
 }
@@ -1674,25 +1691,25 @@ function openFileActions(fileId) {
 
   if (inTrash) {
     buttons = `
-      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); trashAction('${esc(f.id)}', false)">${iconSvg('restore', 'ic ic-sm')} Restore file</button>
-      <button type="button" class="action-sheet-btn danger" onclick="closeGenericModal(); purgeFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('trash', 'ic ic-sm')} Delete forever</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); trashAction('${escJs(f.id)}', false)">${iconSvg('restore', 'ic ic-sm')} Restore file</button>
+      <button type="button" class="action-sheet-btn danger" onclick="closeGenericModal(); purgeFile('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('trash', 'ic ic-sm')} Delete forever</button>
     `;
   } else if (f.is_dir) {
     buttons = `
-      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); browsePath('${esc(f.virtual_path)}')">${iconSvg('folder', 'ic ic-sm')} Open folder</button>
-      <button type="button" class="action-sheet-btn danger" onclick="closeGenericModal(); purgeFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('trash', 'ic ic-sm')} Delete folder</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); browsePath('${escJs(f.virtual_path)}')">${iconSvg('folder', 'ic ic-sm')} Open folder</button>
+      <button type="button" class="action-sheet-btn danger" onclick="closeGenericModal(); purgeFile('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('trash', 'ic ic-sm')} Delete folder</button>
     `;
   } else {
     buttons = `
-      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); openDrivePreview('${esc(f.id)}')">${iconSvg('eye', 'ic ic-sm')} Preview</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); openDrivePreview('${escJs(f.id)}')">${iconSvg('eye', 'ic ic-sm')} Preview</button>
       <a class="action-sheet-btn" href="${dlUrl}" onclick="closeGenericModal()">${iconSvg('download', 'ic ic-sm')} Download</a>
-      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); favFile('${esc(f.id)}', ${!f.is_favorite})">${iconSvg('star', 'ic ic-sm')} ${f.is_favorite ? 'Remove favorite' : 'Add to favorites'}</button>
-      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); shareFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('share', 'ic ic-sm')} Create share link</button>
-      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); renameFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('edit', 'ic ic-sm')} Rename</button>
-      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); openVersionsSheet('${esc(f.id)}','${esc(f.name)}')">${iconSvg('sync', 'ic ic-sm')} Version history (v${f.version_num || 1})</button>
-      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); openPermissionsSheet('${esc(f.id)}','${esc(f.name)}')">${iconSvg('lock', 'ic ic-sm')} Permissions (${esc(f.visibility || 'shared')})</button>
-      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); verifyFile('${esc(f.id)}','${esc(f.name)}')">${iconSvg('shield', 'ic ic-sm')} Verify SHA-256</button>
-      <button type="button" class="action-sheet-btn danger" onclick="closeGenericModal(); trashAction('${esc(f.id)}', true)">${iconSvg('trash', 'ic ic-sm')} Move to trash</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); favFile('${escJs(f.id)}', ${!f.is_favorite})">${iconSvg('star', 'ic ic-sm')} ${f.is_favorite ? 'Remove favorite' : 'Add to favorites'}</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); shareFile('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('share', 'ic ic-sm')} Create share link</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); renameFile('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('edit', 'ic ic-sm')} Rename</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); openVersionsSheet('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('sync', 'ic ic-sm')} Version history (v${f.version_num || 1})</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); openPermissionsSheet('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('lock', 'ic ic-sm')} Permissions (${esc(f.visibility || 'shared')})</button>
+      <button type="button" class="action-sheet-btn" onclick="closeGenericModal(); verifyFile('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('shield', 'ic ic-sm')} Verify SHA-256</button>
+      <button type="button" class="action-sheet-btn danger" onclick="closeGenericModal(); trashAction('${escJs(f.id)}', true)">${iconSvg('trash', 'ic ic-sm')} Move to trash</button>
     `;
   }
   body.innerHTML = `<div class="action-sheet-list">${buttons}</div>`;
@@ -1730,15 +1747,15 @@ function renderFiles(items, inTrash) {
       ? `<img loading="lazy" src="/api/photos/${encodeURIComponent(f.id)}/thumb" alt="${esc(f.name)}" onerror="this.src='/api/files/${encodeURIComponent(f.id)}/content';" />`
       : `<div style="width:46px;height:46px;border-radius:12px;background:${col.bg};color:${col.fg};display:grid;place-items:center;">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-lg')}</div>`;
     const openAction = f.is_dir
-      ? `browsePath('${esc(f.virtual_path)}')`
-      : `openDrivePreview('${esc(f.id)}')`;
+      ? `browsePath('${escJs(f.virtual_path)}')`
+      : `openDrivePreview('${escJs(f.id)}')`;
 
     return `<div class="file-card" role="button" tabindex="0" onclick="${openAction}" onkeydown="if(event.key==='Enter'){${openAction};}">
       <div class="file-card-preview">
-        <input type="checkbox" class="drive-sel-chk" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="position:absolute;top:8px;left:8px;width:20px;height:20px;z-index:2;accent-color:var(--brand);" onclick="event.stopPropagation(); V6UI.toggleSelect('${esc(f.id)}', this.checked)" />
+        <input type="checkbox" class="drive-sel-chk" data-file-id="${esc(f.id)}" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="position:absolute;top:8px;left:8px;width:20px;height:20px;z-index:2;accent-color:var(--brand);" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
         ${previewHtml}
         ${f.is_favorite ? `<span class="file-card-fav" aria-label="Favorite">${iconSvg('star', 'ic ic-xs')}</span>` : ''}
-        <button type="button" class="file-card-more" onclick="event.stopPropagation(); openFileActions('${esc(f.id)}')" aria-label="More actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>
+        <button type="button" class="file-card-more" onclick="event.stopPropagation(); openFileActions('${escJs(f.id)}')" aria-label="More actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>
       </div>
       <div class="file-card-name" title="${esc(f.name)}">${esc(f.name)}</div>
       <div class="file-card-meta">
@@ -1756,23 +1773,24 @@ function renderFiles(items, inTrash) {
     const volBadge = f.volume_online
       ? `<span class="badge">${esc(f.volume_label || f.volume_id)}</span>`
       : `<span class="badge danger">Offline</span>`;
-    const openAction = f.is_dir ? `browsePath('${esc(f.virtual_path)}')` : `openDrivePreview('${esc(f.id)}')`;
+    const openAction = f.is_dir ? `browsePath('${escJs(f.virtual_path)}')` : `openDrivePreview('${escJs(f.id)}')`;
     const nameCell = `<div class="row-nowrap" style="gap:10px;cursor:pointer;" onclick="${openAction}">
+      <input type="checkbox" class="drive-sel-chk" data-file-id="${esc(f.id)}" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="width:18px;height:18px;accent-color:var(--brand);flex-shrink:0;" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
       <span style="width:30px;height:30px;border-radius:8px;background:${col.bg};color:${col.fg};display:grid;place-items:center;flex-shrink:0;">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-sm')}</span>
       <span style="font-weight:550;">${esc(f.name)}</span>
       ${f.is_favorite ? `<span style="color:#fbbf24;" aria-label="Favorite">★</span>` : ''}
       ${f.replicated_to ? '<span class="badge brand" title="Replicated">2×</span>' : ''}
     </div>`;
     const actions = inTrash
-      ? `<button type="button" class="xs" onclick="trashAction('${esc(f.id)}',false)">Restore</button>
-         <button type="button" class="xs danger" onclick="purgeFile('${esc(f.id)}','${esc(f.name)}')">Delete</button>`
+      ? `<button type="button" class="xs" onclick="trashAction('${escJs(f.id)}',false)">Restore</button>
+         <button type="button" class="xs danger" onclick="purgeFile('${escJs(f.id)}','${escJs(f.name)}')">Delete</button>`
       : (f.is_dir
-          ? `<button type="button" class="xs danger" onclick="purgeFile('${esc(f.id)}','${esc(f.name)}')">Delete</button>`
+          ? `<button type="button" class="xs danger" onclick="purgeFile('${escJs(f.id)}','${escJs(f.name)}')">Delete</button>`
           : `<a class="btn xs ghost" href="/api/files/${esc(f.id)}/content?download=true" title="Download" aria-label="Download">${iconSvg('download', 'ic ic-sm')}</a>
-             <button type="button" class="xs ghost" onclick="favFile('${esc(f.id)}',${!f.is_favorite})" title="Favorite" aria-label="Toggle favorite">${iconSvg('star', 'ic ic-sm')}</button>
-             <button type="button" class="xs ghost" onclick="shareFile('${esc(f.id)}','${esc(f.name)}')" title="Share" aria-label="Share">${iconSvg('share', 'ic ic-sm')}</button>
-             <button type="button" class="xs ghost" style="color:var(--danger-text);" onclick="trashAction('${esc(f.id)}',true)" title="Move to trash" aria-label="Move to trash">${iconSvg('trash', 'ic ic-sm')}</button>
-             <button type="button" class="xs ghost" onclick="openFileActions('${esc(f.id)}')" title="More actions" aria-label="More actions">${iconSvg('more', 'ic ic-sm')}</button>`);
+             <button type="button" class="xs ghost" onclick="favFile('${escJs(f.id)}',${!f.is_favorite})" title="Favorite" aria-label="Toggle favorite">${iconSvg('star', 'ic ic-sm')}</button>
+             <button type="button" class="xs ghost" onclick="shareFile('${escJs(f.id)}','${escJs(f.name)}')" title="Share" aria-label="Share">${iconSvg('share', 'ic ic-sm')}</button>
+             <button type="button" class="xs ghost" style="color:var(--danger-text);" onclick="trashAction('${escJs(f.id)}',true)" title="Move to trash" aria-label="Move to trash">${iconSvg('trash', 'ic ic-sm')}</button>
+             <button type="button" class="xs ghost" onclick="openFileActions('${escJs(f.id)}')" title="More actions" aria-label="More actions">${iconSvg('more', 'ic ic-sm')}</button>`);
     return `<tr><td>${nameCell}</td><td>${volBadge}</td><td class="tnum">${f.is_dir ? '—' : fmtBytes(f.size_bytes)}</td><td class="muted tnum">${dt}</td><td style="text-align:right;"><div class="row-nowrap" style="justify-content:flex-end;gap:2px;">${actions}</div></td></tr>`;
   }).join('');
 
@@ -1780,14 +1798,15 @@ function renderFiles(items, inTrash) {
   mobList.innerHTML = items.map((f) => {
     const cat = fileCategory(f.mime_type, f.name);
     const col = fileIconColor(cat, f.is_dir);
-    const openAction = f.is_dir ? `browsePath('${esc(f.virtual_path)}')` : `openDrivePreview('${esc(f.id)}')`;
+    const openAction = f.is_dir ? `browsePath('${escJs(f.virtual_path)}')` : `openDrivePreview('${escJs(f.id)}')`;
     return `<div class="list-item list-item-clickable" onclick="${openAction}">
+      <input type="checkbox" class="drive-sel-chk" data-file-id="${esc(f.id)}" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="width:20px;height:20px;accent-color:var(--brand);flex-shrink:0;" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
       <div class="item-icon" style="background:${col.bg};color:${col.fg};">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-sm')}</div>
       <div class="grow">
         <div class="item-title truncate">${esc(f.name)}</div>
         <div class="item-meta truncate tnum">${f.is_dir ? 'Folder' : fmtBytes(f.size_bytes)} · ${esc(f.volume_online ? (f.volume_label || f.volume_id) : 'Offline')}</div>
       </div>
-      <button type="button" class="icon-btn sm ghost" onclick="event.stopPropagation(); openFileActions('${esc(f.id)}')" aria-label="Actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>
+      <button type="button" class="icon-btn sm ghost" onclick="event.stopPropagation(); openFileActions('${escJs(f.id)}')" aria-label="Actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>
     </div>`;
   }).join('');
 }
@@ -1936,9 +1955,9 @@ function renderUploadDockSnapshot(snap) {
         <span class="muted">${fmtBytes(r.receivedBytes)} / ${fmtBytes(r.totalSize)}</span>
         <div class="upload-item-actions">
           ${r.file
-            ? `<button type="button" class="primary" onclick="AlphaUpload.resumeInterrupted('${esc(r.uploadId)}')">Resume</button>`
-            : `<button type="button" class="primary" onclick="promptRepickInterrupted('${esc(r.uploadId)}')">Re-select</button>`}
-          <button type="button" class="ghost" onclick="AlphaUpload.discardInterrupted('${esc(r.uploadId)}')">Discard</button>
+            ? `<button type="button" class="primary" onclick="AlphaUpload.resumeInterrupted('${escJs(r.uploadId)}')">Resume</button>`
+            : `<button type="button" class="primary" onclick="promptRepickInterrupted('${escJs(r.uploadId)}')">Re-select</button>`}
+          <button type="button" class="ghost" onclick="AlphaUpload.discardInterrupted('${escJs(r.uploadId)}')">Discard</button>
         </div>
       </div>
     </div>`).join('');
@@ -1969,10 +1988,10 @@ function renderUploadDockSnapshot(snap) {
       <div class="between" style="font-size:11px;gap:6px;">
         <span class="muted truncate">${esc(subParts.join(' · '))}</span>
         <div class="upload-item-actions">
-          ${u.status === 'uploading' ? `<button type="button" onclick="AlphaUpload.pause('${esc(u.localId)}')">Pause</button>` : ''}
-          ${(u.status === 'paused' || u.status === 'waiting_online') ? `<button type="button" class="primary" onclick="AlphaUpload.resume('${esc(u.localId)}')">Resume</button>` : ''}
-          ${u.status === 'error' ? `<button type="button" class="primary" onclick="AlphaUpload.retry('${esc(u.localId)}')">Retry</button>` : ''}
-          ${u.status !== 'done' && u.status !== 'finalizing' ? `<button type="button" class="ghost" onclick="AlphaUpload.cancel('${esc(u.localId)}')">Cancel</button>` : ''}
+          ${u.status === 'uploading' ? `<button type="button" onclick="AlphaUpload.pause('${escJs(u.localId)}')">Pause</button>` : ''}
+          ${(u.status === 'paused' || u.status === 'waiting_online') ? `<button type="button" class="primary" onclick="AlphaUpload.resume('${escJs(u.localId)}')">Resume</button>` : ''}
+          ${u.status === 'error' ? `<button type="button" class="primary" onclick="AlphaUpload.retry('${escJs(u.localId)}')">Retry</button>` : ''}
+          ${u.status !== 'done' && u.status !== 'finalizing' ? `<button type="button" class="ghost" onclick="AlphaUpload.cancel('${escJs(u.localId)}')">Cancel</button>` : ''}
         </div>
       </div>
     </div>`;
@@ -2211,7 +2230,7 @@ async function shareFile(id, name) {
       title: 'Share Link Ready',
       html: `<div class="muted" style="font-size:13px;">Expires in ${esc(res.ttl)} hours.</div>
         <div class="row-nowrap"><input class="full mono" readonly value="${esc(fullUrl)}" />
-        <button type="button" class="primary sm" onclick="copyText('${esc(fullUrl)}','Share link copied')">Copy</button></div>`,
+        <button type="button" class="primary sm" onclick="copyText('${escJs(fullUrl)}','Share link copied')">Copy</button></div>`,
     });
   } catch (e) { toast(e.message, 'danger'); }
 }
@@ -2235,9 +2254,22 @@ async function verifyFile(id, name) {
 function openDrivePreview(fileId) {
   const filesOnly = currentDriveItems.filter((x) => !x.is_dir);
   const idx = filesOnly.findIndex((x) => x.id === fileId);
+  if (idx < 0) return openDrivePreviewById(fileId);
   lightboxSource = filesOnly;
-  lightboxIndex = idx >= 0 ? idx : 0;
+  lightboxIndex = idx;
   renderLightboxItem();
+}
+
+async function openDrivePreviewById(fileId) {
+  const local = currentDriveItems.find((x) => x.id === fileId && !x.is_dir);
+  if (local) return openDrivePreview(fileId);
+  try {
+    const rec = await api(`/api/files/${encodeURIComponent(fileId)}/meta`);
+    if (rec.is_dir) return browsePath(rec.virtual_path);
+    lightboxSource = [rec];
+    lightboxIndex = 0;
+    renderLightboxItem();
+  } catch (e) { toast(e.message, 'danger'); }
 }
 
 function openPhotoLightbox(fileId) {
@@ -2261,10 +2293,10 @@ async function renderLightboxItem() {
 
   document.getElementById('previewActions').innerHTML = `
     <a class="btn sm" href="${url}?download=true">${iconSvg('download', 'ic ic-sm')} <span>Download</span></a>
-    <button type="button" class="sm" onclick="shareFile('${esc(item.id)}','${esc(item.name)}')">${iconSvg('share', 'ic ic-sm')}</button>
-    ${currentAlbums.length ? `<button type="button" class="sm" onclick="promptAddToAlbum('${esc(item.id)}')">+ Album</button>` : ''}
-    ${currentTab === 'photos' && currentSelectedAlbum ? `<button type="button" class="sm" onclick="removeItemFromAlbum('${esc(currentSelectedAlbum)}','${esc(item.id)}')" title="Remove from album">Remove</button>` : ''}
-    <button type="button" class="sm danger" onclick="deleteFromLightbox('${esc(item.id)}','${esc(item.name)}')" aria-label="Delete ${esc(item.name)}" title="Move to trash">${iconSvg('trash', 'ic ic-sm')}</button>
+    <button type="button" class="sm" onclick="shareFile('${escJs(item.id)}','${escJs(item.name)}')">${iconSvg('share', 'ic ic-sm')}</button>
+    ${currentAlbums.length ? `<button type="button" class="sm" onclick="promptAddToAlbum('${escJs(item.id)}')">+ Album</button>` : ''}
+    ${currentTab === 'photos' && currentSelectedAlbum ? `<button type="button" class="sm" onclick="removeItemFromAlbum('${escJs(currentSelectedAlbum)}','${escJs(item.id)}')" title="Remove from album">Remove</button>` : ''}
+    <button type="button" class="sm danger" onclick="deleteFromLightbox('${escJs(item.id)}','${escJs(item.name)}')" aria-label="Delete ${esc(item.name)}" title="Move to trash">${iconSvg('trash', 'ic ic-sm')}</button>
   `;
 
   const box = document.getElementById('previewContent');
@@ -2366,7 +2398,7 @@ async function loadAlbums() {
     if (delBtn) delBtn.classList.toggle('hidden', !currentSelectedAlbum);
     const box = document.getElementById('albumChips');
     box.innerHTML = `<button type="button" class="chip ${currentSelectedAlbum === '' ? 'active' : ''}" onclick="selectAlbum('')">All Media</button>`
-      + currentAlbums.map((a) => `<button type="button" class="chip ${currentSelectedAlbum === a.id ? 'active' : ''}" onclick="selectAlbum('${esc(a.id)}')">${esc(a.name)} <span class="muted tnum">(${a.item_count})</span></button>`).join('');
+      + currentAlbums.map((a) => `<button type="button" class="chip ${currentSelectedAlbum === a.id ? 'active' : ''}" onclick="selectAlbum('${escJs(a.id)}')">${esc(a.name)} <span class="muted tnum">(${a.item_count})</span></button>`).join('');
   } catch (_) {}
 }
 
@@ -2466,7 +2498,7 @@ async function loadPhotos() {
         <span class="muted tnum" style="font-size:12px;">${list.length}</span>
       </div>
       <div class="photo-grid ${densCls}">${list.map((p) => `
-        <button type="button" class="photo-tile" onclick="openPhotoLightbox('${esc(p.id)}')" aria-label="View ${esc(p.name)}">
+        <button type="button" class="photo-tile" onclick="openPhotoLightbox('${escJs(p.id)}')" aria-label="View ${esc(p.name)}">
           <img loading="lazy" src="/api/photos/${esc(p.id)}/thumb" alt="${esc(p.name)}" />
           ${p.is_video ? `<span class="photo-tag">${iconSvg('play', 'ic ic-xs')} VIDEO</span>` : ''}
           <div class="photo-tile-overlay"><span class="truncate">${esc(p.name)}</span></div>
@@ -2501,20 +2533,73 @@ async function backupPhotos(files) {
   pctEl.textContent = '5%';
   try {
     let pending = arr.map((f) => ({ file: f, sha: null }));
-    if (window.crypto && window.crypto.subtle) {
+    // Only pre-hash files <= 32 MiB on client to avoid mobile browser OOM on huge videos
+    if (window.crypto && window.crypto.subtle && window.isSecureContext) {
       statusEl.textContent = `Checking ${arr.length} item${arr.length === 1 ? '' : 's'} for duplicates…`;
-      const hashed = [];
-      for (const f of arr) hashed.push({ file: f, sha: await sha256Hex(f) });
-      const chk = await api('/api/photos/check-hashes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sha256_list: hashed.map((x) => x.sha) }),
-      });
-      const existing = new Set(chk.existing || []);
-      pending = hashed.filter((x) => !existing.has(x.sha));
-      statusEl.textContent = `${arr.length - pending.length} already backed up · uploading ${pending.length} new`;
+      const small = [];
+      const large = [];
+      for (const f of arr) {
+        if (f.size <= 32 * 1024 * 1024) small.push({ file: f, sha: await sha256Hex(f) });
+        else large.push({ file: f, sha: null });
+      }
+      if (small.length) {
+        const chk = await api('/api/photos/check-hashes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sha256_list: small.map((x) => x.sha).filter(Boolean) }),
+        });
+        const existing = new Set(chk.existing || []);
+        const newSmall = small.filter((x) => !existing.has(x.sha));
+        pending = newSmall.concat(large);
+        statusEl.textContent = `${small.length - newSmall.length} already backed up · uploading ${pending.length} new`;
+      } else {
+        pending = large;
+      }
     } else {
       statusEl.textContent = `Uploading ${pending.length} items…`;
+    }
+    if (window.AlphaUpload) {
+      initUploadEngineOnce();
+      let done = 0;
+      for (const item of pending) {
+        const dt = new Date(item.file.lastModified || Date.now());
+        const dir = `/Photos/${dt.getFullYear()}/${String(dt.getMonth() + 1).padStart(2, '0')}`;
+        await window.AlphaUpload.enqueue([item.file], {
+          dirPath: dir,
+          volumeId: 'auto',
+          visibility: 'shared',
+          targetKind: 'drive',
+          onComplete: async (res) => {
+            const fid = res && res.file && res.file.id;
+            if (currentSelectedAlbum && fid) {
+              await api(`/api/photos/albums/${encodeURIComponent(currentSelectedAlbum)}/items`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ file_id: fid }),
+              }).catch(() => {});
+            }
+            done++;
+            const pct = Math.round((done / Math.max(1, pending.length)) * 100);
+            barEl.style.width = `${pct}%`;
+            pctEl.textContent = `${pct}%`;
+            statusEl.textContent = `Backed up ${done} of ${pending.length}`;
+            if (done >= pending.length) {
+              toast(`Backed up ${pending.length} new items`, 'ok');
+              loadAlbums();
+              loadPhotos();
+              loadOverview();
+              setTimeout(() => wrap.classList.add('hidden'), 2600);
+            }
+          },
+        });
+      }
+      if (!pending.length) {
+        barEl.style.width = '100%';
+        pctEl.textContent = '100%';
+        toast('All photos already backed up', 'ok');
+        setTimeout(() => wrap.classList.add('hidden'), 2000);
+      }
+      return;
     }
     let done = 0;
     for (const item of pending) {
@@ -2744,7 +2829,7 @@ async function loadCamRecordings() {
         </div>
         <div class="row-nowrap shrink-0" style="gap:6px;">
           ${r.local_file_id ? `<a class="btn sm primary" href="/api/files/${esc(r.local_file_id)}/content" target="_blank" rel="noopener">Play</a>` : ''}
-          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteCamRecording('${esc(r.id)}','${esc(r.remote_filename)}')" aria-label="Delete recording" title="Delete recording">${iconSvg('trash', 'ic ic-sm')}</button>
+          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteCamRecording('${escJs(r.id)}','${escJs(r.remote_filename)}')" aria-label="Delete recording" title="Delete recording">${iconSvg('trash', 'ic ic-sm')}</button>
         </div>
       </div>`).join('') || '<div class="empty-state" style="padding:24px;"><span>No archived recordings yet.</span></div>';
   } catch (_) {}
@@ -2860,7 +2945,7 @@ async function loadDuplicates() {
         </div>
         ${g.files.map((f) => `<div class="between" style="gap:8px;">
           <span class="mono text-sec truncate" style="font-size:11.5px;min-width:0;flex:1;">${esc(f.virtual_path)} <span class="badge">${esc(f.volume_id)}</span></span>
-          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteDuplicateFile('${esc(f.id)}','${esc(f.virtual_path)}')" aria-label="Delete duplicate" title="Delete this copy">${iconSvg('trash', 'ic ic-sm')}</button>
+          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteDuplicateFile('${escJs(f.id)}','${escJs(f.virtual_path)}')" aria-label="Delete duplicate" title="Delete this copy">${iconSvg('trash', 'ic ic-sm')}</button>
         </div>`).join('')}
       </div>`).join('') || '<div class="empty-state" style="padding:24px;"><span>No duplicate files detected.</span></div>';
   } catch (e) { toast(e.message, 'danger'); }
@@ -2913,11 +2998,11 @@ async function loadApps() {
         <td class="mono tnum">${a.rss_mb != null ? `${a.rss_mb} MB` : '—'}</td>
         <td style="text-align:right;">
           <div class="row-nowrap" style="justify-content:flex-end;gap:4px;">
-            <button type="button" class="xs" onclick="appAction('${esc(a.id)}','${a.status === 'running' ? 'stop' : 'start'}')">${a.status === 'running' ? 'Stop' : 'Start'}</button>
-            <button type="button" class="xs" onclick="appAction('${esc(a.id)}','restart')">Restart</button>
-            <button type="button" class="xs" onclick="viewAppLogs('${esc(a.id)}','${esc(a.name)}')">Logs</button>
+            <button type="button" class="xs" onclick="appAction('${escJs(a.id)}','${a.status === 'running' ? 'stop' : 'start'}')">${a.status === 'running' ? 'Stop' : 'Start'}</button>
+            <button type="button" class="xs" onclick="appAction('${escJs(a.id)}','restart')">Restart</button>
+            <button type="button" class="xs" onclick="viewAppLogs('${escJs(a.id)}','${escJs(a.name)}')">Logs</button>
             <a class="btn xs primary" href="/hosted/${esc(a.id)}/" target="_blank" rel="noopener">Open</a>
-            <button type="button" class="xs ghost" style="color:var(--danger-text);" onclick="deleteApp('${esc(a.id)}','${esc(a.name)}')" aria-label="Remove ${esc(a.name)}">${iconSvg('trash', 'ic ic-sm')}</button>
+            <button type="button" class="xs ghost" style="color:var(--danger-text);" onclick="deleteApp('${escJs(a.id)}','${escJs(a.name)}')" aria-label="Remove ${esc(a.name)}">${iconSvg('trash', 'ic ic-sm')}</button>
           </div>
         </td>
       </tr>`).join('');
@@ -2932,10 +3017,10 @@ async function loadApps() {
           <span class="badge ${a.status === 'running' ? 'ok' : 'warn'}">${esc(a.status)}</span>
         </div>
         <div class="row" style="gap:6px;">
-          <button type="button" class="sm grow" onclick="appAction('${esc(a.id)}','${a.status === 'running' ? 'stop' : 'start'}')">${a.status === 'running' ? 'Stop' : 'Start'}</button>
-          <button type="button" class="sm grow" onclick="viewAppLogs('${esc(a.id)}','${esc(a.name)}')">Logs</button>
+          <button type="button" class="sm grow" onclick="appAction('${escJs(a.id)}','${a.status === 'running' ? 'stop' : 'start'}')">${a.status === 'running' ? 'Stop' : 'Start'}</button>
+          <button type="button" class="sm grow" onclick="viewAppLogs('${escJs(a.id)}','${escJs(a.name)}')">Logs</button>
           <a class="btn sm primary grow" href="/hosted/${esc(a.id)}/" target="_blank" rel="noopener">Open</a>
-          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteApp('${esc(a.id)}','${esc(a.name)}')" aria-label="Remove">${iconSvg('trash', 'ic ic-sm')}</button>
+          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteApp('${escJs(a.id)}','${escJs(a.name)}')" aria-label="Remove">${iconSvg('trash', 'ic ic-sm')}</button>
         </div>
       </div>`).join('');
   } catch (e) { toast(e.message, 'danger'); }
@@ -3056,7 +3141,7 @@ async function loadSecurity() {
         <td><strong>${esc(x.username)}</strong>${isMe ? ' <span class="badge brand">You</span>' : ''}</td>
         <td><span class="badge ${x.role === 'admin' ? 'brand' : ''}">${esc(x.role)}</span></td>
         <td class="muted tnum">${x.last_login_at ? new Date(x.last_login_at * 1000).toLocaleString() : 'Never'}</td>
-        <td style="text-align:right;">${!isMe ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteUser(${Number(x.id)},'${esc(x.username)}')" aria-label="Delete ${esc(x.username)}" title="Delete user">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}</td>
+        <td style="text-align:right;">${!isMe ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteUser(${Number(x.id)},'${escJs(x.username)}')" aria-label="Delete ${esc(x.username)}" title="Delete user">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}</td>
       </tr>`;
     }).join('');
     document.getElementById('usersMobileList').innerHTML = users.map((x) => {
@@ -3068,7 +3153,7 @@ async function loadSecurity() {
         </div>
         <div class="row-nowrap shrink-0" style="gap:6px;">
           <span class="badge ${x.role === 'admin' ? 'brand' : ''}">${esc(x.role)}</span>
-          ${!isMe ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteUser(${Number(x.id)},'${esc(x.username)}')" aria-label="Delete ${esc(x.username)}">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
+          ${!isMe ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteUser(${Number(x.id)},'${escJs(x.username)}')" aria-label="Delete ${esc(x.username)}">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
         </div>
       </div>`;
     }).join('');
@@ -3292,8 +3377,8 @@ async function openVersionsSheet(fileId, name) {
               <div class="item-meta tnum">${fmtBytes(v.size_bytes)} · ${new Date(v.created_at * 1000).toLocaleString()}</div>
             </div>
             <div class="row-nowrap">
-              <button type="button" class="xs primary" onclick="restoreFileVersion('${esc(fileId)}','${esc(v.id)}')">Restore</button>
-              <button type="button" class="xs danger" onclick="deleteFileVersion('${esc(fileId)}','${esc(v.id)}','${esc(name)}')">Delete</button>
+              <button type="button" class="xs primary" onclick="restoreFileVersion('${escJs(fileId)}','${escJs(v.id)}')">Restore</button>
+              <button type="button" class="xs danger" onclick="deleteFileVersion('${escJs(fileId)}','${escJs(v.id)}','${escJs(name)}')">Delete</button>
             </div>
           </div>`).join('')}</div>`
       : `<div class="empty-state" style="padding:24px;"><span>No previous versions saved yet. Overwriting this file will preserve up to 5 prior versions automatically.</span></div>`;
@@ -3329,14 +3414,14 @@ async function openPermissionsSheet(fileId, name) {
     const grantsHtml = (d.grants || []).map((g) => `
       <div class="list-item">
         <div class="grow"><strong>${esc(g.username)}</strong> <span class="badge">${esc(g.level)}</span></div>
-        <button type="button" class="xs danger" onclick="revokeFilePerm('${esc(fileId)}',${Number(g.user_id)},'${esc(name)}')">Revoke</button>
+        <button type="button" class="xs danger" onclick="revokeFilePerm('${escJs(fileId)}',${Number(g.user_id)},'${escJs(name)}')">Revoke</button>
       </div>`).join('') || '<div class="muted" style="font-size:12.5px;padding:6px 0;">No explicit per-user overrides.</div>';
 
     const addGrantHtml = users.length ? `
       <div class="row" style="margin-top:8px;">
         <select id="permUserSel" class="grow">${users.map((u) => `<option value="${Number(u.id)}">${esc(u.username)}</option>`).join('')}</select>
         <select id="permLvlSel"><option value="read">Read</option><option value="write">Write</option></select>
-        <button type="button" class="sm primary" onclick="grantFilePerm('${esc(fileId)}','${esc(name)}')">Grant</button>
+        <button type="button" class="sm primary" onclick="grantFilePerm('${escJs(fileId)}','${escJs(name)}')">Grant</button>
       </div>` : '';
 
     infoModal({
@@ -3453,8 +3538,8 @@ async function loadMediaHome() {
           <h1 class="media-hero-title">${esc(sp.show_title ? `${sp.show_title} — S${sp.season_num || 1}E${sp.episode_num || 1}` : sp.title)}</h1>
           ${sp.overview ? `<p class="media-hero-overview">${esc(sp.overview)}</p>` : ''}
           <div class="row" style="margin-top:4px;">
-            <button type="button" class="primary lg" onclick="openVideoPlayer('${esc(sp.id)}')">${iconSvg('play', 'ic ic-sm')} <span>${playLbl}</span></button>
-            <button type="button" class="lg" onclick="quickToggleWatchlist('${esc(sp.id)}', ${!sp.in_watchlist})">${sp.in_watchlist ? '✓ In Watchlist' : '+ Watchlist'}</button>
+            <button type="button" class="primary lg" onclick="openVideoPlayer('${escJs(sp.id)}')">${iconSvg('play', 'ic ic-sm')} <span>${playLbl}</span></button>
+            <button type="button" class="lg" onclick="quickToggleWatchlist('${escJs(sp.id)}', ${!sp.in_watchlist})">${sp.in_watchlist ? '✓ In Watchlist' : '+ Watchlist'}</button>
           </div>
         </div>`;
       hero.classList.remove('hidden');
@@ -3467,7 +3552,7 @@ async function loadMediaHome() {
       const sub = it.kind === 'episode'
         ? `S${it.season_num || 1}E${it.episode_num || 1} · ${it.title}`
         : [it.year, it.duration_s ? fmtDuration(it.duration_s) : null].filter(Boolean).join(' · ');
-      return `<button type="button" class="poster-card ${wide ? 'wide' : ''}" onclick="openVideoPlayer('${esc(it.id)}')">
+      return `<button type="button" class="poster-card ${wide ? 'wide' : ''}" onclick="openVideoPlayer('${escJs(it.id)}')">
         <div class="poster-art">
           ${it.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(it.id)}/poster" alt="${esc(it.title)}" />` : iconSvg('play', 'ic ic-lg')}
           ${!it.direct_play_ok ? '<span class="poster-badge">HLS</span>' : (it.height >= 1080 ? '<span class="poster-badge">HD</span>' : '')}
@@ -3494,7 +3579,7 @@ async function loadMediaHome() {
     if (d.series?.length) {
       parts.push(`<div class="media-shelf-hdr"><h3 class="media-shelf-title">Series</h3><span class="muted tnum" style="font-size:12px;">${d.series.length}</span></div>
         <div class="media-shelf">${d.series.map((s) => `
-          <button type="button" class="poster-card" onclick="openSeriesSheet('${esc(s.show_title)}')">
+          <button type="button" class="poster-card" onclick="openSeriesSheet('${escJs(s.show_title)}')">
             <div class="poster-art">
               ${s.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(s.rep_id)}/poster" alt="${esc(s.show_title)}" />` : iconSvg('video', 'ic ic-lg')}
               <span class="poster-badge">${s.season_count}S · ${s.episode_count}E</span>
@@ -3562,11 +3647,11 @@ function openSeriesSheet(showTitle) {
   const renderSeason = (sNum) => {
     const sea = show.seasons.find((x) => x.season_num === sNum) || show.seasons[0];
     return `<div class="chip-bar" style="margin-bottom:10px;">${show.seasons.map((x) =>
-      `<button type="button" class="chip ${x.season_num === sea.season_num ? 'active' : ''}" onclick="switchSeriesSeason('${esc(showTitle)}',${x.season_num})">Season ${x.season_num}</button>`
+      `<button type="button" class="chip ${x.season_num === sea.season_num ? 'active' : ''}" onclick="switchSeriesSeason('${escJs(showTitle)}',${x.season_num})">Season ${x.season_num}</button>`
     ).join('')}</div>
     <div class="list-clean">${sea.episodes.map((ep) => {
       const pct = ep.duration_s && ep.position_s ? Math.min(100, Math.round((ep.position_s / ep.duration_s) * 100)) : 0;
-      return `<div class="list-item list-item-clickable" onclick="closeGenericModal(); openVideoPlayer('${esc(ep.id)}')">
+      return `<div class="list-item list-item-clickable" onclick="closeGenericModal(); openVideoPlayer('${escJs(ep.id)}')">
         <div class="item-icon ${ep.completed ? 'ok' : 'brand'}">${iconSvg(ep.completed ? 'check' : 'play', 'ic ic-sm')}</div>
         <div class="grow">
           <div class="item-title truncate">E${ep.episode_num || 1} · ${esc(ep.title)}</div>
@@ -3585,9 +3670,9 @@ function switchSeriesSeason(showTitle, sNum) {
   const el = document.getElementById('seriesSheetBody');
   if (!sea || !el) return;
   el.innerHTML = `<div class="chip-bar" style="margin-bottom:10px;">${show.seasons.map((x) =>
-    `<button type="button" class="chip ${x.season_num === sea.season_num ? 'active' : ''}" onclick="switchSeriesSeason('${esc(showTitle)}',${x.season_num})">Season ${x.season_num}</button>`
+    `<button type="button" class="chip ${x.season_num === sea.season_num ? 'active' : ''}" onclick="switchSeriesSeason('${escJs(showTitle)}',${x.season_num})">Season ${x.season_num}</button>`
   ).join('')}</div>
-  <div class="list-clean">${sea.episodes.map((ep) => `<div class="list-item list-item-clickable" onclick="closeGenericModal(); openVideoPlayer('${esc(ep.id)}')">
+  <div class="list-clean">${sea.episodes.map((ep) => `<div class="list-item list-item-clickable" onclick="closeGenericModal(); openVideoPlayer('${escJs(ep.id)}')">
     <div class="item-icon ${ep.completed ? 'ok' : 'brand'}">${iconSvg(ep.completed ? 'check' : 'play', 'ic ic-sm')}</div>
     <div class="grow">
       <div class="item-title truncate">E${ep.episode_num || 1} · ${esc(ep.title)}</div>
@@ -3595,6 +3680,10 @@ function switchSeriesSeason(showTitle, sNum) {
     </div>
   </div>`).join('')}</div>`;
 }
+
+let vpHlsInstance = null;
+let musicShuffle = false;
+let musicRepeat = false;
 
 async function openVideoPlayer(mediaId) {
   try {
@@ -3604,10 +3693,11 @@ async function openVideoPlayer(mediaId) {
     document.getElementById('vpMeta').textContent = [d.year, d.width && d.height ? `${d.width}×${d.height}` : null, d.video_codec?.toUpperCase(), d.audio_codec?.toUpperCase(), d.direct_play_ok ? 'Direct Play' : 'May need HLS'].filter(Boolean).join(' · ');
 
     const v = document.getElementById('vpVideo');
+    if (vpHlsInstance) { try { vpHlsInstance.destroy(); } catch (_) {} vpHlsInstance = null; }
     v.innerHTML = '';
     const subSel = document.getElementById('vpSubSel');
     subSel.innerHTML = '<option value="">Subtitles Off</option>';
-    (d.subtitles || []).forEach((s) => {
+    (d.subtitles || []).forEach((s, idx) => {
       const tr = document.createElement('track');
       tr.kind = 'subtitles';
       tr.label = s.label;
@@ -3615,12 +3705,19 @@ async function openVideoPlayer(mediaId) {
       tr.src = `/api/media/${encodeURIComponent(mediaId)}/subtitles/${encodeURIComponent(s.id)}`;
       if (s.is_default) tr.default = true;
       v.appendChild(tr);
-      subSel.innerHTML += `<option value="${esc(s.lang)}" ${s.is_default ? 'selected' : ''}>${esc(s.label)}</option>`;
+      subSel.innerHTML += `<option value="${idx}" ${s.is_default ? 'selected' : ''}>${esc(s.label)}</option>`;
     });
 
-    v.src = d.hls_ready
+    const streamUrl = d.hls_ready
       ? `/api/media/${encodeURIComponent(mediaId)}/hls/master.m3u8`
       : `/api/media/${encodeURIComponent(mediaId)}/stream`;
+    if (d.hls_ready && !v.canPlayType('application/vnd.apple.mpegurl') && window.Hls && window.Hls.isSupported()) {
+      vpHlsInstance = new window.Hls({ lowLatencyMode: false, maxBufferLength: 30 });
+      vpHlsInstance.loadSource(streamUrl);
+      vpHlsInstance.attachMedia(v);
+    } else {
+      v.src = streamUrl;
+    }
     v.playbackRate = Number(document.getElementById('vpSpeedSel').value || 1);
     document.getElementById('vpHlsBtn').textContent = d.hls_ready ? 'HLS Ready ✓' : 'Prepare HLS';
     document.getElementById('vpTmdbBtn').classList.toggle('hidden', !(mediaHomeData?.tmdb_configured && d.kind !== 'track'));
@@ -3664,6 +3761,7 @@ async function saveVpProgress() {
 function closeVideoPlayer() {
   saveVpProgress();
   if (vpProgressTimer) clearInterval(vpProgressTimer);
+  if (vpHlsInstance) { try { vpHlsInstance.destroy(); } catch (_) {} vpHlsInstance = null; }
   const v = document.getElementById('vpVideo');
   v.pause();
   v.removeAttribute('src');
@@ -3682,10 +3780,11 @@ function vpSetSpeed(rate) {
   document.getElementById('vpVideo').playbackRate = Number(rate) || 1;
 }
 
-function vpSelectSubtitle(lang) {
+function vpSelectSubtitle(trackIdxStr) {
   const tracks = document.getElementById('vpVideo').textTracks;
+  const target = trackIdxStr === '' ? -1 : Number(trackIdxStr);
   for (let i = 0; i < tracks.length; i++) {
-    tracks[i].mode = (lang && tracks[i].language === lang) ? 'showing' : 'disabled';
+    tracks[i].mode = (i === target) ? 'showing' : 'disabled';
   }
 }
 
@@ -3724,7 +3823,7 @@ async function vpCastCurrent() {
       title: 'Cast to TV / Remote Player',
       html: `<div class="stack">
         <div class="muted" style="font-size:12.5px;">Signed LAN URL (valid 2h, no login needed on same Wi-Fi):</div>
-        <div class="row-nowrap"><input class="full mono" readonly value="${esc(d.url)}" /><button type="button" class="primary sm" onclick="copyText('${esc(d.url)}','Cast URL copied')">Copy</button></div>
+        <div class="row-nowrap"><input class="full mono" readonly value="${esc(d.url)}" /><button type="button" class="primary sm" onclick="copyText('${escJs(d.url)}','Cast URL copied')">Copy</button></div>
         ${canRemote ? `<button type="button" class="sm" onclick="document.getElementById('vpVideo').remote.prompt().catch(()=>toast('No Cast receiver available','warn'))">Open Browser Cast Picker</button>` : ''}
       </div>`,
     });
@@ -3738,7 +3837,7 @@ async function openCastModal() {
     const listHtml = devs.map((c) => `
       <div class="list-item">
         <div class="grow"><div class="item-title">${esc(c.name)}</div><div class="item-meta mono">${esc(c.ip)}:${c.port}</div></div>
-        <button type="button" class="xs danger" onclick="deleteCastDev('${esc(c.id)}')">Remove</button>
+        <button type="button" class="xs danger" onclick="deleteCastDev('${escJs(c.id)}')">Remove</button>
       </div>`).join('') || '<div class="muted" style="font-size:12.5px;padding:8px 0;">No Cast TVs saved yet.</div>';
     infoModal({
       title: 'Chromecast & TV Devices',
@@ -3815,10 +3914,36 @@ function musicTogglePlay() {
   if (a.paused) { a.play(); document.getElementById('musicPlayBtn').textContent = '❚❚'; }
   else { a.pause(); document.getElementById('musicPlayBtn').textContent = '▶'; }
 }
-function musicPrev() { if (musicTracks.length) playMusicTrack((musicIdx - 1 + musicTracks.length) % musicTracks.length); }
-function musicNext() { if (musicTracks.length) playMusicTrack((musicIdx + 1) % musicTracks.length); }
+function musicPrev() {
+  if (!musicTracks.length) return;
+  if (musicRepeat) return playMusicTrack(musicIdx);
+  playMusicTrack((musicIdx - 1 + musicTracks.length) % musicTracks.length);
+}
+function musicNext() {
+  if (!musicTracks.length) return;
+  if (musicRepeat) return playMusicTrack(musicIdx);
+  if (musicShuffle && musicTracks.length > 1) {
+    let next = Math.floor(Math.random() * musicTracks.length);
+    if (next === musicIdx) next = (musicIdx + 1) % musicTracks.length;
+    return playMusicTrack(next);
+  }
+  playMusicTrack((musicIdx + 1) % musicTracks.length);
+}
 function musicSeek(pct) { const a = document.getElementById('musicAudio'); if (a.duration) a.currentTime = (Number(pct) / 100) * a.duration; }
 function musicClose() { const a = document.getElementById('musicAudio'); a.pause(); document.getElementById('musicBar').classList.add('hidden'); }
+
+window.AlphaState = { driveItems: () => currentDriveItems };
+window.AlphaMusic = {
+  playQueue(list, shuffle, repeat) {
+    if (!Array.isArray(list) || !list.length) return;
+    musicShuffle = !!shuffle;
+    musicRepeat = !!repeat;
+    musicTracks = list.slice();
+    playMusicTrack(musicShuffle ? Math.floor(Math.random() * musicTracks.length) : 0);
+  },
+  setShuffle(v) { musicShuffle = !!v; },
+  setRepeat(v) { musicRepeat = !!v; },
+};
 
 // ============================================================================
 // v4: ENCRYPTED WHATSAPP BACKUP VAULT
@@ -3855,10 +3980,10 @@ async function loadWhatsappVault() {
           <div class="item-meta tnum truncate">${fmtBytes(it.original_size)} → ${fmtBytes(it.encrypted_size)} enc${it.message_count ? ` · ${it.message_count} msgs` : ''}${it.date_range ? ` · ${esc(it.date_range)}` : ''}</div>
         </div>
         <div class="row-nowrap shrink-0" style="gap:4px;">
-          ${it.kind === 'chat_export' ? `<button type="button" class="xs primary" onclick="unlockWhatsappChat('${esc(it.id)}','${esc(it.title)}')">Read</button>` : ''}
-          <button type="button" class="xs" onclick="verifyVaultItem('${esc(it.id)}')">Verify</button>
+          ${it.kind === 'chat_export' ? `<button type="button" class="xs primary" onclick="unlockWhatsappChat('${escJs(it.id)}','${escJs(it.title)}')">Read</button>` : ''}
+          <button type="button" class="xs" onclick="verifyVaultItem('${escJs(it.id)}')">Verify</button>
           <a class="btn xs" href="/api/whatsapp/items/${esc(it.id)}/download-encrypted" title="Download encrypted archive">.acv1</a>
-          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteVaultItem('${esc(it.id)}','${esc(it.title)}')" aria-label="Delete">${iconSvg('trash', 'ic ic-sm')}</button>
+          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteVaultItem('${escJs(it.id)}','${escJs(it.title)}')" aria-label="Delete">${iconSvg('trash', 'ic ic-sm')}</button>
         </div>
       </div>`).join('') : '<div class="empty-state" style="padding:28px;"><span>No encrypted WhatsApp backups stored yet.</span></div>';
   } catch (e) { toast(e.message, 'danger'); }

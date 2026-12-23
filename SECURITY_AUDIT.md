@@ -1,39 +1,32 @@
-# Security Audit Report (`SECURITY_AUDIT.md`)
+# Security Audit Report (`SECURITY_AUDIT.md` — v7.0)
 
-**Audit Date:** 2026-12-17  
-**Scope:** Redmi A3x Primary Server, Galaxy M01 Core CCTV Node, JioFiber Network Boundary, CloudHub Codebase
-
----
-
-## 1. Threat Boundary & Network Exposure
-
-- **Public Internet Exposure:** **Zero ports forwarded** on the JioFiber router (`49.37.214.164` CGNAT). Neither SSH (`:8022`), CloudHub (`:8090`), nor HomeCam (`:8080` / `:8554`) is exposed publicly.
-- **Remote Access Plane:** Tailscale (`com.tailscale.ipn` v1.106.7) provides end-to-end WireGuard encryption and device authentication (`Pending manual Tailscale sign-in on Redmi A3x`).
-- **Device Integrity:** Both devices remain unrooted with `ro.boot.verifiedbootstate=green`, `ro.secure=1`, and SELinux `Enforcing`.
+**Updated:** 2026-12-23  
+**Scope:** Alpha Cloud v7.0 Pure-Rust Backend, Embedded PWA Frontend, WebDAV, WhatsApp Vault, SQLite Backups, CCTV Proxy
 
 ---
 
-## 2. Implemented & Verified Controls
+## 1. Verified Controls
 
-| Control | Implementation | Verification Result |
+| Control | Implementation | Verification |
 | :--- | :--- | :--- |
-| **SSH Hardening** | OpenSSH `10.6p2` on `:8022`; `PasswordAuthentication no`, `PubkeyAuthentication yes`, `PermitRootLogin no`, Ed25519 key (`~/.ssh/cloudhub_ed25519`) | **Verified live:** Key login succeeded; password auth rejected with `Permission denied (publickey,keyboard-interactive)`. |
-| **Unauthenticated API Rejection** | All CloudHub API routes (except `/api/health`, `/api/auth/setup`, `/api/auth/login`, and token-gated `/api/share/{token}`) require valid session token | **Verified live (`401`):** `GET /api/overview` without token returned HTTP `401`. |
-| **Password Hashing** | PBKDF2-HMAC-SHA256 (`260,000` iterations, random 16-byte per-user salt, `hmac.compare_digest`) | **Verified (`pytest`):** Tested in `test_auth_enforcement_and_setup`. |
-| **Session & Cookie Security** | `HttpOnly; SameSite=Lax` session cookie + SHA-256 hashed token stored in SQLite + configurable TTL (`86400s`) | **Verified (`pytest` + live login).** |
-| **CSRF Protection** | Cookie-authenticated `POST/PUT/PATCH/DELETE` requests require matching `X-CSRF-Token` header | **Verified (`pytest`):** Missing CSRF header returned HTTP `403`. |
-| **Login Rate Limiting** | Sliding window (`10/min` default, `5/min` in test) per client IP | **Verified (`pytest`):** 6th rapid failed login returned HTTP `429`. |
-| **Path Traversal Jail** | `normalize_virtual_path` + `safe_join_root` canonical `Path.resolve()` containment check + null-byte rejection | **Verified (`pytest`):** `/../../etc/passwd` rejected with HTTP `400`. |
-| **Upload Integrity & Temp Isolation** | Chunked/single uploads staged in `data/uploads_tmp` and verified against SHA-256 before moving to storage root | **Verified live:** 10 MB chunked upload SHA-256 verified. |
-| **HTTP Security Headers** | `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: same-origin` | **Verified in Starlette middleware.** |
-| **Secrets Hygiene** | `.gitignore` excludes `.env`, `secrets/`, `*.key`, `*.db`, `id_ed25519*`; `session.key` chmod `0600`; hosted app env values masked in `/api/apps` listing | **Verified by inspection.** |
-| **CCTV Authentication** | Galaxy M01 Core (`192.168.29.121:8080`) enforces HTTP `401` before login; CloudHub proxies authenticated sessions over LAN | **Verified live:** `curl http://192.168.29.121:8080/api/status` returned `401`. |
+| **Password Hashing** | **Argon2id** (`19 MiB`, `t=2`, `p=1`) with transparent upgrade from legacy `pbkdf2_sha256$260000$` on login | Unit test `password_roundtrip_argon2_and_legacy_pbkdf2` |
+| **Secrets at Rest** | `totp_secret` & `cctv_cameras.password_enc` encrypted with **XChaCha20-Poly1305** (`acsec1:`, BLAKE3 domain-separated KDF from `session.key`) | Unit test `secret_encryption_roundtrip_and_tamper` |
+| **Encrypted DB Backups** | Daily `VACUUM INTO` snapshots compressed with **Zstandard** and encrypted with **XChaCha20-Poly1305** (`ACBK1`, `.db.zst.acbk`, chmod `0600`) before mirroring to microSD | Unit test `encrypted_zstd_backup_creates_valid_sqlite_snapshot` |
+| **TOTP 2FA + Replay Guard** | RFC 6238 SHA-1 TOTP with `last_totp_step` replay rejection, auth gate on reset (`totp_setup`), and rate limiting | Unit tests `rfc6238_sha1_vector_matches`, `generated_secret_roundtrips` |
+| **WebDAV Auth & 2FA** | Per-IP rate limit (20/min), `spawn_blocking` auth, raw password blocked when 2FA enabled; **per-device App Passwords** supported | Code review + compile |
+| **Multi-User ACLs & Quotas** | Enforced across Drive, `upload_file`, `upload_init`, `v2/uploads`, `batch`, `duplicates`, `favorite`, `empty_trash`, `verify`, `shares`, `photos/*`, `media/*`, `fts_search`, and `wa_upload` (with pending session reservation) | Integration tests + code audit |
+| **System Dir Isolation** | `scan_existing_files()` explicitly skips `_vault`, `_versions`, `_backups`, `_replicas`, `_trash`, `.alpha_uploads` | Integration test `versioning_acl_fts_and_offline_sd_work` |
+| **XSS Protection** | `escJs()` `\uXXXX` escaping on **101** inline `app.js` JS args; pure `data-v6` delegated handlers in `v6_ui.js`; CI regex guard | `grep` check = `0` remaining; CI enforced |
+| **Path Traversal Jail** | `normalize_virtual_path` + `safe_join_root` canonicalizing deepest existing ancestor even for non-existent target files | Unit test `path_normalization_and_traversal_jail` |
+| **Rate Limiting & Proxy Trust** | Bounded `SlidingRateLimiter` (auto-prunes stale IPs); `X-Forwarded-For` honored **only** from `trusted_proxies` via `ConnectInfo<SocketAddr>`; rate limits on `login`, `redeem_share`, `totp_*`, and WebDAV | Unit tests + code review |
+| **HTTP Headers** | `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: same-origin`, `Permissions-Policy`, dynamic `Secure` cookie + `HSTS` on HTTPS | Middleware in `main.rs` |
+| **SSH Hardening** | OpenSSH on `:8022`, `PasswordAuthentication no`, Ed25519 key-only | Live phone verified |
 
 ---
 
-## 3. Residual Risks & Recommendations
-
-1. **HTTP inside Tailscale/LAN:** CloudHub listens on plain HTTP (`:8090`). Over Tailscale, WireGuard already encrypts all traffic end-to-end; on local home Wi-Fi, traffic is protected by WPA2-PSK. If untrusted users share home Wi-Fi, bind CloudHub to `127.0.0.1` + Tailscale IP only or terminate TLS via `tailscale serve` / local self-signed cert.
-2. **HomeCam Pro RTSP (`:8554`) on M01 Core:** Only `:8080` `/api/status` was verified to enforce HTTP `401`. Whether `:8554` RTSP enforces authentication was **not verified**; keep M01 Core strictly on the private home LAN without router forwarding.
-3. **Android 10 EOL Security Patch on M01 Core (`2023-01-01`):** Keep M01 Core isolated to LAN (`192.168.29.0/24`) with no public exposure and minimal installed apps.
-4. **Dependency Scanning:** Installed packages in Termux (`starlette 1.10.0`, `uvicorn 0.58.0`, `python-multipart 0.0.36`, `pillow 13.0.0`) are current latest releases as of 2026-12-17; no automated CVE scanner (`pip-audit`) was run inside Termux.
+## 2. Residual Risks & Operational Notes
+1. **Plain HTTP on home LAN:** Over plain HTTP, session cookies cannot carry `Secure` and browsers disable WebCrypto/Background Fetch. Enable `tailscale serve --bg 8090` or a named Cloudflare Tunnel for HTTPS everywhere.
+2. **Legacy unencrypted DB backup on microSD:** Remove old `cloudhub_20261223_080107.db` from `/storage/6BD3-31ED/CloudHub/_backups/` once a fresh `.db.zst.acbk` backup is generated on v7.0.
+3. **WhatsApp Vault trust model:** Current mode encrypts files server-side using the user's passphrase (never stored) and briefly handles plaintext during ingest/in-memory chat preview. It is **not** true zero-knowledge E2EE.
+4. **Tailscale (`tun0`):** Observed down on Redmi A3x during `2026-12-23` probe; ensure Tailscale app is signed in and running with Always-on VPN enabled.
+5. **Galaxy M01 Core (Android 10 EOL):** Keep strictly on private LAN (`192.168.29.0/24`) with no router port forwarding.

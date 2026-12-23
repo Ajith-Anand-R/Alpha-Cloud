@@ -6,6 +6,8 @@
 *.sqlite*
 *.bak*
 *.acv1
+*.acbk
+*.zst
 *.prev
 data/
 logs/

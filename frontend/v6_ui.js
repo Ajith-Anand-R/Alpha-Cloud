@@ -1,7 +1,9 @@
 // ============================================================================
-// Alpha Cloud v6 — Batch Ops, Streaming ZIP, FTS5 Global Search,
-// Playlists, Media Meta/Poster/Subs, Photos YYYY/MM, Sessions, TOTP 2FA,
-// Quotas, Online Backups, WebDAV & HTTPS Setup Guides
+// Alpha Cloud v7 — Batch Ops, Streaming ZIP, FTS5 Global Search,
+// Playlists (wired to AlphaMusic), Media Meta/Poster/Subs, Photos YYYY/MM &
+// Similar Photos (dHash), Sessions, App Passwords, TOTP 2FA, Quotas,
+// Encrypted Online Backups & Automation Rules
+// (Zero inline onclick XSS — pure data-action delegated event handling)
 // ============================================================================
 
 (function () {
@@ -12,9 +14,19 @@
   let playlistShuffle = false;
   let playlistRepeat = false;
 
+  function getDriveItems() {
+    if (window.AlphaState && typeof window.AlphaState.driveItems === 'function') {
+      return window.AlphaState.driveItems() || [];
+    }
+    return [];
+  }
+
   function toggleSelect(fileId, checked) {
     if (checked) selectedIds.add(fileId);
     else selectedIds.delete(fileId);
+    document.querySelectorAll('.drive-sel-chk').forEach((c) => {
+      if (c.dataset.fileId === fileId) c.checked = !!checked;
+    });
     renderBatchBar();
   }
 
@@ -25,7 +37,7 @@
   }
 
   function selectAllVisible() {
-    const items = window.currentDriveItems || [];
+    const items = getDriveItems();
     const allSel = items.length > 0 && items.every((x) => selectedIds.has(x.id));
     if (allSel) {
       clearSelection();
@@ -65,7 +77,16 @@
     } else if (action === 'visibility') {
       const r = await openFormModal({
         title: `Set Visibility (${ids.length} item(s))`,
-        fields: [{ name: 'vis', label: 'Visibility', type: 'select', value: 'shared', options: [{ value: 'shared', label: 'Shared (all users)' }, { value: 'private', label: 'Private (owner only)' }] }],
+        fields: [{
+          name: 'vis',
+          label: 'Visibility',
+          type: 'select',
+          value: 'shared',
+          options: [
+            { value: 'shared', label: 'Shared (all users)' },
+            { value: 'private', label: 'Private (owner only)' },
+          ],
+        }],
         submitText: 'Apply',
       });
       if (!r) return;
@@ -92,51 +113,34 @@
     } catch (e) { toast(e.message, 'danger'); }
   }
 
-  async function downloadSelectedZip() {
-    const ids = Array.from(selectedIds);
-    if (!ids.length) return;
-    toast('Building ZIP bundle…', 'sync', 2500);
+  // Zero-RAM streaming ZIP download via short-lived token URL
+  async function triggerStreamingZip(payload, label) {
+    toast(label || 'Preparing ZIP bundle…', 'sync', 2500);
     try {
-      const res = await fetch('/api/files/download-zip', {
+      const d = await api('/api/files/download-zip?mode=token', {
         method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken || '', 'X-Device-Id': deviceId || '' },
-        body: JSON.stringify({ file_ids: ids }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
+      if (!d || !d.url) throw new Error('ZIP link missing');
       const a = document.createElement('a');
-      a.href = url;
-      a.download = `alpha-cloud-${ids.length}-items.zip`;
+      a.href = d.url;
+      a.download = 'alpha-cloud-bundle.zip';
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
       toast('ZIP download started', 'ok');
     } catch (e) { toast(e.message, 'danger'); }
   }
 
-  async function downloadFolderZip() {
-    toast('Zipping current folder…', 'sync', 2500);
-    try {
-      const res = await fetch('/api/files/download-zip', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken || '', 'X-Device-Id': deviceId || '' },
-        body: JSON.stringify({ dir_path: currentPath || '/' }),
-      });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `alpha-cloud-folder.zip`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
-    } catch (e) { toast(e.message, 'danger'); }
+  function downloadSelectedZip() {
+    const ids = Array.from(selectedIds);
+    if (!ids.length) return;
+    return triggerStreamingZip({ file_ids: ids }, `Building ZIP (${ids.length} item${ids.length === 1 ? '' : 's'})…`);
+  }
+
+  function downloadFolderZip() {
+    return triggerStreamingZip({ dir_path: currentPath || '/' }, 'Zipping current folder…');
   }
 
   // ---- Unified FTS5 Search modal (Drive + Media) ----
@@ -157,8 +161,8 @@
             <div class="item-meta truncate">${esc(h.subtitle || '')}</div>
           </div>
           ${h.type === 'media'
-            ? `<button type="button" class="xs primary" onclick="closeGenericModal(); switchTab('media'); openVideoPlayer('${esc(h.id)}')">Play</button>`
-            : `<button type="button" class="xs" onclick="closeGenericModal(); switchTab('files'); openDrivePreview('${esc(h.id)}')">Open</button>`}
+            ? `<button type="button" class="xs primary" data-v6="fts-play" data-id="${esc(h.id)}">Play</button>`
+            : `<button type="button" class="xs" data-v6="fts-open" data-id="${esc(h.id)}">Open</button>`}
         </div>`).join('')}</div>` : '<div class="muted" style="padding:16px 0;">No matches found.</div>';
       infoModal({ title: `Search: ${res.q.trim()}`, html });
     } catch (e) { toast(e.message, 'danger'); }
@@ -168,7 +172,7 @@
   async function organizePhotosByDate() {
     const ok = await confirmModal({
       title: 'Organize Photos into YYYY/MM?',
-      message: 'Moves files inside /Photos and /Camera into /Photos/YYYY/MM/ folders based on EXIF capture date.',
+      message: 'Moves files inside /Photos and /Camera into /Photos/YYYY/MM/ folders based on EXIF capture date (local timezone).',
       confirmText: 'Organize',
     });
     if (!ok) return;
@@ -176,6 +180,35 @@
       const r = await api('/api/photos/organize-by-date', { method: 'POST' });
       toast(`Organized ${r.moved || 0} file(s), ${r.skipped || 0} unchanged`, 'ok');
       loadPhotos();
+    } catch (e) { toast(e.message, 'danger'); }
+  }
+
+  // ---- Perceptual Duplicate Photos (64-bit dHash) ----
+  async function findSimilarPhotos() {
+    toast('Scanning perceptual photo hashes…', 'sync', 2000);
+    try {
+      const d = await api('/api/photos/similar?distance=6');
+      const groups = d.groups || [];
+      if (!groups.length) {
+        return toast('No visually similar duplicate photos found', 'ok');
+      }
+      const html = `<div class="stack-sm">${groups.map((g) => `
+        <div class="card" style="padding:10px 12px;">
+          <div class="between" style="margin-bottom:6px;">
+            <span class="badge brand">${g.count} similar</span>
+            <span class="mono muted" style="font-size:11px;">dHash ${esc(g.phash)}</span>
+          </div>
+          <div class="list-clean">${(g.items || []).map((it) => `
+            <div class="list-item" style="padding:6px 0;">
+              <img src="/api/photos/${encodeURIComponent(it.id)}/thumb" alt="" style="width:40px;height:40px;object-fit:cover;border-radius:6px;flex-shrink:0;" />
+              <div class="grow">
+                <div class="item-title truncate" style="font-size:12.5px;">${esc(it.name)}</div>
+                <div class="item-meta tnum truncate">${fmtBytes(it.size_bytes)} · dist ${it.distance}</div>
+              </div>
+              <button type="button" class="xs" data-v6="fts-open" data-id="${esc(it.id)}">View</button>
+            </div>`).join('')}</div>
+        </div>`).join('')}</div>`;
+      infoModal({ title: `Similar Photos (${groups.length} group${groups.length === 1 ? '' : 's'})`, html });
     } catch (e) { toast(e.message, 'danger'); }
   }
 
@@ -212,6 +245,8 @@
     try {
       await api(`/api/media/${encodeURIComponent(vpCurrent.id)}/poster`, { method: 'POST', body: fd });
       toast('Poster updated', 'ok');
+      const v = document.getElementById('vpVideo');
+      if (v) v.poster = `/api/media/${encodeURIComponent(vpCurrent.id)}/poster?t=${Date.now()}`;
       if (currentTab === 'media') loadMediaHome();
     } catch (e) { toast(e.message, 'danger'); }
   }
@@ -230,7 +265,7 @@
     } catch (e) { toast(e.message, 'danger'); }
   }
 
-  // ---- Audio Playlists ----
+  // ---- Audio Playlists (wired to AlphaMusic in app.js) ----
   async function loadPlaylists() {
     const box = document.getElementById('mediaPlaylistsBox');
     if (!box) return;
@@ -244,10 +279,10 @@
             <div class="item-meta truncate">${pl.tracks.map((t) => esc(t.title)).join(', ') || 'Empty playlist'}</div>
           </div>
           <div class="row-nowrap" style="gap:6px;">
-            ${pl.count ? `<button type="button" class="xs primary" onclick="V6UI.playPlaylist('${esc(pl.id)}')">Play</button>` : ''}
-            <button type="button" class="xs danger" onclick="V6UI.deletePlaylist('${esc(pl.id)}','${esc(pl.name)}')">Delete</button>
+            ${pl.count ? `<button type="button" class="xs primary" data-v6="pl-play" data-id="${esc(pl.id)}">Play</button>` : ''}
+            <button type="button" class="xs danger" data-v6="pl-del" data-id="${esc(pl.id)}" data-name="${esc(pl.name)}">Delete</button>
           </div>
-        </div>`).join('') : '<div class="muted" style="font-size:12.5px;padding:10px 0;">No playlists yet — create one to organize your music.</div>';
+        </div>`).join('') : '<div class="muted" style="font-size:12.5px;padding:12px 16px;">No playlists yet — create one to organize your music.</div>';
     } catch (_) {}
   }
 
@@ -282,16 +317,31 @@
   function playPlaylist(pid) {
     const pl = playlistsCache.find((p) => p.id === pid);
     if (!pl || !pl.tracks.length) return;
-    const list = pl.tracks.slice();
-    if (playlistShuffle) list.sort(() => Math.random() - 0.5);
-    if (typeof playMusicTrack === 'function') {
-      window.audioQueue = list;
-      playMusicTrack(list[0].id, list[0].title, list[0].artist || '');
+    if (window.AlphaMusic && typeof window.AlphaMusic.playQueue === 'function') {
+      window.AlphaMusic.playQueue(pl.tracks.slice(), playlistShuffle, playlistRepeat);
+      toast(`Playing "${pl.name}"${playlistShuffle ? ' (shuffled)' : ''}`, 'ok', 2000);
     }
   }
 
-  function toggleShuffle() { playlistShuffle = !playlistShuffle; toast(`Shuffle ${playlistShuffle ? 'ON' : 'OFF'}`, 'sync', 1600); }
-  function toggleRepeat() { playlistRepeat = !playlistRepeat; toast(`Repeat ${playlistRepeat ? 'ON' : 'OFF'}`, 'sync', 1600); }
+  function toggleShuffle() {
+    playlistShuffle = !playlistShuffle;
+    if (window.AlphaMusic && typeof window.AlphaMusic.setShuffle === 'function') {
+      window.AlphaMusic.setShuffle(playlistShuffle);
+    }
+    const btn = document.getElementById('plShuffleBtn');
+    if (btn) btn.classList.toggle('primary', playlistShuffle);
+    toast(`Shuffle ${playlistShuffle ? 'ON' : 'OFF'}`, 'sync', 1600);
+  }
+
+  function toggleRepeat() {
+    playlistRepeat = !playlistRepeat;
+    if (window.AlphaMusic && typeof window.AlphaMusic.setRepeat === 'function') {
+      window.AlphaMusic.setRepeat(playlistRepeat);
+    }
+    const btn = document.getElementById('plRepeatBtn');
+    if (btn) btn.classList.toggle('primary', playlistRepeat);
+    toast(`Repeat ${playlistRepeat ? 'ON' : 'OFF'}`, 'sync', 1600);
+  }
 
   // ---- Active Sessions Manager ----
   async function loadSessionsCard() {
@@ -306,7 +356,7 @@
             <div class="item-title mono">${esc(s.ip || 'unknown')} ${s.is_current ? '<span class="badge ok">This session</span>' : ''}</div>
             <div class="item-meta truncate">${esc(s.user_agent || 'Browser')} · ${new Date(s.created_at * 1000).toLocaleString()}</div>
           </div>
-          ${s.is_current ? '' : `<button type="button" class="xs danger" onclick="V6UI.revokeSession('${esc(s.id)}')">Revoke</button>`}
+          ${s.is_current ? '' : `<button type="button" class="xs danger" data-v6="sess-revoke" data-id="${esc(s.id)}">Revoke</button>`}
         </div>`).join('') || '<div class="muted" style="padding:12px;">No active sessions.</div>';
     } catch (_) {}
   }
@@ -316,6 +366,56 @@
       await api(`/api/auth/sessions/${encodeURIComponent(prefix)}`, { method: 'DELETE' });
       toast('Session revoked', 'ok');
       loadSessionsCard();
+    } catch (e) { toast(e.message, 'danger'); }
+  }
+
+  // ---- App Passwords (WebDAV with TOTP 2FA enabled!) ----
+  async function loadAppPasswordsCard() {
+    const box = document.getElementById('appPasswordsList');
+    if (!box) return;
+    try {
+      const d = await api('/api/auth/app-passwords');
+      const list = d.app_passwords || [];
+      box.innerHTML = list.length ? list.map((p) => `
+        <div class="list-item">
+          <div class="grow">
+            <div class="item-title">${esc(p.label)} <span class="badge">${esc(p.scope)}</span></div>
+            <div class="item-meta">Created ${new Date(p.created_at * 1000).toLocaleDateString()}${p.last_used_at ? ` · Used ${fmtRelTime(p.last_used_at)}` : ' · Never used'}</div>
+          </div>
+          <button type="button" class="xs danger" data-v6="apppw-del" data-id="${esc(p.id)}">Revoke</button>
+        </div>`).join('') : '<div class="muted" style="padding:12px 16px;font-size:12.5px;">No app passwords yet. Required for WebDAV when 2FA is enabled.</div>';
+    } catch (_) {}
+  }
+
+  async function createAppPassword() {
+    const r = await openFormModal({
+      title: 'New WebDAV App Password',
+      fields: [{ name: 'label', label: 'Device label', placeholder: 'e.g. Windows Laptop VLC', required: true }],
+      submitText: 'Generate',
+    });
+    if (!r) return;
+    try {
+      const d = await api('/api/auth/app-passwords', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: r.label.trim() }),
+      });
+      infoModal({
+        title: `App Password: ${d.label}`,
+        html: `<div class="stack">
+          <div class="callout warn"><div style="font-size:12.5px;">Copy this now — it will never be shown again. Use it as your WebDAV password alongside username <strong>${esc(currentUser?.username || '')}</strong>.</div></div>
+          <div class="row-nowrap"><input class="full mono" readonly value="${esc(d.password)}" /><button type="button" class="sm primary" data-v6="copy-val" data-val="${esc(d.password)}" data-msg="App password copied">Copy</button></div>
+        </div>`,
+      });
+      loadAppPasswordsCard();
+    } catch (e) { toast(e.message, 'danger'); }
+  }
+
+  async function deleteAppPassword(id) {
+    try {
+      await api(`/api/auth/app-passwords/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast('App password revoked', 'ok');
+      loadAppPasswordsCard();
     } catch (e) { toast(e.message, 'danger'); }
   }
 
@@ -336,19 +436,21 @@
 
   async function setupTotp() {
     try {
-      const d = await api('/api/auth/totp/setup', { method: 'POST' });
+      const d = await api('/api/auth/totp/setup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       infoModal({
         title: 'Set Up Authenticator 2FA',
         html: `<div class="stack">
           <div class="muted" style="font-size:12.5px;">Add this secret key manually in Google Authenticator, Authy, or Bitwarden:</div>
-          <div class="row-nowrap"><input class="full mono" readonly value="${esc(d.secret)}" /><button type="button" class="sm primary" onclick="copyText('${esc(d.secret)}','2FA secret copied')">Copy</button></div>
+          <div class="row-nowrap"><input class="full mono" readonly value="${esc(d.secret)}" /><button type="button" class="sm primary" data-v6="copy-val" data-val="${esc(d.secret)}" data-msg="2FA secret copied">Copy</button></div>
           <div class="muted" style="font-size:11.5px;">URI: <span class="mono" style="overflow-wrap:anywhere;">${esc(d.otpauth_uri)}</span></div>
-          <form class="row" onsubmit="event.preventDefault(); V6UI.confirmEnableTotp(this.code.value);">
+          <form class="row" id="totpEnableForm">
             <input name="code" class="grow mono" maxlength="6" placeholder="6-digit code" required />
             <button type="submit" class="primary sm">Enable 2FA</button>
           </form>
         </div>`,
       });
+      const form = document.getElementById('totpEnableForm');
+      if (form) form.addEventListener('submit', (e) => { e.preventDefault(); confirmEnableTotp(form.code.value); });
     } catch (e) { toast(e.message, 'danger'); }
   }
 
@@ -405,7 +507,7 @@
             <div class="item-title">${esc(u.username)} <span class="badge">${esc(u.role)}</span></div>
             <div class="item-meta">${fmtBytes(u.used_bytes)} used · Quota: ${u.quota_bytes > 0 ? fmtBytes(u.quota_bytes) : 'Unlimited'}</div>
           </div>
-          <button type="button" class="xs" onclick="V6UI.setUserQuota(${u.id},'${esc(u.username)}',${u.quota_bytes > 0 ? (u.quota_bytes / 1073741824).toFixed(1) : 0})">Set Quota</button>
+          <button type="button" class="xs" data-v6="quota-set" data-uid="${u.id}" data-name="${esc(u.username)}" data-cur="${u.quota_bytes > 0 ? (u.quota_bytes / 1073741824).toFixed(1) : 0}">Set Quota</button>
         </div>`).join('');
     } catch (_) {}
   }
@@ -429,7 +531,7 @@
     } catch (e) { toast(e.message, 'danger'); }
   }
 
-  // ---- Automated Online Backups ----
+  // ---- Automated Encrypted SQLite Backups ----
   async function loadBackupsCard() {
     const box = document.getElementById('backupsList');
     if (!box || !currentUser || currentUser.role !== 'admin') return;
@@ -439,22 +541,23 @@
       box.innerHTML = list.length ? list.map((b) => `
         <div class="list-item">
           <div class="grow">
-            <div class="item-title mono">${esc(b.name)}</div>
+            <div class="item-title mono">${esc(b.name)} ${b.encrypted ? '<span class="badge ok">Encrypted</span>' : '<span class="badge warn">Legacy</span>'}</div>
             <div class="item-meta">${fmtBytes(b.size_bytes)} · ${new Date(b.created_at * 1000).toLocaleString()}</div>
           </div>
           <div class="row-nowrap" style="gap:6px;">
             <a class="btn xs" href="/api/admin/backups/${encodeURIComponent(b.name)}/download">Download</a>
-            <button type="button" class="xs danger" onclick="V6UI.deleteBackup('${esc(b.name)}')">Delete</button>
+            <button type="button" class="xs danger" data-v6="bak-del" data-id="${esc(b.name)}">Delete</button>
           </div>
-        </div>`).join('') : '<div class="muted" style="padding:12px 16px;font-size:12.5px;">No backups yet. Daily snapshots run automatically.</div>';
+        </div>`).join('') : '<div class="muted" style="padding:12px 16px;font-size:12.5px;">No backups yet. Daily encrypted snapshots run automatically.</div>';
     } catch (_) {}
   }
 
   async function createBackupNow() {
-    toast('Creating online SQLite snapshot…', 'sync', 2500);
+    toast('Creating compressed encrypted SQLite snapshot…', 'sync', 2500);
     try {
       const snap = await api('/api/admin/backups', { method: 'POST' });
-      toast(`Backup created (${fmtBytes(snap.size_bytes)})${snap.mirrored_to ? ` · Mirrored to ${snap.mirrored_to}` : ''}`, 'ok');
+      const ratio = snap.raw_size_bytes ? ` (${Math.round((1 - snap.size_bytes / snap.raw_size_bytes) * 100)}% smaller)` : '';
+      toast(`Backup created (${fmtBytes(snap.size_bytes)}${ratio})${snap.mirrored_to ? ` · Mirrored to ${snap.mirrored_to}` : ''}`, 'ok');
       loadBackupsCard();
     } catch (e) { toast(e.message, 'danger'); }
   }
@@ -469,15 +572,107 @@
     } catch (e) { toast(e.message, 'danger'); }
   }
 
+  // ---- Automation Rules (Admin) ----
+  async function loadAutomationsCard() {
+    const box = document.getElementById('automationsList');
+    if (!box || !currentUser || currentUser.role !== 'admin') return;
+    try {
+      const d = await api('/api/automations');
+      const list = d.rules || [];
+      box.innerHTML = list.length ? list.map((r) => `
+        <div class="list-item">
+          <div class="grow">
+            <div class="item-title">${esc(r.name)} <span class="badge">${esc(r.kind)}</span> ${r.last_status ? `<span class="badge ${r.last_status === 'ok' ? 'ok' : 'warn'}">${esc(r.last_status)}</span>` : ''}</div>
+            <div class="item-meta">Every ${r.interval_hours}h${r.last_run_at ? ` · Last run ${fmtRelTime(r.last_run_at)}` : ' · Pending'}</div>
+          </div>
+          <div class="row-nowrap" style="gap:6px;">
+            <button type="button" class="xs ${r.enabled ? '' : 'primary'}" data-v6="auto-tog" data-id="${esc(r.id)}" data-en="${r.enabled ? '0' : '1'}">${r.enabled ? 'Pause' : 'Enable'}</button>
+            <button type="button" class="xs danger" data-v6="auto-del" data-id="${esc(r.id)}">Delete</button>
+          </div>
+        </div>`).join('') : '<div class="muted" style="padding:12px 16px;font-size:12.5px;">No custom rules yet — daily backups & hourly upload GC run automatically.</div>';
+    } catch (_) {}
+  }
+
+  async function createAutomationRule() {
+    const r = await openFormModal({
+      title: 'New Automation Rule',
+      fields: [
+        { name: 'name', label: 'Rule name', placeholder: 'e.g. Weekly Photo Organizer', required: true },
+        {
+          name: 'kind',
+          label: 'Task',
+          type: 'select',
+          value: 'low_space_check',
+          options: [
+            { value: 'low_space_check', label: 'Low-space volume check' },
+            { value: 'backup_snapshot', label: 'Encrypted SQLite backup' },
+            { value: 'upload_gc', label: 'Orphaned upload cleanup' },
+            { value: 'photo_organize', label: 'Organize photos YYYY/MM' },
+            { value: 'integrity_scrub', label: 'Integrity scrub check' },
+          ],
+        },
+        { name: 'hours', label: 'Interval (hours)', type: 'number', value: '24', required: true },
+      ],
+      submitText: 'Create Rule',
+    });
+    if (!r) return;
+    try {
+      await api('/api/automations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: r.name.trim(), kind: r.kind, interval_hours: Number(r.hours) || 24 }),
+      });
+      toast('Automation rule added', 'ok');
+      loadAutomationsCard();
+    } catch (e) { toast(e.message, 'danger'); }
+  }
+
   function loadSettingsCards() {
     loadSessionsCard();
+    loadAppPasswordsCard();
     loadTotpCard();
     loadQuotasCard();
     loadBackupsCard();
+    loadAutomationsCard();
     const davUrl = `${window.location.origin}/dav/`;
     const el = document.getElementById('webdavUrlVal');
     if (el) el.textContent = davUrl;
   }
+
+  // ---- Single global delegated click handler (zero inline JS string XSS!) ----
+  document.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-v6]');
+    if (!btn) return;
+    const act = btn.dataset.v6;
+    const id = btn.dataset.id || '';
+    const name = btn.dataset.name || '';
+    if (act === 'fts-play') { closeGenericModal(); switchTab('media'); openVideoPlayer(id); }
+    else if (act === 'fts-open') {
+      closeGenericModal();
+      switchTab('files');
+      if (typeof openDrivePreviewById === 'function') openDrivePreviewById(id);
+      else openDrivePreview(id);
+    }
+    else if (act === 'pl-play') playPlaylist(id);
+    else if (act === 'pl-del') deletePlaylist(id, name);
+    else if (act === 'sess-revoke') revokeSession(id);
+    else if (act === 'apppw-del') deleteAppPassword(id);
+    else if (act === 'quota-set') setUserQuota(Number(btn.dataset.uid), name, btn.dataset.cur);
+    else if (act === 'bak-del') deleteBackup(id);
+    else if (act === 'auto-tog') {
+      api(`/api/automations/${encodeURIComponent(id)}/toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: btn.dataset.en === '1' }),
+      }).then(() => loadAutomationsCard()).catch((e) => toast(e.message, 'danger'));
+    }
+    else if (act === 'auto-del') {
+      api(`/api/automations/${encodeURIComponent(id)}`, { method: 'DELETE' })
+        .then(() => { toast('Rule removed', 'ok'); loadAutomationsCard(); })
+        .catch((e) => toast(e.message, 'danger'));
+    }
+    else if (act === 'copy-val') copyText(btn.dataset.val || '', btn.dataset.msg || 'Copied');
+  });
 
   window.V6UI = {
     selectedIds,
@@ -490,6 +685,7 @@
     downloadFolderZip,
     runUnifiedFtsPrompt,
     organizePhotosByDate,
+    findSimilarPhotos,
     editCurrentMediaMeta,
     uploadPosterForCurrent,
     uploadSubtitleForCurrent,
@@ -501,6 +697,9 @@
     toggleRepeat,
     loadSessionsCard,
     revokeSession,
+    loadAppPasswordsCard,
+    createAppPassword,
+    deleteAppPassword,
     loadTotpCard,
     setupTotp,
     confirmEnableTotp,
@@ -510,6 +709,8 @@
     loadBackupsCard,
     createBackupNow,
     deleteBackup,
+    loadAutomationsCard,
+    createAutomationRule,
     loadSettingsCards,
   };
 })();

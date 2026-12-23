@@ -29,7 +29,7 @@ use upload::{InitUploadReq, PostProcessJob, UploadErr, UploadManager};
 use webdav::WebDavHandler;
 use whatsapp::VaultManager;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxPath, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -45,7 +45,8 @@ use photos::{is_media_name, PhotoManager};
 use rusqlite::{params, OptionalExtension};
 use rust_embed::RustEmbed;
 use security::{
-    constant_time_eq, hash_password, hash_token, new_csrf_token, normalize_virtual_path,
+    constant_time_eq, decrypt_secret, encrypt_secret, hash_password, hash_token,
+    is_trusted_proxy, needs_rehash, new_csrf_token, normalize_virtual_path,
     random_token_urlsafe, verify_password, SlidingRateLimiter,
 };
 use serde_json::{json, Value};
@@ -65,6 +66,7 @@ use tower_http::compression::CompressionLayer;
 use uuid::Uuid;
 
 const SESSION_COOKIE: &str = "cloudhub_session";
+const TOTP_SEC_CTX: &str = "alpha-cloud:totp-secret:v1";
 
 #[derive(RustEmbed)]
 #[folder = "../frontend"]
@@ -87,8 +89,12 @@ struct AppState {
     apps: AppManager,
     sync: SyncHub,
     login_limiter: Arc<SlidingRateLimiter>,
+    share_limiter: Arc<SlidingRateLimiter>,
+    totp_limiter: Arc<SlidingRateLimiter>,
     session_cache: TtlCache<String, AuthUser>,
     overview_cache: TtlCache<String, Value>,
+    zip_tokens: TtlCache<String, PathBuf>,
+    http_client: reqwest::Client,
 }
 
 #[derive(Clone)]
@@ -105,15 +111,37 @@ fn api_err(status: StatusCode, detail: impl Into<String>) -> Response {
 }
 
 fn client_ip(headers: &HeaderMap, req_addr: Option<SocketAddr>) -> String {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            let ip = first.trim();
-            if !ip.is_empty() {
-                return ip.to_string();
+    let trusted = ["127.0.0.1".to_string(), "::1".to_string()];
+    client_ip_trusted(headers, req_addr, &trusted)
+}
+
+fn client_ip_trusted(headers: &HeaderMap, req_addr: Option<SocketAddr>, trusted_proxies: &[String]) -> String {
+    let peer_ip = req_addr.map(|a| a.ip());
+    if is_trusted_proxy(peer_ip, trusted_proxies) {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next() {
+                let ip = first.trim();
+                if !ip.is_empty() {
+                    return ip.to_string();
+                }
             }
         }
     }
-    req_addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into())
+    peer_ip.map(|i| i.to_string()).unwrap_or_else(|| "unknown".into())
+}
+
+fn is_https_req(headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+        if proto.trim().eq_ignore_ascii_case("https") {
+            return true;
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if origin.starts_with("https://") {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -159,6 +187,20 @@ fn extract_token(headers: &HeaderMap, method: &Method, query: Option<&HashMap<St
         }
     }
     (None, false)
+}
+
+fn user_can_access_media(st: &AppState, media_id: &str, user_id: i64, is_admin: bool, need_write: bool) -> bool {
+    if is_admin {
+        return true;
+    }
+    let fid_opt: Option<String> = st
+        .db
+        .read()
+        .query_row("SELECT file_id FROM media_items WHERE id = ?", params![media_id], |r| r.get(0))
+        .optional()
+        .unwrap_or(None);
+    let Some(fid) = fid_opt else { return false };
+    st.storage.can_access(&fid, user_id, false, need_write)
 }
 
 fn auth_user(
@@ -257,11 +299,22 @@ fn req_i64(v: &Value, key: &str, min_v: i64, max_v: i64, default: Option<i64>) -
 }
 
 async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
+    let https = is_https_req(req.headers());
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
     h.insert("X-Frame-Options", HeaderValue::from_static("SAMEORIGIN"));
     h.insert("Referrer-Policy", HeaderValue::from_static("same-origin"));
+    h.insert(
+        "Permissions-Policy",
+        HeaderValue::from_static("geolocation=(), microphone=(), camera=(), usb=()"),
+    );
+    if https {
+        h.insert(
+            "Strict-Transport-Security",
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     resp
 }
 
@@ -339,8 +392,13 @@ async fn setup_admin(State(st): State<AppState>, headers: HeaderMap, body: Resul
     Json(json!({ "ok": true, "username": username })).into_response()
 }
 
-async fn login(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
-    let ip = client_ip(&headers, None);
+async fn login(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let ip = client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies);
     if !st.login_limiter.allow(&format!("login:{ip}")) {
         st.db.audit("unknown", "login", "rate_limited", None, Some(&ip), None);
         return api_err(StatusCode::TOO_MANY_REQUESTS, "Too many login attempts; wait 60s");
@@ -349,26 +407,41 @@ async fn login(State(st): State<AppState>, headers: HeaderMap, body: Result<Json
     let username = match req_str(&b, "username", 1, 64) { Ok(s) => s, Err(r) => return r };
     let password = match req_str(&b, "password", 1, 256) { Ok(s) => s, Err(r) => return r };
 
-    let user_row: Option<(i64, String, String, String, i64, Option<String>, i64)> = st
+    let user_row: Option<(i64, String, String, String, i64, Option<String>, i64, Option<i64>)> = st
         .db
-        .lock()
+        .read()
         .query_row(
-            "SELECT id, username, password_hash, role, disabled, totp_secret, COALESCE(totp_enabled, 0) FROM users WHERE username = ?",
+            "SELECT id, username, password_hash, role, disabled, totp_secret, COALESCE(totp_enabled, 0), last_totp_step FROM users WHERE username = ?",
             params![username],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()
         .unwrap_or(None);
 
-    let Some((uid, uname, pw_hash, role, disabled, totp_secret, totp_enabled)) = user_row else {
+    let Some((uid, uname, pw_hash, role, disabled, totp_secret, totp_enabled, last_totp_step)) = user_row else {
         st.db.audit(username, "login", "failed", None, Some(&ip), None);
         return api_err(StatusCode::UNAUTHORIZED, "Invalid username or password");
     };
-    if disabled != 0 || !verify_password(password, &pw_hash) {
+    let pw_check = password.to_string();
+    let hash_check = pw_hash.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&pw_check, &hash_check))
+        .await
+        .unwrap_or(false);
+    if disabled != 0 || !pw_ok {
         st.db.audit(username, "login", "failed", None, Some(&ip), None);
         return api_err(StatusCode::UNAUTHORIZED, "Invalid username or password");
     }
+    // Transparently upgrade legacy PBKDF2 hash -> Argon2id on successful login
+    if needs_rehash(&pw_hash) {
+        let pw_up = password.to_string();
+        if let Ok(Ok(new_h)) = tokio::task::spawn_blocking(move || hash_password(&pw_up)).await {
+            let _ = st.db.lock().execute("UPDATE users SET password_hash=? WHERE id=?", params![new_h, uid]);
+        }
+    }
     if totp_enabled != 0 {
+        if !st.totp_limiter.allow(&format!("totp:{uid}:{ip}")) {
+            return api_err(StatusCode::TOO_MANY_REQUESTS, "Too many 2FA attempts; wait 60s");
+        }
         let code = b.get("totp_code").and_then(|v| v.as_str()).unwrap_or("");
         if code.trim().is_empty() {
             return (
@@ -377,15 +450,32 @@ async fn login(State(st): State<AppState>, headers: HeaderMap, body: Result<Json
             )
                 .into_response();
         }
-        let sec = totp_secret.as_deref().unwrap_or("");
-        if !totp::verify_totp(sec, code, now_ts()) {
+        let stored_sec = totp_secret.as_deref().unwrap_or("");
+        let (sec, was_legacy) = decrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, stored_sec)
+            .unwrap_or((String::new(), false));
+        if was_legacy && !sec.is_empty() {
+            if let Ok(enc) = encrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, &sec) {
+                let _ = st.db.lock().execute("UPDATE users SET totp_secret=? WHERE id=?", params![enc, uid]);
+            }
+        }
+        let Some(matched_step) = totp::verify_totp_step(&sec, code, now_ts()) else {
             st.db.audit(&uname, "login_2fa", "failed", None, Some(&ip), None);
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "detail": "Invalid 6-digit authenticator code", "totp_required": true })),
             )
                 .into_response();
+        };
+        if last_totp_step.is_some_and(|prev| matched_step <= prev) {
+            st.db.audit(&uname, "login_2fa_replay", "failed", None, Some(&ip), None);
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "detail": "Code already used — wait for next 30s code", "totp_required": true })),
+            )
+                .into_response();
         }
+        let _ = st.db.lock().execute("UPDATE users SET last_totp_step=? WHERE id=?", params![matched_step, uid]);
+        st.totp_limiter.reset(&format!("totp:{uid}:{ip}"));
     }
 
     let raw_token = random_token_urlsafe(32);
@@ -411,7 +501,8 @@ async fn login(State(st): State<AppState>, headers: HeaderMap, body: Result<Json
     st.sync.publish("devices_updated", "devices", json!({"device_id": device["device_id"], "action": "login"}), &uname, Some(&did), None, true);
     st.db.audit(&uname, "login", "ok", None, Some(&ip), None);
 
-    let cookie = format!("{SESSION_COOKIE}={raw_token}; Max-Age={ttl}; HttpOnly; SameSite=Lax; Path=/");
+    let secure_attr = if is_https_req(&headers) { "; Secure" } else { "" };
+    let cookie = format!("{SESSION_COOKIE}={raw_token}; Max-Age={ttl}; HttpOnly; SameSite=Lax; Path=/{secure_attr}");
     let mut resp = Json(json!({
         "token": raw_token,
         "csrf_token": csrf,
@@ -846,8 +937,47 @@ async fn recent_files(State(st): State<AppState>, headers: HeaderMap, Query(q): 
 }
 
 async fn duplicate_files(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
-    Json(json!({ "groups": st.storage.find_duplicates() })).into_response()
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let is_admin = u.role == "admin";
+    let groups: Vec<Value> = st
+        .storage
+        .find_duplicates()
+        .into_iter()
+        .filter_map(|mut g| {
+            let files: Vec<Value> = g["files"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| st.storage.can_access(f["id"].as_str().unwrap_or(""), u.id, is_admin, false))
+                .collect();
+            if files.len() < 2 {
+                return None;
+            }
+            if let Some(m) = g.as_object_mut() {
+                m.insert("count".into(), json!(files.len()));
+                m.insert("files".into(), json!(files));
+            }
+            Some(g)
+        })
+        .collect();
+    Json(json!({ "groups": groups })).into_response()
+}
+
+async fn get_file_meta(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxPath(file_id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !st.storage.can_access(&file_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
+    match st.storage.get_file(&file_id) {
+        Some(rec) => Json(rec).into_response(),
+        None => api_err(StatusCode::NOT_FOUND, "File not found"),
+    }
 }
 
 async fn make_dir(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
@@ -905,6 +1035,26 @@ async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut mp: Mul
     let (Some(fname), Some(tp)) = (filename, tmp_path) else {
         return api_err(StatusCode::BAD_REQUEST, "Missing 'file' upload");
     };
+    let incoming_sz = fs::metadata(&tp).map(|m| m.len() as i64).unwrap_or(0);
+    if let Err(msg) = st.storage.check_user_quota(u.id, u.role == "admin", incoming_sz) {
+        let _ = fs::remove_file(&tp);
+        return api_err(StatusCode::INSUFFICIENT_STORAGE, msg);
+    }
+    let clean_f = Path::new(&fname).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if let Ok(target_vp) = normalize_virtual_path(&format!("{}/{}", dir_path.trim_end_matches('/'), clean_f)) {
+        let existing_id: Option<String> = st
+            .db
+            .read()
+            .query_row("SELECT id FROM files WHERE virtual_path = ?", params![target_vp], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        if let Some(ref eid) = existing_id {
+            if !st.storage.can_access(eid, u.id, u.role == "admin", true) {
+                let _ = fs::remove_file(&tp);
+                return api_err(StatusCode::FORBIDDEN, "Write permission denied on existing file");
+            }
+        }
+    }
     let stor = st.storage.clone();
     let dp_c = dir_path.clone();
     let fn_c = fname.clone();
@@ -961,6 +1111,17 @@ async fn upload_init(State(st): State<AppState>, headers: HeaderMap, body: Resul
     let expected_sha = b.get("expected_sha256").and_then(|v| v.as_str());
 
     let vdir = match normalize_virtual_path(dir_path) { Ok(p) => p, Err(e) => return api_err(StatusCode::BAD_REQUEST, e) };
+    let clean_name = Path::new(filename).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "upload.bin".into());
+    let vpath = normalize_virtual_path(&format!("{}/{}", vdir.trim_end_matches('/'), clean_name)).unwrap_or_else(|_| format!("/{clean_name}"));
+    // ACL + quota guard on legacy v1 upload init
+    if let Some(eid) = st.db.read().query_row("SELECT id FROM files WHERE virtual_path = ?", params![vpath], |r| r.get::<_, String>(0)).optional().unwrap_or(None) {
+        if !st.storage.can_access(&eid, u.id, u.role == "admin", true) {
+            return api_err(StatusCode::FORBIDDEN, "Write permission denied on existing file");
+        }
+    }
+    if let Err(msg) = st.storage.check_user_quota(u.id, u.role == "admin", total_size) {
+        return api_err(StatusCode::INSUFFICIENT_STORAGE, msg);
+    }
     if let Err(e) = st.storage.ensure_dir(&vdir, "auto") {
         return api_err(StatusCode::BAD_REQUEST, e);
     }
@@ -973,8 +1134,6 @@ async fn upload_init(State(st): State<AppState>, headers: HeaderMap, body: Resul
     let tmp_file = stage_dir.join(format!("part_{uid}.bin"));
     let _ = File::create(&tmp_file);
     let now = now_ts();
-    let clean_name = Path::new(filename).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "upload.bin".into());
-    let vpath = normalize_virtual_path(&format!("{}/{}", vdir.trim_end_matches('/'), clean_name)).unwrap_or_else(|_| format!("/{clean_name}"));
     let _ = st.db.lock().execute(
         "INSERT INTO upload_sessions (id, user_id, owner_id, virtual_path, volume_id, total_size, chunk_size, received_bytes, temp_path, expected_sha256, visibility, state, created_at, updated_at, expires_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'uploading', ?, ?, ?)",
@@ -1009,6 +1168,10 @@ async fn upload_chunk(
     };
     if offset != rx {
         return api_err(StatusCode::CONFLICT, format!("Offset mismatch: expected {rx}"));
+    }
+    let max_chunk = (st.cfg.upload.max_chunk_mb.max(4) * 1024 * 1024) as usize;
+    if body.len() > max_chunk || offset + (body.len() as i64) > total_size {
+        return api_err(StatusCode::PAYLOAD_TOO_LARGE, "Chunk exceeds allowed size or declared total_size");
     }
     let tp_w = temp_path.clone();
     let body_w = body.clone();
@@ -1451,6 +1614,9 @@ async fn toggle_favorite(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !st.storage.can_access(&file_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     let fav = q.get("favorite").map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(true);
     match st.storage.set_favorite(&file_id, fav) {
         Ok(rec) => {
@@ -1484,8 +1650,27 @@ async fn trash_file(
 
 async fn empty_trash(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let u = match auth_user(&st, &headers, &Method::DELETE, None, false) { Ok(u) => u, Err(r) => return r };
-    match st.storage.empty_trash() {
+    let res = if u.role == "admin" {
+        st.storage.empty_trash()
+    } else {
+        // Non-admins can only empty their own trashed items
+        let my_ids: Vec<String> = st
+            .db
+            .read()
+            .prepare("SELECT id FROM files WHERE is_trashed = 1 AND owner_id = ? ORDER BY is_dir ASC")
+            .and_then(|mut s| Ok(s.query_map(params![u.id], |r| r.get(0))?.filter_map(Result::ok).collect()))
+            .unwrap_or_default();
+        let mut cnt = 0usize;
+        for id in my_ids {
+            if st.storage.purge_file_opt(&id, true).is_ok() {
+                cnt += 1;
+            }
+        }
+        Ok(cnt)
+    };
+    match res {
         Ok(deleted) => {
+            st.overview_cache.clear();
             st.db.audit(&u.username, "empty_trash", "ok", None, Some(&client_ip(&headers, None)), Some(&format!("{{\"deleted\":{deleted}}}")));
             st.sync.publish("file_deleted", "files", json!({"action": "empty_trash", "deleted": deleted}), &u.username, dev_id(&headers, None).as_deref(), None, true);
             Json(json!({ "ok": true, "deleted": deleted })).into_response()
@@ -1517,7 +1702,10 @@ async fn purge_file(
 }
 
 async fn verify_file(State(st): State<AppState>, headers: HeaderMap, AxPath(file_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !st.storage.can_access(&file_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     match st.storage.verify_integrity(&file_id) {
         Ok(res) => Json(res).into_response(),
         Err(e) => api_err(StatusCode::NOT_FOUND, e),
@@ -1528,6 +1716,9 @@ async fn create_share(State(st): State<AppState>, headers: HeaderMap, body: Resu
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
     let file_id = match req_str(&b, "file_id", 1, 64) { Ok(s) => s, Err(r) => return r };
+    if !st.storage.can_access(file_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     let ttl_h = match req_i64(&b, "ttl_hours", 1, 720, Some(24)) { Ok(n) => n, Err(r) => return r };
     let max_dl = match req_i64(&b, "max_downloads", 0, 1000, Some(0)) { Ok(n) => n, Err(r) => return r };
     let Some(rec) = st.storage.get_file(file_id) else { return api_err(StatusCode::NOT_FOUND, "File not found"); };
@@ -1565,10 +1756,19 @@ async fn redeem_share(State(st): State<AppState>, headers: HeaderMap, AxPath(tok
     if exp < now_ts() { return api_err(StatusCode::NOT_FOUND, "Share link expired or invalid"); }
     if max_dl > 0 && dl_cnt >= max_dl { return api_err(StatusCode::GONE, "Share download limit reached"); }
     if let Some(h) = pw_hash {
-        let pw = q.get("password").map(|s| s.as_str()).unwrap_or("");
+        let ip = client_ip(&headers, None);
+        if !st.share_limiter.allow(&format!("share:{token}:{ip}")) {
+            return api_err(StatusCode::TOO_MANY_REQUESTS, "Too many share password attempts; wait 60s");
+        }
+        let pw = headers
+            .get("x-share-password")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| q.get("password").map(|s| s.as_str()))
+            .unwrap_or("");
         if pw.is_empty() || !verify_password(pw, &h) {
             return api_err(StatusCode::UNAUTHORIZED, "Share password required");
         }
+        st.share_limiter.reset(&format!("share:{token}:{ip}"));
     }
     let _ = st.db.lock().execute("UPDATE share_links SET download_count = download_count + 1 WHERE token=?", params![token]);
     let Some(rec) = st.storage.get_file(&file_id) else { return api_err(StatusCode::NOT_FOUND, "Shared file removed"); };
@@ -1583,17 +1783,29 @@ async fn redeem_share(State(st): State<AppState>, headers: HeaderMap, AxPath(tok
 // ============================================================================
 
 async fn photos_timeline(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     let items = st.photos.list_timeline(
         q.get("search").map(|s| s.as_str()),
         q.get("album_id").map(|s| s.as_str()),
         200,
+        u.id,
+        u.role == "admin",
     );
     Json(json!({ "items": items })).into_response()
 }
 
+async fn photos_similar(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let dist: u32 = q.get("distance").and_then(|s| s.parse().ok()).unwrap_or(6);
+    let groups = st.photos.find_similar_photos(u.id, u.role == "admin", dist);
+    Json(json!({ "groups": groups })).into_response()
+}
+
 async fn photo_thumb(State(st): State<AppState>, headers: HeaderMap, AxPath(file_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !st.storage.can_access(&file_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     if let Some(tp) = st.photos.get_thumb_path(&file_id) {
         return serve_physical_file(tp, "image/jpeg", "thumb.jpg", false, &headers).await;
     }
@@ -1611,13 +1823,13 @@ async fn photo_thumb(State(st): State<AppState>, headers: HeaderMap, AxPath(file
 }
 
 async fn photo_check_hashes(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
     let Some(arr) = b.get("sha256_list").and_then(|v| v.as_array()) else {
         return api_err(StatusCode::BAD_REQUEST, "sha256_list must be a list");
     };
     let list: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
-    Json(json!({ "existing": st.photos.check_existing_hashes(&list) })).into_response()
+    Json(json!({ "existing": st.photos.check_existing_hashes(&list, u.id, u.role == "admin") })).into_response()
 }
 
 async fn list_albums(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -1648,6 +1860,9 @@ async fn add_album_item(
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
     let fid = match req_str(&b, "file_id", 1, 64) { Ok(s) => s, Err(r) => return r };
+    if !st.storage.can_access(fid, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     st.photos.add_to_album(&album_id, fid);
     st.sync.publish("album_updated", "photos", json!({"id": album_id, "file_id": fid, "action": "add_item"}), &u.username, dev_id(&headers, None).as_deref(), None, true);
     Json(json!({ "ok": true })).into_response()
@@ -1752,7 +1967,8 @@ async fn cam_snapshot(State(st): State<AppState>, headers: HeaderMap, AxPath(cam
 
 async fn cam_stream(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
-    match st.cctv.request_camera(&cam_id, "/stream/mjpeg", reqwest::Method::GET, None, 15).await {
+    // timeout_s=0 disables total-body cutoff so live MJPEG streams stay open!
+    match st.cctv.request_camera(&cam_id, "/stream/mjpeg", reqwest::Method::GET, None, 0).await {
         Ok(resp) => {
             let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("multipart/x-mixed-replace; boundary=frame").to_string();
             let body = Body::from_stream(resp.bytes_stream());
@@ -1929,7 +2145,10 @@ async fn proxy_hosted_inner(st: AppState, method: Method, headers: HeaderMap, qu
     let qs = query.map(|q| if q.is_empty() { String::new() } else { format!("?{q}") }).unwrap_or_default();
     let url = format!("http://127.0.0.1:{}/{}{}", app["port"].as_i64().unwrap_or(0), subpath.trim_start_matches('/'), qs);
     let req_m = reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut builder = reqwest::Client::new().request(req_m, &url).timeout(Duration::from_secs(10));
+    let mut builder = st.http_client.request(req_m, &url).timeout(Duration::from_secs(15));
+    if let Some(ct) = headers.get(header::CONTENT_TYPE) {
+        builder = builder.header(header::CONTENT_TYPE, ct);
+    }
     if !body.is_empty() {
         builder = builder.body(body);
     }
@@ -1937,8 +2156,8 @@ async fn proxy_hosted_inner(st: AppState, method: Method, headers: HeaderMap, qu
         Ok(resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
             let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
-            let bytes = resp.bytes().await.unwrap_or_default();
-            (status, [(header::CONTENT_TYPE, ct)], bytes).into_response()
+            let stream = Body::from_stream(resp.bytes_stream());
+            (status, [(header::CONTENT_TYPE, ct)], stream).into_response()
         }
         Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("Upstream app unavailable: {e}")),
     }
@@ -2102,10 +2321,11 @@ async fn fts_search(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
         .fts_search(query, 40)
         .into_iter()
         .filter(|r| {
-            if r["type"].as_str() == Some("file") {
-                st.storage.can_access(r["id"].as_str().unwrap_or(""), u.id, is_admin, false)
-            } else {
-                true
+            let rid = r["id"].as_str().unwrap_or("");
+            match r["type"].as_str() {
+                Some("file") => st.storage.can_access(rid, u.id, is_admin, false),
+                Some("media") => user_can_access_media(&st, rid, u.id, is_admin, false),
+                _ => true,
             }
         })
         .collect();
@@ -2253,7 +2473,24 @@ async fn start_integrity_scan(State(st): State<AppState>, headers: HeaderMap) ->
 
 async fn media_home(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
-    Json(st.media.home_payload(u.id)).into_response()
+    let mut payload = st.media.home_payload(u.id);
+    if u.role != "admin" {
+        let can = |it: &Value| {
+            let fid = it["file_id"].as_str().unwrap_or("");
+            st.storage.can_access(fid, u.id, false, false)
+        };
+        for key in ["continue_watching", "watchlist", "recently_added", "movies", "music"] {
+            if let Some(arr) = payload.get_mut(key).and_then(|v| v.as_array_mut()) {
+                arr.retain(can);
+            }
+        }
+        if let Some(sp) = payload.get("spotlight").filter(|v| !v.is_null() && !can(v)) {
+            let _ = sp;
+            let next_sp = payload["movies"].as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
+            payload["spotlight"] = next_sp;
+        }
+    }
+    Json(payload).into_response()
 }
 
 async fn media_scan(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -2269,6 +2506,9 @@ async fn media_scan(State(st): State<AppState>, headers: HeaderMap) -> Response 
 
 async fn media_detail(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     match st.media.get_media_detail(&media_id, u.id) {
         Some(item) => Json(item).into_response(),
         None => api_err(StatusCode::NOT_FOUND, "Media item not found"),
@@ -2276,7 +2516,10 @@ async fn media_detail(State(st): State<AppState>, headers: HeaderMap, AxPath(med
 }
 
 async fn media_poster(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     match st.media.get_poster_path(&media_id) {
         Some(p) => serve_physical_file(p, "image/jpeg", "poster.jpg", false, &headers).await,
         None => StatusCode::NOT_FOUND.into_response(),
@@ -2285,6 +2528,9 @@ async fn media_poster(State(st): State<AppState>, headers: HeaderMap, AxPath(med
 
 async fn media_stream(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     let Some(detail) = st.media.get_media_detail(&media_id, u.id) else {
         return api_err(StatusCode::NOT_FOUND, "Media item not found");
     };
@@ -2300,7 +2546,10 @@ async fn media_stream(State(st): State<AppState>, headers: HeaderMap, AxPath(med
 }
 
 async fn media_subtitle(State(st): State<AppState>, headers: HeaderMap, AxPath((media_id, sub_id)): AxPath<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     match st.media.get_subtitle_vtt(&media_id, &sub_id) {
         Ok(vtt) => (
             StatusCode::OK,
@@ -2331,7 +2580,10 @@ async fn media_watchlist(State(st): State<AppState>, headers: HeaderMap, AxPath(
 }
 
 async fn media_hls_prepare(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     match st.media.queue_hls_job(media_id, st.jobs.clone()) {
         Ok(jid) => Json(json!({ "ok": true, "job_id": jid })).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
@@ -2339,7 +2591,10 @@ async fn media_hls_prepare(State(st): State<AppState>, headers: HeaderMap, AxPat
 }
 
 async fn media_hls_file(State(st): State<AppState>, headers: HeaderMap, AxPath((media_id, filename)): AxPath<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     let Ok(p) = st.media.hls_file_path(&media_id, &filename) else {
         return api_err(StatusCode::BAD_REQUEST, "Invalid HLS path");
     };
@@ -2349,6 +2604,9 @@ async fn media_hls_file(State(st): State<AppState>, headers: HeaderMap, AxPath((
 
 async fn media_tmdb_enrich(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", true) {
+        return api_err(StatusCode::FORBIDDEN, "Write access denied");
+    }
     match st.media.enrich_tmdb(&media_id).await {
         Ok(res) => {
             st.sync.publish("media_updated", "media", json!({"media_id": media_id, "action": "tmdb"}), &u.username, dev_id(&headers, None).as_deref(), None, false);
@@ -2360,6 +2618,9 @@ async fn media_tmdb_enrich(State(st): State<AppState>, headers: HeaderMap, AxPat
 
 async fn media_cast_url(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     let Some(detail) = st.media.get_media_detail(&media_id, u.id) else {
         return api_err(StatusCode::NOT_FOUND, "Media not found");
     };
@@ -2462,14 +2723,16 @@ async fn wa_upload(State(st): State<AppState>, headers: HeaderMap, mut mp: Multi
             "volume_id" => { if let Ok(t) = field.text().await { volume_id = t; } }
             "file" => {
                 filename = Some(field.file_name().unwrap_or("backup.bin").to_string());
-                let p = st.cfg.paths.vault_tmp.join(format!("va_{}.tmp", Uuid::new_v4().simple()));
-                let Ok(mut f) = File::create(&p) else { return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Failed creating temp file"); };
+                let Ok((p, mut w)) = UploadManager::buffered_create_tmp(&st.cfg.paths.vault_tmp, "va") else {
+                    return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Failed creating temp file");
+                };
                 while let Ok(Some(chunk)) = field.chunk().await {
-                    if f.write_all(&chunk).is_err() {
+                    if w.write_all(&chunk).is_err() {
                         let _ = fs::remove_file(&p);
                         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Disk write error");
                     }
                 }
+                let _ = w.flush();
                 tmp_path = Some(p);
             }
             _ => {}
@@ -2479,6 +2742,11 @@ async fn wa_upload(State(st): State<AppState>, headers: HeaderMap, mut mp: Multi
     let (Some(fname), Some(tp)) = (filename, tmp_path) else {
         return api_err(StatusCode::BAD_REQUEST, "Missing backup file");
     };
+    let incoming_sz = fs::metadata(&tp).map(|m| m.len() as i64).unwrap_or(0);
+    if let Err(msg) = st.storage.check_user_quota(u.id, u.role == "admin", incoming_sz) {
+        let _ = fs::remove_file(&tp);
+        return api_err(StatusCode::INSUFFICIENT_STORAGE, msg);
+    }
     if passphrase.len() < 8 {
         let _ = fs::remove_file(&tp);
         return api_err(StatusCode::BAD_REQUEST, "Vault passphrase must be at least 8 characters");
@@ -2601,12 +2869,14 @@ async fn system_health_detail(State(st): State<AppState>, headers: HeaderMap, Qu
 //     PHOTOS ORGANIZE, SESSIONS, TOTP 2FA, QUOTAS & ONLINE BACKUPS
 // ============================================================================
 
-async fn dav_root(State(st): State<AppState>, method: Method, headers: HeaderMap, body: Body) -> Response {
-    st.webdav.handle(method, headers, "", body).await
+async fn dav_root(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, headers: HeaderMap, body: Body) -> Response {
+    let ip = client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies);
+    st.webdav.handle(method, headers, "", &ip, body).await
 }
 
-async fn dav_path(State(st): State<AppState>, method: Method, headers: HeaderMap, AxPath(sub): AxPath<String>, body: Body) -> Response {
-    st.webdav.handle(method, headers, &sub, body).await
+async fn dav_path(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, headers: HeaderMap, AxPath(sub): AxPath<String>, body: Body) -> Response {
+    let ip = client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies);
+    st.webdav.handle(method, headers, &sub, &ip, body).await
 }
 
 async fn files_batch(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
@@ -2638,6 +2908,14 @@ async fn files_batch(State(st): State<AppState>, headers: HeaderMap, body: Resul
                 st.storage.rename_or_move(fid, None, Some(dst)).map(|_| ())
             }
             "visibility" => {
+                // Only owner or admin may flip file visibility
+                if !is_admin {
+                    let owner = st.storage.get_file(fid).and_then(|r| r["owner_id"].as_i64());
+                    if owner != Some(u.id) {
+                        errors.push(format!("{fid}: only owner or admin can change visibility"));
+                        continue;
+                    }
+                }
                 let vis = b.get("visibility").and_then(|v| v.as_str()).unwrap_or("shared");
                 st.storage.set_owner_and_visibility(fid, None, vis)
             }
@@ -2653,7 +2931,12 @@ async fn files_batch(State(st): State<AppState>, headers: HeaderMap, body: Resul
     Json(json!({ "ok": true, "processed": ok_cnt, "errors": errors })).into_response()
 }
 
-async fn files_download_zip(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+async fn files_download_zip(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
     let file_ids: Vec<String> = b
@@ -2738,16 +3021,43 @@ async fn files_download_zip(State(st): State<AppState>, headers: HeaderMap, body
         let _ = fs::remove_file(&tmp_zip);
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
+    // Return a short-lived signed ZIP download URL so browsers stream straight to disk (zero RAM blob!)
+    if q.get("mode").map(|s| s.as_str()) == Some("token") {
+        let tok = random_token_urlsafe(24);
+        st.zip_tokens.insert(tok.clone(), tmp_zip.clone());
+        let cleanup = tmp_zip.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let _ = fs::remove_file(&cleanup);
+        });
+        return Json(json!({ "ok": true, "url": format!("/api/files/download-zip/{tok}") })).into_response();
+    }
     let resp = serve_physical_file(tmp_zip.clone(), "application/zip", "alpha-cloud-bundle.zip", true, &headers).await;
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(300)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
         let _ = fs::remove_file(&tmp_zip);
+    });
+    resp
+}
+
+async fn files_download_zip_token(State(st): State<AppState>, headers: HeaderMap, AxPath(token): AxPath<String>) -> Response {
+    let Some(path) = st.zip_tokens.get(&token) else {
+        return api_err(StatusCode::NOT_FOUND, "ZIP link expired or invalid");
+    };
+    st.zip_tokens.remove(&token);
+    let resp = serve_physical_file(path.clone(), "application/zip", "alpha-cloud-bundle.zip", true, &headers).await;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let _ = fs::remove_file(&path);
     });
     resp
 }
 
 async fn media_update_meta(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
     let u = match auth_user(&st, &headers, &Method::PUT, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", true) {
+        return api_err(StatusCode::FORBIDDEN, "Write access denied");
+    }
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
     let title = b.get("title").and_then(|v| v.as_str());
     let year = b.get("year").and_then(|v| v.as_i64());
@@ -2762,7 +3072,10 @@ async fn media_update_meta(State(st): State<AppState>, headers: HeaderMap, AxPat
 }
 
 async fn media_upload_poster(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, mut mp: Multipart) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", true) {
+        return api_err(StatusCode::FORBIDDEN, "Write access denied");
+    }
     let mut data: Option<Vec<u8>> = None;
     while let Ok(Some(field)) = mp.next_field().await {
         if field.name() == Some("file") {
@@ -2778,7 +3091,10 @@ async fn media_upload_poster(State(st): State<AppState>, headers: HeaderMap, AxP
 }
 
 async fn media_upload_subtitle(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, mut mp: Multipart) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", true) {
+        return api_err(StatusCode::FORBIDDEN, "Write access denied");
+    }
     let mut lang = "en".to_string();
     let mut label = String::new();
     let mut fname = "sub.srt".to_string();
@@ -2828,6 +3144,9 @@ async fn playlists_add_item(State(st): State<AppState>, headers: HeaderMap, AxPa
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
     let mid = b.get("media_id").and_then(|v| v.as_str()).unwrap_or("");
+    if !user_can_access_media(&st, mid, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     match st.media.add_to_playlist(u.id, &pid, mid) {
         Ok(r) => Json(r).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
@@ -2845,7 +3164,9 @@ async fn playlists_remove_item(State(st): State<AppState>, headers: HeaderMap, A
 async fn photos_organize(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let pm = st.photos.clone();
-    let res = tokio::task::spawn_blocking(move || pm.organize_by_date()).await.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}));
+    let uid = u.id;
+    let is_admin = u.role == "admin";
+    let res = tokio::task::spawn_blocking(move || pm.organize_by_date(uid, is_admin)).await.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}));
     st.sync.publish("file_updated", "files", json!({"action": "organize_photos"}), &u.username, dev_id(&headers, None).as_deref(), None, true);
     Json(res).into_response()
 }
@@ -2875,8 +3196,10 @@ async fn auth_sessions_list(State(st): State<AppState>, headers: HeaderMap, Quer
 
 async fn auth_sessions_revoke(State(st): State<AppState>, headers: HeaderMap, AxPath(prefix): AxPath<String>) -> Response {
     let u = match auth_user(&st, &headers, &Method::DELETE, None, false) { Ok(u) => u, Err(r) => return r };
-    if prefix.len() < 8 { return api_err(StatusCode::BAD_REQUEST, "Invalid session id"); }
-    let full_hashes: Vec<String> = st.db.lock()
+    if prefix.len() < 8 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+        return api_err(StatusCode::BAD_REQUEST, "Invalid session id");
+    }
+    let full_hashes: Vec<String> = st.db.read()
         .prepare("SELECT token_hash FROM sessions WHERE user_id=? AND token_hash LIKE ?")
         .and_then(|mut s| Ok(s.query_map(params![u.id, format!("{prefix}%")], |r| r.get(0))?.filter_map(Result::ok).collect()))
         .unwrap_or_default();
@@ -2887,56 +3210,194 @@ async fn auth_sessions_revoke(State(st): State<AppState>, headers: HeaderMap, Ax
     Json(json!({ "ok": true, "revoked": full_hashes.len() })).into_response()
 }
 
+// ---- Per-device App Passwords (allows WebDAV while TOTP 2FA is active) ----
+async fn app_passwords_list(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let rows: Vec<Value> = st.db.read()
+        .prepare("SELECT id, label, scope, created_at, last_used_at FROM app_passwords WHERE user_id=? ORDER BY created_at DESC")
+        .and_then(|mut s| {
+            let rs = s.query_map(params![u.id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "label": r.get::<_, String>(1)?,
+                    "scope": r.get::<_, String>(2)?,
+                    "created_at": r.get::<_, i64>(3)?,
+                    "last_used_at": r.get::<_, Option<i64>>(4)?,
+                }))
+            })?;
+            Ok(rs.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default();
+    Json(json!({ "app_passwords": rows })).into_response()
+}
+
+async fn app_passwords_create(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
+    let label = b.get("label").and_then(|v| v.as_str()).unwrap_or("WebDAV Device").trim().chars().take(60).collect::<String>();
+    let raw = random_token_urlsafe(24);
+    let th = hash_token(&raw);
+    let id = Uuid::new_v4().simple().to_string()[..12].to_string();
+    let _ = st.db.lock().execute(
+        "INSERT INTO app_passwords (id, user_id, label, token_hash, scope, created_at) VALUES (?, ?, ?, ?, 'webdav', ?)",
+        params![id, u.id, if label.is_empty() { "WebDAV Device" } else { &label }, th, now_ts()],
+    );
+    st.db.audit(&u.username, "app_password_create", "ok", Some(&label), Some(&client_ip(&headers, None)), None);
+    Json(json!({ "id": id, "label": label, "password": raw, "note": "Copy now — this app password is shown only once." })).into_response()
+}
+
+async fn app_passwords_delete(State(st): State<AppState>, headers: HeaderMap, AxPath(id): AxPath<String>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::DELETE, None, false) { Ok(u) => u, Err(r) => return r };
+    let n = st.db.lock().execute("DELETE FROM app_passwords WHERE id=? AND user_id=?", params![id, u.id]).unwrap_or(0);
+    st.webdav.invalidate_auth_cache();
+    Json(json!({ "ok": n > 0 })).into_response()
+}
+
+// ---- Lightweight Automation Rules (scrub, encrypted backup, low-space, GC, photo organize) ----
+async fn automations_list(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let rules: Vec<Value> = st.db.read()
+        .prepare("SELECT id, name, kind, interval_hours, enabled, last_run_at, last_status, created_at FROM automation_rules ORDER BY created_at DESC")
+        .and_then(|mut s| {
+            let rs = s.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "interval_hours": r.get::<_, i64>(3)?,
+                    "enabled": r.get::<_, i64>(4)? == 1,
+                    "last_run_at": r.get::<_, Option<i64>>(5)?,
+                    "last_status": r.get::<_, Option<String>>(6)?,
+                    "created_at": r.get::<_, i64>(7)?,
+                }))
+            })?;
+            Ok(rs.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default();
+    Json(json!({ "rules": rules })).into_response()
+}
+
+async fn automations_create(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
+    let name = match req_str(&b, "name", 1, 80) { Ok(s) => s, Err(r) => return r };
+    let kind = b.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(kind, "integrity_scrub" | "backup_snapshot" | "low_space_check" | "upload_gc" | "photo_organize") {
+        return api_err(StatusCode::BAD_REQUEST, "Invalid automation kind");
+    }
+    let interval_hours = b.get("interval_hours").and_then(|v| v.as_i64()).unwrap_or(24).clamp(1, 720);
+    let id = Uuid::new_v4().simple().to_string()[..12].to_string();
+    let _ = st.db.lock().execute(
+        "INSERT INTO automation_rules (id, name, kind, interval_hours, enabled, created_at) VALUES (?, ?, ?, ?, 1, ?)",
+        params![id, name, kind, interval_hours, now_ts()],
+    );
+    st.db.audit(&u.username, "automation_create", "ok", Some(name), None, Some(kind));
+    Json(json!({ "ok": true, "id": id, "name": name, "kind": kind, "interval_hours": interval_hours })).into_response()
+}
+
+async fn automations_toggle(State(st): State<AppState>, headers: HeaderMap, AxPath(id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
+    let enabled = b.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let n = st.db.lock().execute("UPDATE automation_rules SET enabled=? WHERE id=?", params![if enabled { 1 } else { 0 }, id]).unwrap_or(0);
+    Json(json!({ "ok": n > 0, "enabled": enabled })).into_response()
+}
+
+async fn automations_delete(State(st): State<AppState>, headers: HeaderMap, AxPath(id): AxPath<String>) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::DELETE, None, true) { Ok(u) => u, Err(r) => return r };
+    let n = st.db.lock().execute("DELETE FROM automation_rules WHERE id=?", params![id]).unwrap_or(0);
+    Json(json!({ "ok": n > 0 })).into_response()
+}
+
 async fn totp_status(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
-    let enabled: i64 = st.db.lock()
+    let enabled: i64 = st.db.read()
         .query_row("SELECT COALESCE(totp_enabled, 0) FROM users WHERE id=?", params![u.id], |r| r.get(0))
         .unwrap_or(0);
     Json(json!({ "enabled": enabled != 0 })).into_response()
 }
 
-async fn totp_setup(State(st): State<AppState>, headers: HeaderMap) -> Response {
+async fn totp_setup(State(st): State<AppState>, headers: HeaderMap, body: Option<Json<Value>>) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let row: Option<(String, i64, Option<String>)> = st.db.read()
+        .query_row("SELECT password_hash, COALESCE(totp_enabled, 0), totp_secret FROM users WHERE id=?", params![u.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .unwrap_or(None);
+    let Some((pw_hash, already_enabled, cur_sec)) = row else {
+        return api_err(StatusCode::NOT_FOUND, "User not found");
+    };
+    // Prevent silent 2FA downgrade if already enabled
+    if already_enabled != 0 {
+        let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+        let pass = b.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        let code = b.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        let ok_pw = !pass.is_empty() && verify_password(pass, &pw_hash);
+        let ok_code = if !code.is_empty() {
+            cur_sec.as_deref()
+                .and_then(|s| decrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, s).ok())
+                .is_some_and(|(plain, _)| totp::verify_totp_step(&plain, code, now_ts()).is_some())
+        } else { false };
+        if !ok_pw && !ok_code {
+            return api_err(StatusCode::UNAUTHORIZED, "Confirm password or current 2FA code before resetting 2FA");
+        }
+    }
     let secret = totp::generate_totp_secret();
-    let _ = st.db.lock().execute("UPDATE users SET totp_secret=?, totp_enabled=0 WHERE id=?", params![secret, u.id]);
+    let secret_enc = match encrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, &secret) {
+        Ok(e) => e,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let _ = st.db.lock().execute("UPDATE users SET totp_secret=?, totp_enabled=0, last_totp_step=NULL WHERE id=?", params![secret_enc, u.id]);
     let uri = totp::otpauth_uri("Alpha Cloud", &u.username, &secret);
     Json(json!({ "secret": secret, "otpauth_uri": uri })).into_response()
 }
 
 async fn totp_enable(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !st.totp_limiter.allow(&format!("totp_en:{}", u.id)) {
+        return api_err(StatusCode::TOO_MANY_REQUESTS, "Too many 2FA attempts; wait 60s");
+    }
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
     let code = b.get("code").and_then(|v| v.as_str()).unwrap_or("");
-    let sec: Option<String> = st.db.lock()
+    let sec: Option<String> = st.db.read()
         .query_row("SELECT totp_secret FROM users WHERE id=?", params![u.id], |r| r.get(0))
         .optional()
         .unwrap_or(None)
         .flatten();
-    let Some(secret) = sec else { return api_err(StatusCode::BAD_REQUEST, "Run 2FA setup first"); };
-    if !totp::verify_totp(&secret, code, now_ts()) {
+    let Some(stored_secret) = sec else { return api_err(StatusCode::BAD_REQUEST, "Run 2FA setup first"); };
+    let (plain_sec, _) = decrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, &stored_secret).unwrap_or((String::new(), false));
+    let Some(step) = totp::verify_totp_step(&plain_sec, code, now_ts()) else {
         return api_err(StatusCode::BAD_REQUEST, "Invalid 6-digit code");
-    }
-    let _ = st.db.lock().execute("UPDATE users SET totp_enabled=1 WHERE id=?", params![u.id]);
+    };
+    let _ = st.db.lock().execute("UPDATE users SET totp_enabled=1, last_totp_step=? WHERE id=?", params![step, u.id]);
+    st.webdav.invalidate_auth_cache();
     st.db.audit(&u.username, "totp_enable", "ok", None, Some(&client_ip(&headers, None)), None);
     Json(json!({ "ok": true, "enabled": true })).into_response()
 }
 
 async fn totp_disable(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !st.totp_limiter.allow(&format!("totp_dis:{}", u.id)) {
+        return api_err(StatusCode::TOO_MANY_REQUESTS, "Too many 2FA attempts; wait 60s");
+    }
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
     let code = b.get("code").and_then(|v| v.as_str()).unwrap_or("");
     let pass = b.get("password").and_then(|v| v.as_str()).unwrap_or("");
-    let row: Option<(String, Option<String>)> = st.db.lock()
+    let row: Option<(String, Option<String>)> = st.db.read()
         .query_row("SELECT password_hash, totp_secret FROM users WHERE id=?", params![u.id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .unwrap_or(None);
     let Some((pw_hash, sec)) = row else { return api_err(StatusCode::NOT_FOUND, "User not found"); };
     let ok_pw = !pass.is_empty() && verify_password(pass, &pw_hash);
-    let ok_code = !code.is_empty() && sec.as_deref().is_some_and(|s| totp::verify_totp(s, code, now_ts()));
+    let ok_code = if !code.is_empty() {
+        sec.as_deref()
+            .and_then(|s| decrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, s).ok())
+            .is_some_and(|(plain, _)| totp::verify_totp_step(&plain, code, now_ts()).is_some())
+    } else { false };
     if !ok_pw && !ok_code {
         return api_err(StatusCode::UNAUTHORIZED, "Valid password or 6-digit code required");
     }
-    let _ = st.db.lock().execute("UPDATE users SET totp_enabled=0, totp_secret=NULL WHERE id=?", params![u.id]);
+    let _ = st.db.lock().execute("UPDATE users SET totp_enabled=0, totp_secret=NULL, last_totp_step=NULL WHERE id=?", params![u.id]);
+    st.webdav.invalidate_auth_cache();
     st.db.audit(&u.username, "totp_disable", "ok", None, Some(&client_ip(&headers, None)), None);
     Json(json!({ "ok": true, "enabled": false })).into_response()
 }
@@ -3032,18 +3493,19 @@ async fn run_watchdog(cfg: Arc<AppConfig>) {
         // Full watchdog.sh parity: supervise sshd/cloudflared on Termux if present
         #[cfg(unix)]
         {
-            let pgrep_ok = |pat: &str| {
+            let pgrep_ok = |pat: &str, exact: bool| {
+                let flag = if exact { "-x" } else { "-f" };
                 std::process::Command::new("pgrep")
-                    .args(["-f", pat])
+                    .args([flag, pat])
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(true)
             };
-            if Path::new("/data/data/com.termux/files/usr/bin/sshd").is_file() && !pgrep_ok("sshd") {
+            if Path::new("/data/data/com.termux/files/usr/bin/sshd").is_file() && !pgrep_ok("sshd", true) {
                 eprintln!("[watchdog] sshd missing; restarting");
                 let _ = std::process::Command::new("sshd").status();
             }
-            if Path::new("/data/data/com.termux/files/usr/bin/cloudflared").is_file() && !pgrep_ok("cloudflared") {
+            if Path::new("/data/data/com.termux/files/usr/bin/cloudflared").is_file() && !pgrep_ok("cloudflared", true) {
                 eprintln!("[watchdog] cloudflared missing; restarting tunnel");
                 let cf_log = cfg.paths.logs.join("cloudflared.log");
                 if let Ok(lf) = OpenOptions::new().create(true).append(true).open(&cf_log) {
@@ -3061,6 +3523,11 @@ async fn run_watchdog(cfg: Arc<AppConfig>) {
 
 #[tokio::main]
 async fn main() {
+    let _ = tracing_subscriber::fmt()
+        .with_target(false)
+        .with_level(true)
+        .compact()
+        .try_init();
     let cfg = load_config(None).expect("Failed to load Alpha Cloud configuration");
     let cfg_arc = Arc::new(cfg.clone());
     if std::env::args().nth(1).as_deref() == Some("watchdog") {
@@ -3135,17 +3602,88 @@ async fn main() {
         });
     }
 
-    // Automated daily online SQLite backup (`VACUUM INTO`, keeps latest 7, mirrors to archive volume)
+    // Smart daily encrypted SQLite backup (only runs if >20h since last snapshot — avoids spam on restarts!)
     {
         let bm_bg = backup_mgr.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(120)).await;
             loop {
-                let bm = bm_bg.clone();
-                if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || bm.create_snapshot(7)).await {
-                    eprintln!("Daily backup created: {}", snap["name"].as_str().unwrap_or(""));
+                let need = bm_bg.latest_backup_age_secs().map(|a| a > 20 * 3600).unwrap_or(true);
+                if need {
+                    let bm = bm_bg.clone();
+                    if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || bm.create_snapshot(7)).await {
+                        tracing::info!(name = snap["name"].as_str().unwrap_or(""), "Daily encrypted backup created");
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
+
+    // Lightweight automation rules runner (hourly check, respects thermal guardrails)
+    {
+        let db_auto = db.clone();
+        let stor_auto = storage.clone();
+        let bm_auto = backup_mgr.clone();
+        let pm_auto = photos.clone();
+        let um_auto = upload_mgr.clone();
+        let jobs_auto = jobs_mgr.clone();
+        let orphan_age = Duration::from_secs(cfg.upload.orphan_max_age_hours.max(1) as u64 * 3600);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(180)).await;
+            loop {
+                let due: Vec<(String, String, i64, Option<i64>)> = db_auto
+                    .read()
+                    .prepare("SELECT id, kind, interval_hours, last_run_at FROM automation_rules WHERE enabled = 1")
+                    .and_then(|mut s| Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.filter_map(Result::ok).collect()))
+                    .unwrap_or_default();
+                let now = now_ts();
+                for (rid, kind, interval_h, last_run) in due {
+                    if last_run.is_some_and(|lr| now - lr < interval_h.max(1) * 3600) {
+                        continue;
+                    }
+                    let (safe, _, _) = jobs_auto.thermal_check();
+                    if !safe && matches!(kind.as_str(), "integrity_scrub" | "photo_organize") {
+                        let _ = db_auto.lock().execute("UPDATE automation_rules SET last_status='paused_thermal' WHERE id=?", params![rid]);
+                        continue;
+                    }
+                    let status_s = match kind.as_str() {
+                        "backup_snapshot" => {
+                            let bm = bm_auto.clone();
+                            match tokio::task::spawn_blocking(move || bm.create_snapshot(7)).await {
+                                Ok(Ok(_)) => "ok".to_string(),
+                                _ => "error".to_string(),
+                            }
+                        }
+                        "upload_gc" => {
+                            let um = um_auto.clone();
+                            let age = orphan_age;
+                            match tokio::task::spawn_blocking(move || um.gc_expired_sessions(age)).await {
+                                Ok((n, _)) => format!("cleaned_{n}"),
+                                _ => "error".to_string(),
+                            }
+                        }
+                        "low_space_check" => {
+                            let vols = stor_auto.refresh_volumes();
+                            let low: Vec<String> = vols.iter()
+                                .filter(|v| v["online"].as_i64() == Some(1) && v["free_bytes"].as_i64().unwrap_or(0) < 2 * 1024 * 1024 * 1024)
+                                .filter_map(|v| v["id"].as_str().map(String::from))
+                                .collect();
+                            if low.is_empty() { "ok".into() } else { format!("low:{}", low.join(",")) }
+                        }
+                        "photo_organize" => {
+                            let pm = pm_auto.clone();
+                            let _ = tokio::task::spawn_blocking(move || pm.organize_by_date(0, true)).await;
+                            "ok".into()
+                        }
+                        _ => "ok".into(),
+                    };
+                    let _ = db_auto.lock().execute(
+                        "UPDATE automation_rules SET last_run_at=?, last_status=? WHERE id=?",
+                        params![now, status_s, rid],
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         });
     }
@@ -3154,6 +3692,12 @@ async fn main() {
         .parse()
         .expect("Invalid bind address");
 
+    let shared_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let db_shutdown = db.clone();
     let state = AppState {
         cfg: cfg_arc,
         db,
@@ -3170,8 +3714,12 @@ async fn main() {
         apps,
         sync,
         login_limiter: limiter,
+        share_limiter: Arc::new(SlidingRateLimiter::new(10, 60)),
+        totp_limiter: Arc::new(SlidingRateLimiter::new(10, 60)),
         session_cache: TtlCache::new(30, 256),
         overview_cache: TtlCache::new(3, 8),
+        zip_tokens: TtlCache::new(300, 32),
+        http_client: shared_http,
     };
 
     // Compress JSON/HTML/CSS/JS/VTT only; skip binary media & SSE streams for zero latency overhead
@@ -3211,11 +3759,14 @@ async fn main() {
         .route("/api/files/duplicates", get(duplicate_files))
         .route("/api/files/batch", post(files_batch))
         .route("/api/files/download-zip", post(files_download_zip))
+        .route("/api/files/download-zip/:token", get(files_download_zip_token))
         .route("/dav", any(dav_root).layer(DefaultBodyLimit::disable()))
         .route("/dav/", any(dav_root).layer(DefaultBodyLimit::disable()))
         .route("/dav/*path", any(dav_path).layer(DefaultBodyLimit::disable()))
         .route("/api/auth/sessions", get(auth_sessions_list))
         .route("/api/auth/sessions/:prefix", delete(auth_sessions_revoke))
+        .route("/api/auth/app-passwords", get(app_passwords_list).post(app_passwords_create))
+        .route("/api/auth/app-passwords/:id", delete(app_passwords_delete))
         .route("/api/auth/totp/status", get(totp_status))
         .route("/api/auth/totp/setup", post(totp_setup))
         .route("/api/auth/totp/enable", post(totp_enable))
@@ -3226,7 +3777,11 @@ async fn main() {
         .route("/api/admin/backups", get(admin_backups_list).post(admin_backups_create))
         .route("/api/admin/backups/:name/download", get(admin_backups_download))
         .route("/api/admin/backups/:name", delete(admin_backups_delete))
+        .route("/api/automations", get(automations_list).post(automations_create))
+        .route("/api/automations/:id/toggle", post(automations_toggle))
+        .route("/api/automations/:id", delete(automations_delete))
         .route("/api/photos/organize-by-date", post(photos_organize))
+        .route("/api/photos/similar", get(photos_similar))
         .route("/api/media/playlists", get(playlists_list).post(playlists_create))
         .route("/api/media/playlists/:playlist_id", delete(playlists_delete))
         .route("/api/media/playlists/:playlist_id/items", post(playlists_add_item))
@@ -3248,6 +3803,7 @@ async fn main() {
             put(upload_v2_chunk).post(upload_v2_chunk).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/v2/uploads/:upload_id/complete", post(upload_v2_complete))
+        .route("/api/files/:file_id/meta", get(get_file_meta))
         .route("/api/files/:file_id/content", get(download_or_preview))
         .route("/api/files/:file_id/rename-move", post(rename_move))
         .route("/api/files/:file_id/favorite", post(toggle_favorite))
@@ -3323,7 +3879,7 @@ async fn main() {
         .layer(middleware::from_fn(security_headers_mw))
         .with_state(state);
 
-    eprintln!("Alpha Cloud (Rust v6.0) listening on http://{addr}");
+    tracing::info!(%addr, "Alpha Cloud (Rust v7.0) listening");
     let socket = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4().expect("Failed creating IPv4 socket")
     } else {
@@ -3333,5 +3889,30 @@ async fn main() {
     let _ = socket.set_nodelay(true);
     socket.bind(addr).expect("Failed to bind port");
     let listener = socket.listen(1024).expect("Failed to listen");
-    axum::serve(listener, router).await.expect("Server error");
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal(db_shutdown))
+        .await
+        .expect("Server error");
+}
+
+async fn shutdown_signal(db: Database) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("Shutdown signal received — checkpointing SQLite WAL");
+    db.checkpoint_wal();
 }

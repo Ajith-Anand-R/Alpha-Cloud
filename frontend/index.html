@@ -12,7 +12,7 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/static/assets/favicon-64.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/assets/apple-touch-icon.png" />
   <link rel="manifest" href="/static/manifest.json?v=4" />
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
@@ -378,6 +378,20 @@
 
           <div id="mediaHero" class="media-hero hidden"></div>
           <div id="mediaShelves"></div>
+          <div class="card card-flush section-gap">
+            <div class="card-hdr">
+              <div>
+                <h3>Music Playlists</h3>
+                <div class="card-sub">Organize audio tracks with shuffle &amp; repeat</div>
+              </div>
+              <div class="row" style="gap:6px;">
+                <button type="button" class="xs" id="plShuffleBtn" onclick="V6UI.toggleShuffle()">Shuffle</button>
+                <button type="button" class="xs" id="plRepeatBtn" onclick="V6UI.toggleRepeat()">Repeat</button>
+                <button type="button" class="xs primary" onclick="V6UI.createPlaylistPrompt()">+ Playlist</button>
+              </div>
+            </div>
+            <div id="mediaPlaylistsBox" class="list-clean"></div>
+          </div>
           <div id="mediaEmpty" class="card hidden">
             <div class="empty-state">
               <div class="empty-icon"><svg class="ic ic-lg" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><polygon points="10 9 16 12 10 15 10 9"/></svg></div>
@@ -486,6 +500,7 @@
                 <h3>Photos &amp; Videos</h3>
                 <button type="button" class="sm" onclick="openNewAlbumModal()">+ Album</button>
                 <button type="button" class="sm" onclick="V6UI.organizePhotosByDate()">Organize YYYY/MM</button>
+                <button type="button" class="sm" onclick="V6UI.findSimilarPhotos()">Find Similar</button>
                 <button type="button" class="danger sm hidden" id="deleteAlbumBtn" onclick="deleteSelectedAlbum()">Delete Album</button>
               </div>
               <div class="row">
@@ -616,7 +631,7 @@
           <div class="view-header">
             <div>
               <h2 class="view-title">WhatsApp Backup Vault</h2>
-              <p class="view-sub">Zero-knowledge encrypted storage (XChaCha20-Poly1305 + Argon2id)</p>
+              <p class="view-sub">Passphrase-encrypted storage (XChaCha20-Poly1305 + Argon2id · server processes plaintext briefly during ingest/preview)</p>
             </div>
           </div>
 
@@ -1054,16 +1069,23 @@
               <div class="card card-flush">
                 <div class="card-hdr">
                   <div>
-                    <h3>Music Playlists</h3>
-                    <div class="card-sub">Organize audio tracks with shuffle &amp; repeat</div>
+                    <h3>WebDAV App Passwords</h3>
+                    <div class="card-sub">Required when TOTP 2FA is enabled</div>
                   </div>
-                  <div class="row" style="gap:6px;">
-                    <button type="button" class="xs" onclick="V6UI.toggleShuffle()">Shuffle</button>
-                    <button type="button" class="xs" onclick="V6UI.toggleRepeat()">Repeat</button>
-                    <button type="button" class="xs primary" onclick="V6UI.createPlaylistPrompt()">+ Playlist</button>
-                  </div>
+                  <button type="button" class="sm primary" onclick="V6UI.createAppPassword()">+ New</button>
                 </div>
-                <div id="mediaPlaylistsBox" class="list-clean"></div>
+                <div id="appPasswordsList" class="list-clean"></div>
+              </div>
+
+              <div class="card card-flush">
+                <div class="card-hdr">
+                  <div>
+                    <h3>Automation Rules</h3>
+                    <div class="card-sub">Admin only · thermal-aware scheduled maintenance</div>
+                  </div>
+                  <button type="button" class="sm primary" onclick="V6UI.createAutomationRule()">+ Rule</button>
+                </div>
+                <div id="automationsList" class="list-clean"></div>
               </div>
             </div>
           </div>
@@ -1341,8 +1363,9 @@
   <!-- ================= TOASTS ================= -->
   <div id="toastStack" class="toast-stack" role="region" aria-label="Notifications" aria-live="polite"></div>
 
+  <script src="/static/vendor/hls.min.js?v=1"></script>
   <script src="/static/upload_engine.js?v=2"></script>
-  <script src="/static/v6_ui.js?v=1"></script>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/v6_ui.js?v=2"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

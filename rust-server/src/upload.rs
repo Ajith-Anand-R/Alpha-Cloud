@@ -393,6 +393,18 @@ impl UploadManager {
         }
 
         if target_kind != "whatsapp" {
+            // ACL guard: prevent overwriting another user's private/read-only file!
+            let existing_id: Option<String> = self
+                .db
+                .read()
+                .query_row("SELECT id FROM files WHERE virtual_path = ?", params![vpath], |r| r.get(0))
+                .optional()
+                .unwrap_or(None);
+            if let Some(ref eid) = existing_id {
+                if !self.storage.can_access(eid, user_id, is_admin, true) {
+                    return Err(UploadErr::Forbidden("Write permission denied on existing file".into()));
+                }
+            }
             self.storage.ensure_dir(&vdir, "auto").map_err(UploadErr::BadRequest)?;
         }
 
@@ -451,7 +463,12 @@ impl UploadManager {
             }
         }
 
-        let exp = now + self.cfg.upload.session_ttl_hours.max(1) * 3600;
+        let ttl_hours = if target_kind == "whatsapp" {
+            self.cfg.upload.session_ttl_hours.clamp(1, 2)
+        } else {
+            self.cfg.upload.session_ttl_hours.max(1)
+        };
+        let exp = now + ttl_hours * 3600;
         let meta_json = serde_json::to_string(&req.target_meta).unwrap_or_else(|_| "{}".into());
         self.db
             .lock()
@@ -778,6 +795,19 @@ impl UploadManager {
                     let _ = self.db.lock().execute("UPDATE upload_sessions SET state='uploading' WHERE id=?", params![s.id]);
                     return Err(UploadErr::BadRequest(e));
                 }
+            }
+        }
+
+        // Re-verify write ACL before overwriting an existing file on complete
+        let existing_id: Option<String> = self
+            .db
+            .read()
+            .query_row("SELECT id FROM files WHERE virtual_path = ?", params![s.virtual_path], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        if let Some(ref eid) = existing_id {
+            if !self.storage.can_access(eid, user_id, is_admin, true) {
+                return Err(UploadErr::Forbidden("Write permission denied on existing file".into()));
             }
         }
 

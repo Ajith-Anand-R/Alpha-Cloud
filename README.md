@@ -1,29 +1,31 @@
-# Alpha Cloud (v6.0)
+# Alpha Cloud (v7.0)
 
-Self-hosted personal cloud server written in **100% pure Rust** (`axum` + `tokio` + `rusqlite` + `rust-embed`) with a zero-dependency vanilla JS/CSS PWA frontend — engineered to run smoothly on low-RAM Android phones (tested on **Redmi A3x**, `~20 MB` RSS).
+Self-hosted, hardware-aware personal cloud platform written in **100% pure Rust** (`axum` + `tokio` + `hyper` + `rusqlite` WAL/FTS5 + `blake3` + `zstd` + `moka` + `RustCrypto` + `tracing` + `rust-embed`) with a zero-build vanilla JS/CSS PWA frontend and offline `hls.js` — engineered for maximum performance per watt and per MB of RAM on low-end Android phones (**Redmi A3x**, `~25 MiB` RSS, `~5 ms` LAN latency).
 
-## Features
-- **Netflix-style Media**: Movies, series (`S01E01` season/episode grouping + next episode), music mini-player & playlists (shuffle/repeat), HTTP `206` + suffix `Range` seeking, weak `ETag`/`304`, pure-Rust `.srt` → `.vtt` subtitles, manual metadata/poster/subtitle uploads, watch progress + watchlist synced via SSE, optional thermal-gated HLS transcoding (`libx264 ultrafast` fallback when Android MediaCodec outputs 0 frames from Termux), optional TMDB metadata, and optional Cast helper.
-- **Google Drive-style Storage**: Multi-volume pooling (internal `f2fs` + microSD `exfat`), per-user ACLs (`shared`/`private` + `read`/`write` grants), 5-version file history, Trash & recursive delete, instant **FTS5** search across Drive & Media, multi-select batch actions (`move`, `visibility`, `trash`, `restore`, `delete`), ACL-filtered streaming **ZIP** downloads, duplicate detection, and SHA-256 integrity scanning.
-- **Turbo Resumable Upload Engine (v5.1)**: Direct-to-volume staging + **fast-stage `hot` (`internal`) → background move to `archive` (`microSD`)**, parallel out-of-order chunks with lock-free `pwrite` (`write_at`), `1 MiB` coalesced overlapping writer channel, fingerprint auto-resume, HMAC-signed `?bg_token=` for Chrome Android **Background Fetch API**, Screen Wake Lock, IndexedDB persistence + 1-tap Re-select, and startup/hourly orphan GC.
-- **WebDAV Server (`/dav/`)**: Mount Alpha Cloud directly in Windows Explorer, VLC, or Kodi using Basic Auth (`OPTIONS`, `PROPFIND`, `GET`/`HEAD` w/ HTTP `206` seeking, `PUT`, `MKCOL`, `DELETE`, `MOVE`).
-- **Encrypted WhatsApp Backup Vault**: Zero-knowledge streaming **XChaCha20-Poly1305 + Argon2id** (`ACV1`) encrypted storage for chat exports (`.txt`/`.zip`), media bundles, and local DB copies, with in-memory chat viewer and honest Android Scoped Storage / restore warnings (never promises direct push-restore into WhatsApp).
-- **Photos, Live Cam & Security**: EXIF timeline + albums + one-click `YYYY/MM` auto-organization, HomeCam Pro CCTV proxy/sync/recordings, pure-Rust **RFC 6238 TOTP 2FA**, Active Sessions Manager, per-user storage quotas, and automated daily online SQLite **`VACUUM INTO`** backups mirrored to archive storage.
-- **Mobile-First UI**: Dark/light/system themes, collapsible sidebar, bottom navigation, mobile Back button `overlayStack` history manager, and 320–1920px zero-overflow layouts.
+## Core Capabilities
+- **Netflix-Style Media & Music**: Movies, series (`S01E01` grouping + next episode), Music playlists with working shuffle/repeat & mini-player, HTTP `206` + suffix `Range`, weak `ETag`/`304`, pure-Rust `.srt` → `.vtt` subtitles, manual metadata/poster/subtitle uploads, watch progress + watchlist synced via SSE, offline bundled `hls.min.js`, thermal-gated FFmpeg transcoding (`h264_mediacodec` → `libx264 ultrafast` fallback), optional TMDB metadata, and optional Cast helper.
+- **Google Drive-Style NAS**: Multi-volume pooling (internal `f2fs` + 128 GB microSD `exFAT` + USB OTG auto-discovery), per-user ACLs (`shared`/`private` + `read`/`write` grants), **Zstandard-compressed** 5-version file history, Trash & recursive delete, instant **FTS5** search across Drive & Media, multi-select batch actions across Grid/Table/List views, **zero-RAM streaming ZIP** token downloads, duplicate detection, and **BLAKE3**/SHA-256 integrity verification.
+- **Turbo Resumable Upload Engine**: Direct-to-volume staging + **fast-stage `hot` (`internal`) → background move to `archive` (`microSD`)**, parallel out-of-order chunks with lock-free `pwrite`, `1 MiB` coalesced writer channel, fingerprint auto-resume, HMAC-signed `?bg_token=` for Chrome Android **Background Fetch API**, Screen Wake Lock, IndexedDB persistence, quota reservation, and orphan GC.
+- **WebDAV (`/dav/`) + SFTP (`:8022`)**: Mount directly in Windows Explorer, VLC, or Kodi (`OPTIONS`, `PROPFIND`, `GET`/`HEAD` w/ HTTP `206`, `PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY`, `LOCK`/`UNLOCK`), with per-device **App Passwords** when TOTP 2FA is enabled.
+- **Photos & Perceptual Dedup**: EXIF timeline + orientation rotation + GPS extraction + albums + local-timezone `YYYY/MM` auto-organization + pure-Rust **64-bit perceptual dHash** similar-photo detector.
+- **Passphrase-Encrypted WhatsApp Backup Vault**: Streaming **XChaCha20-Poly1305 + Argon2id** (`ACV1`) encrypted storage for chat exports (`.txt`/`.zip`), media bundles, and local DB copies, with in-memory chat viewer and honest Android Scoped Storage / restore warnings (server briefly handles plaintext during ingest/preview; never promises direct push-restore into WhatsApp).
+- **Security & Reliability**: **Argon2id** password hashing (transparent PBKDF2 upgrade), encrypted secrets at rest (`acsec1:` XChaCha20-Poly1305), **RFC 6238 TOTP 2FA** with replay protection, Active Sessions & App Passwords Manager, per-user quotas, **Zstandard + XChaCha20-Poly1305 encrypted** daily online SQLite **`VACUUM INTO`** backups mirrored to archive storage, trusted-proxy rate limiting, **`escJs`/delegated XSS protection**, **Automation Rules**, graceful `SIGTERM` WAL checkpointing, native Rust watchdog, and **GitHub Actions CI**.
+- **CCTV & App Hosting**: HomeCam Pro LAN proxy (encrypted creds, streaming recording sync, continuous live MJPEG) + managed hosted-app supervisor with tail-seeking logs.
 
-## Build & Deploy (Android ARM64 via Termux)
+## Build, Test & Deploy (Android ARM64 via Termux)
 ```powershell
-# Run tests
+# Run tests & syntax checks
 cd rust-server
 cargo test
+cargo clippy --all-targets
 
 # Cross-compile ARM64 release & deploy to Redmi A3x
 powershell -ExecutionPolicy Bypass -File scripts/deploy_to_phone.ps1 -HostIp 192.168.29.30 -Build
 ```
 
 ## Notes & Platform Limitations
-- **Secrets**: `secrets/`, `data/`, `logs/`, `*.db`, and `configs/cloudhub.json` are excluded from Git via `.gitignore`.
-- **HTTPS**: On plain HTTP LAN (`http://<ip>:8090`), browsers disable `crypto.subtle` and Background Fetch API. Run `tailscale serve --bg 8090` or configure a named Cloudflare Tunnel for valid TLS everywhere.
+- **Secrets**: `secrets/`, `data/`, `logs/`, `*.db`, `*.acbk`, and `configs/cloudhub.json` are excluded from Git via `.gitignore`.
+- **HTTPS**: On plain HTTP LAN (`http://<ip>:8090`), browsers disable `crypto.subtle` and Background Fetch API. Use `tailscale serve --bg 8090` or a named Cloudflare Tunnel for valid TLS everywhere.
 - **WhatsApp**: Android 11–16 Scoped Storage restricts direct access to WhatsApp folders; direct push-restore into WhatsApp is not supported.
-- **Hardware Transcoding**: On Redmi A3x (Android 16 Termux), `h264_mediacodec` initializes but emits 0 frames from headless shell; Alpha Cloud detects the empty output and falls back cleanly to `libx264 ultrafast`.
-- **Force-stop-proof multi-GB background uploads**: Web PWAs cannot survive OS force-stop; Alpha Cloud uses IndexedDB + fingerprint resume to skip all already-uploaded chunks on reopen.
+- **Hardware Transcoding**: On Redmi A3x (Android 16 Termux), `h264_mediacodec` may emit 0 frames from headless shell; Alpha Cloud checks output *after* FFmpeg exits and falls back cleanly to `libx264 ultrafast`.
+- **Background Auto-Backup**: Web PWAs cannot survive OS force-stop; for true background Wi-Fi photo sync + native battery/thermal reporting, see the roadmap Kotlin `WorkManager` companion design.

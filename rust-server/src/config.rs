@@ -116,6 +116,10 @@ pub struct ServerConfig {
     pub max_upload_chunk_mb: usize,
     #[serde(default = "default_rate_limit")]
     pub rate_limit_login_per_min: usize,
+    #[serde(default = "default_trusted_proxies")]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default = "default_true")]
+    pub encrypt_backups: bool,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -125,6 +129,8 @@ impl Default for ServerConfig {
             session_ttl_seconds: default_session_ttl(),
             max_upload_chunk_mb: default_max_chunk_mb(),
             rate_limit_login_per_min: default_rate_limit(),
+            trusted_proxies: default_trusted_proxies(),
+            encrypt_backups: true,
         }
     }
 }
@@ -133,6 +139,7 @@ fn default_port() -> u16 { 8090 }
 fn default_session_ttl() -> i64 { 86400 }
 fn default_max_chunk_mb() -> usize { 4 }
 fn default_rate_limit() -> usize { 10 }
+fn default_trusted_proxies() -> Vec<String> { vec!["127.0.0.1".into(), "::1".into()] }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageRootCfg {
@@ -323,7 +330,13 @@ pub fn load_config(config_path: Option<PathBuf>) -> Result<AppConfig, String> {
             let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
         }
     }
-    let session_key = fs::read_to_string(&key_file).unwrap_or_default().trim().to_string();
+    let session_key = fs::read_to_string(&key_file)
+        .map_err(|e| format!("Failed reading session.key {}: {e}", key_file.display()))?
+        .trim()
+        .to_string();
+    if session_key.len() < 32 {
+        return Err(format!("session.key at {} is too short or empty (need >= 32 chars)", key_file.display()));
+    }
 
     cfg.paths = RuntimePaths {
         base: base_dir,

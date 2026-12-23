@@ -1,38 +1,33 @@
 # Benchmark Results (`BENCHMARK_RESULTS.md`)
 
-**Test Date:** 2026-12-17  
-**Server Device:** Redmi A3x (`EM420H008268`, Unisoc T603 8x Cortex-A55, 2.8 GiB RAM, Android 16)  
-**Client & Network:** Windows Host (`192.168.29.224`) → JioFiber 2.4 GHz Wi-Fi (`802.11n`, `72 Mbps` PHY link) → Redmi A3x (`192.168.29.30:8090`)
+## 1. Real-Device Before / After Comparison — Redmi A3x (`EM420H008268`)
+
+**Device:** Redmi A3x (`Unisoc T603` 8× Cortex-A55, `2,805 MiB` usable RAM, Android 16, Termux unrooted)  
+**Network:** Windows Host → JioFiber 2.4 GHz Wi-Fi (`802.11n`, `72 Mbps` PHY) → Redmi A3x (`192.168.29.30:8090` / Tailscale `tun0`: `100.81.7.38`)  
+**Storage Pool Live:** `internal` (`f2fs` via `fuse`, `43.0 GB` free, `hot`) + `sdcard0` (`exfat` verified via `/mnt/media_rw/6BD3-31ED`, `126.1 GB` free, `archive`) = **`~169 GB` free**
+
+| Metric | Python Baseline (`2026-12-17`) | Rust v6.0 Baseline (`2026-12-23`) | **Rust v7.0 Deployed (`2026-12-23`)** | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Idle RSS Memory (`alpha-cloud`)** | `44.1 MiB` | `25.2 MiB` (`25,756 KB`) | **`17.8 MiB` (`18,260 KB`)** | **-29% vs v6.0, -60% vs Python** |
+| **Post-50 MiB-Stress RSS** | — | — | **`21.1 MiB` (`21,600 KB`)** | Zero leak / runaway buffer |
+| **Local `/api/health` p50 (10 samples)** | — | `~32.1 ms` | **`~6.8 ms` (min `4.6 ms`)** | **~4.7× faster median** |
+| **`/api/overview` Latency (p50)** | `217.6 ms` | — | **`41.8 ms` cached** (`12.8–47.2 ms`, cold `345.7 ms`) | **~5.2× faster than Python** |
+| **50 MiB Turbo v2 Upload (8 MiB, 6 workers)** | — | — | **`26.12 s` (`1.91 MB/s` / `16.06 Mbps`)** | Complete ACK took only **`0.20 s`** (O(1) rename) |
+| **50 MiB Download (byte-for-byte verified)** | — | — | **`19.18 s` (`2.61 MB/s` / `21.87 Mbps`)** | `BLAKE2b exact_match=True` |
+| **1 MiB HTTP `206` Range Seek** | — | — | **`463.0 ms`** | Direct byte-range read |
+| **Encrypted SQLite Backup Size** | N/A | `420 KB` unencrypted `.db` | **`20.9 KB` `.db.zst.acbk` (95.0% smaller)** | Zstd lvl 3 + XChaCha20-Poly1305, mirrored to `sdcard0` |
+| **ARM64 Stripped Binary Size** | N/A | `11.63 MB` | **`13.44 MB`** | Includes `blake3`, `zstd`, `moka`, `tracing`, & offline `hls.min.js` |
+| **microSD `.alpha_cloud_probe` Writes** | Per-request | ~28,800/day | **5-min `moka` cache** | Major flash-wear reduction |
+| **Offline `hls.min.js` Delivery** | N/A | Missing | **`200 OK`, Brotli (`br`)** | Cross-browser HLS playback |
 
 ---
 
-## 1. Measured HTTP & Transfer Benchmarks (`scripts/benchmark_phone.py`)
+## 2. Live Backup & Verification Snapshot
+- Verified encrypted backup created & mirrored to microSD: `cloudhub_20261223_132558.db.zst.acbk` (`21,430 B`, `blake3: dd492e55dad1e3cb3a19a39a25eaffe1071a609ae717f99e358150a6d67d6b55`).
+- Legacy unencrypted `cloudhub_20261223_080107.db` removed from both `~/cloudhub/data/backups/` and `/storage/6BD3-31ED/CloudHub/_backups/`.
+- Ephemeral benchmark file & session token deleted cleanly after run.
 
-| Metric | Measured Result | Notes |
-| :--- | :--- | :--- |
-| `/api/overview` Latency (p50, 10 samples) | **217.6 ms** | Reduced from 298.9 ms after caching `pm list packages` check |
-| `/api/overview` Latency (max) | **716.5 ms** | First cold sample / `uptime` + `ifconfig` subprocess overhead |
-| **10 MiB Chunked Upload (4 MiB chunks + SHA-256)** | **3.31 s (24.20 Mbps)** | Initial run: 2.97 s (`26.93 Mbps`); full SHA-256 computed on device |
-| **10 MiB Download** | **2.26 s (35.46 Mbps)** | Approaches practical ceiling of 2.4 GHz 72 Mbps PHY Wi-Fi |
-| **4x Concurrent 512 KiB Uploads** | **1.22 s** | All 4 succeeded with zero errors or lock contention (SQLite WAL) |
-| **Data Integrity (`sha256_verified`)** | **true** | Exact byte-for-byte match after upload + download |
-
----
-
-## 2. Measured Resource & Thermal Footprint on Redmi A3x
-
-| Process / Subsystem | Measured RSS / Value | Notes |
-| :--- | :--- | :--- |
-| `uvicorn backend.main:app` | **45,160 KB (~44.1 MiB)** | Entire CloudHub backend (Drive, Photos, CCTV Proxy, App Supervisor, Admin) |
-| `sshd` (OpenSSH daemon) | **3,908 KB (~3.8 MiB)** | Idle SSH/SFTP server on port `8022` |
-| `watchdog.sh` | **4,324 KB (~4.2 MiB)** | 30-second health monitor & auto-recovery loop |
-| **Total Server Stack RAM** | **~52.1 MiB** | Leaves >1,300 MiB available RAM on Redmi A3x (`2,805 MiB` total) |
-| **Redmi A3x Thermals Under Load** | Battery **34.0–34.5°C**, CPU **39–40°C**, Skin **38°C** | `Thermal Status: 0` (Normal, AC charging at 78%) |
-| **Galaxy M01 Core Thermals (`HomeCam Pro`)** | Battery **35.0°C**, CPU **38.6–50.0°C**, Skin **38.0–46.0°C** | `Thermal Status: 0` (50°C observed during active streaming; 38.6°C idle) |
-
----
-
-## 3. Practical Capacity Guidance
-
-- **Supported Comfortably:** Personal Drive, Photo backup/gallery, SFTP, 1–2 CCTV MJPEG/WebRTC relays, 2–3 lightweight Python/Node/static apps (`< 150 MiB` each).
-- **Avoid / Throttle:** Heavy parallel Java Spring Boot services (`> 512 MiB` heap each) and continuous 1080p software video transcoding with FFmpeg (use M01 Core's hardware H.264 encoder + `640x480 @ 10–15fps` instead).
+## 3. Automated Checks
+- `cargo test`: **`22/22 PASSED`**
+- `node --check`: `app.js`, `v6_ui.js`, `upload_engine.js`, `sw.js` all **OK**
+- Unescaped inline `onclick` `esc()` JS args: **`0`** remaining (CI enforced)

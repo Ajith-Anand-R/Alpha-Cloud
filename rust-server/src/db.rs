@@ -18,6 +18,8 @@ PRAGMA foreign_keys=ON;
 PRAGMA cache_size=-8000;
 PRAGMA temp_store=MEMORY;
 PRAGMA mmap_size=67108864;
+PRAGMA journal_size_limit=33554432;
+PRAGMA wal_autocheckpoint=1000;
 
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -406,11 +408,36 @@ CREATE TABLE IF NOT EXISTS playlist_items (
     added_at INTEGER NOT NULL,
     PRIMARY KEY (playlist_id, media_id)
 );
+
+-- v7: Per-device WebDAV App Passwords (allows WebDAV alongside TOTP 2FA)
+CREATE TABLE IF NOT EXISTS app_passwords (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'webdav',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_app_passwords_user ON app_passwords(user_id);
+
+-- v7: Lightweight automation rules (scrub, backup, low-space check)
+CREATE TABLE IF NOT EXISTS automation_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('integrity_scrub', 'backup_snapshot', 'low_space_check', 'upload_gc', 'photo_organize')),
+    interval_hours INTEGER NOT NULL DEFAULT 24,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at INTEGER,
+    last_status TEXT,
+    created_at INTEGER NOT NULL
+);
 "#;
 
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    read_conn: Arc<Mutex<Connection>>,
 }
 
 impl Database {
@@ -422,9 +449,27 @@ impl Database {
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| format!("Schema init error: {e}"))?;
         run_migrations(&conn);
+        let read_conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap_or_else(|_| Connection::open(db_path).expect("fallback reader"));
+        let _ = read_conn.busy_timeout(std::time::Duration::from_secs(5));
+        let _ = read_conn.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-4000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=67108864;");
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conn: Arc::new(Mutex::new(read_conn)),
         })
+    }
+
+    /// Separate read-only SQLite connection so reads don't block behind heavy write transactions.
+    pub fn read(&self) -> MutexGuard<'_, Connection> {
+        self.read_conn.lock()
+    }
+
+    /// Checkpoint WAL cleanly on graceful shutdown.
+    pub fn checkpoint_wal(&self) {
+        let _ = self.conn.lock().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
@@ -527,11 +572,24 @@ fn run_migrations(conn: &Connection) {
         ("quota_bytes", "ALTER TABLE users ADD COLUMN quota_bytes INTEGER NOT NULL DEFAULT 0"),
         ("totp_secret", "ALTER TABLE users ADD COLUMN totp_secret TEXT"),
         ("totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0"),
+        ("last_totp_step", "ALTER TABLE users ADD COLUMN last_totp_step INTEGER"),
     ] {
         if !has_column(conn, "users", col) {
             let _ = conn.execute(ddl, []);
         }
     }
+    // v7: BLAKE3 integrity hash, Zstandard version flag, perceptual photo hash
+    if !has_column(conn, "files", "blake3") {
+        let _ = conn.execute("ALTER TABLE files ADD COLUMN blake3 TEXT", []);
+    }
+    if !has_column(conn, "file_versions", "compressed") {
+        let _ = conn.execute("ALTER TABLE file_versions ADD COLUMN compressed INTEGER NOT NULL DEFAULT 0", []);
+    }
+    if !has_column(conn, "photos", "phash") {
+        let _ = conn.execute("ALTER TABLE photos ADD COLUMN phash TEXT", []);
+    }
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_files_blake3 ON files(blake3)", []);
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_phash ON photos(phash)", []);
     let _ = conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_upload_sessions_fp ON upload_sessions(user_id, fingerprint, state)",
         [],

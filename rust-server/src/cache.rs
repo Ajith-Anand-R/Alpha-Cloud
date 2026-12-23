@@ -1,69 +1,48 @@
-use parking_lot::RwLock;
-use std::collections::HashMap;
+use moka::sync::Cache;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+/// Bounded concurrent TTL cache backed by `moka` (lock-free reads, automatic expiration & LRU/TinyLFU eviction).
 #[derive(Clone)]
-struct CacheEntry<V> {
-    val: V,
-    expires_at: Instant,
+pub struct TtlCache<K, V>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    inner: Arc<Cache<K, V>>,
 }
 
-/// Lightweight bounded TTL cache with zero extra dependencies.
-#[derive(Clone)]
-pub struct TtlCache<K, V> {
-    inner: Arc<RwLock<HashMap<K, CacheEntry<V>>>>,
-    ttl: Duration,
-    max_entries: usize,
-}
-
-impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
+impl<K, V> TtlCache<K, V>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
     pub fn new(ttl_secs: u64, max_entries: usize) -> Self {
+        let cap = max_entries.max(8) as u64;
+        let cache = Cache::builder()
+            .max_capacity(cap)
+            .time_to_live(Duration::from_secs(ttl_secs.max(1)))
+            .build();
         Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
-            ttl: Duration::from_secs(ttl_secs),
-            max_entries: max_entries.max(8),
+            inner: Arc::new(cache),
         }
     }
 
     pub fn get(&self, key: &K) -> Option<V> {
-        let now = Instant::now();
-        let guard = self.inner.read();
-        let entry = guard.get(key)?;
-        if now <= entry.expires_at {
-            Some(entry.val.clone())
-        } else {
-            None
-        }
+        self.inner.get(key)
     }
 
     pub fn insert(&self, key: K, val: V) {
-        let now = Instant::now();
-        let mut guard = self.inner.write();
-        if guard.len() >= self.max_entries {
-            guard.retain(|_, v| now <= v.expires_at);
-            if guard.len() >= self.max_entries {
-                if let Some(first_k) = guard.keys().next().cloned() {
-                    guard.remove(&first_k);
-                }
-            }
-        }
-        guard.insert(
-            key,
-            CacheEntry {
-                val,
-                expires_at: now + self.ttl,
-            },
-        );
+        self.inner.insert(key, val);
     }
 
     pub fn remove(&self, key: &K) {
-        self.inner.write().remove(key);
+        self.inner.invalidate(key);
     }
 
     pub fn clear(&self) {
-        self.inner.write().clear();
+        self.inner.invalidate_all();
     }
 }
 
@@ -129,7 +108,7 @@ mod tests {
 
     #[test]
     fn ttl_cache_stores_and_evicts() {
-        let c = TtlCache::new(60, 2);
+        let c = TtlCache::new(60, 8);
         c.insert("a", 1);
         c.insert("b", 2);
         assert_eq!(c.get(&"a"), Some(1));
@@ -137,5 +116,7 @@ mod tests {
         assert_eq!(c.get(&"c"), Some(3));
         c.remove(&"b");
         assert_eq!(c.get(&"b"), None);
+        c.clear();
+        assert_eq!(c.get(&"a"), None);
     }
 }

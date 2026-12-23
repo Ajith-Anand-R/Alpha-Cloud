@@ -1,112 +1,74 @@
-# System Architecture (`ARCHITECTURE.md`)
+# System Architecture (`ARCHITECTURE.md` — v7.0 Pure Rust)
 
-**Target Platform:** Redmi A3x (`EM420H008268`, Android 16, `arm64-v8a`, 2.8 GiB RAM) + Samsung Galaxy M01 Core (`RZ8R10FJKQX`, Android 10 Go, `armv7l`, 890 MiB RAM)  
-**Design Goal:** Zero-cost, unrooted, 24/7 reliable personal cloud & home server accessible worldwide behind JioFiber CGNAT without leaving the Windows laptop powered on.
+**Target Platform:** Redmi A3x (`EM420H008268`, Android 16, `arm64-v8a`, Unisoc T603 8× Cortex-A55, `2.74 GiB` usable RAM) + Samsung Galaxy M01 Core (`RZ8R10FJKQX`, Android 10 Go, `armv7l`, `890 MiB` RAM)  
+**Design Goal:** Zero-cost, unrooted, 24/7 reliable personal cloud & home server — maximum performance per watt, per MB of RAM, and per CPU cycle.
 
 ---
 
 ## 1. High-Level Topology
 
 ```
- [Remote Client: Phone / Laptop on 4G/5G or External Wi-Fi]
-                        │
-        Encrypted WireGuard Mesh (Tailscale)
-        (JioFiber CGNAT traversal + DERP fallback)
-                        │
-                        ▼
- ┌──────────────────────────────────────────────────────────────┐
- │ PRIMARY SERVER: Redmi A3x (192.168.29.30 / Tailscale 100.x)  │
- │ Android 16 (Unrooted, SELinux Enforcing)                     │
- │                                                              │
- │  • Tailscale Android App (VpnService tun0)                   │
- │  • Termux + Termux:Boot (Persistent Linux Userland + Boot)   │
- │    ├─ OpenSSH Server (:8022, Ed25519 keys only, SFTP)        │
- │    ├─ CloudHub Backend (Python FastAPI/Uvicorn :8090)        │
- │    │   ├─ Auth & Security Middleware (PBKDF2/Argon2, CSRF,   │
- │    │   │   HMAC Sessions, Rate Limiter, Path Jail)           │
- │    │   ├─ Unified Storage Engine (SQLite WAL index)          │
- │    │   ├─ Personal Drive & Photo Timeline (Pillow + FFmpeg)  │
- │    │   ├─ App Hosting Supervisor & Reverse Proxy             │
- │    │   └─ CCTV Proxy & Recording Archiver                    │
- │    └─ Watchdog / Health Monitor / Log Rotation (cron/loop)   │
- │                                                              │
- │  Storage Roots:                                              │
- │   • /storage/emulated/0/CloudHub (Internal f2fs, 42 GB free) │
- │   • /storage/0CCF-6C4F/CloudHub  (microSD vfat, 5.3 GB free) │
- │   • /storage/<USB_UUID>/CloudHub (Auto-detected USB OTG)     │
- └───────────────────────────────┬──────────────────────────────┘
-                                 │ Private LAN (192.168.29.0/24)
-                                 ▼
- ┌──────────────────────────────────────────────────────────────┐
- │ CCTV CAMERA NODE: Samsung Galaxy M01 Core (192.168.29.121)   │
- │ Android 10 Go Edition (890 MiB RAM, MT6739)                  │
- │                                                              │
- │  • HomeCam Pro (com.homecam.lite, Foreground Service)        │
- │    ├─ HTTP/WebRTC/MJPEG Console (:8080, Auth protected)      │
- │    ├─ RTSP H.264 Stream (:8554, Hardware OMX.MTK encoder)    │
- │    └─ Motion Detection & Event Snapshots                     │
- └──────────────────────────────────────────────────────────────┘
+ [Clients: Phone / Tablet / Laptop / Smart TV / Explorer / VLC / Kodi]
+                              │
+       LAN (WPA2-PSK)  /  Tailscale WireGuard Mesh (+ tailscale serve HTTPS)
+                       /  Optional Named Cloudflare Tunnel
+                              ▼
+ ┌─────────────────────────────────────────────────────────────────┐
+ │ PRIMARY SERVER: Redmi A3x (Termux, Android 16, Unrooted)        │
+ │                                                                 │
+ │  • OpenSSH Server (:8022, Ed25519 key-only, SFTP)               │
+ │  • alpha-cloud (100% Pure Rust Single Binary, ~25 MiB RSS)      │
+ │    ├─ Axum + Tokio + Hyper + Tower (HTTP/1.1, Compression, SSE) │
+ │    ├─ Embedded PWA (rust-embed, Vanilla JS, offline hls.min.js) │
+ │    ├─ Security: Argon2id, XChaCha20-Poly1305, TOTP 2FA (replay  │
+ │    │   safe), App Passwords, CSRF, ACLs, Trusted-Proxy RateLim  │
+ │    ├─ SQLite WAL + Separate Read Pool + FTS5 Search             │
+ │    ├─ Moka Concurrent Bounded TTL Caches (no SD probe wear!)    │
+ │    ├─ BLAKE3 Integrity + Zstandard Version & Backup Compression │
+ │    ├─ Turbo Upload Engine (pwrite, fast-stage hot→archive)      │
+ │    ├─ WebDAV (/dav/, Basic / App Passwords, Range, COPY, LOCK)  │
+ │    ├─ Media Engine (Direct Play, Range, SRT→VTT, HLS + hls.js)  │
+ │    ├─ Photos (EXIF Orient/GPS, Local YYYY/MM, 64-bit dHash)     │
+ │    ├─ Encrypted WhatsApp Vault (ACV1 XChaCha20-Poly1305)        │
+ │    ├─ CCTV Proxy (encrypted creds, streaming recording sync)    │
+ │    ├─ Hosted App Supervisor + Streaming Reverse Proxy           │
+ │    └─ Graceful SIGTERM WAL Checkpoint + Automation Rules        │
+ │  • Native Rust Watchdog (`alpha-cloud watchdog`) + Termux:Boot  │
+ │                                                                 │
+ │  Pooled Storage Roots (application-level logical aggregation):  │
+ │   • /storage/emulated/0/CloudHub (Internal f2fs, 50 GB / 40G free)
+ │   • /storage/6BD3-31ED/CloudHub  (microSD exFAT, 119 GB / 117G free)
+ │   • /storage/<USB_UUID>/CloudHub (Auto-discovered USB OTG)      │
+ └──────────────────────────────┬──────────────────────────────────┘
+                                │ Private LAN (192.168.29.0/24)
+                                ▼
+ ┌─────────────────────────────────────────────────────────────────┐
+ │ CCTV NODE: Samsung Galaxy M01 Core (HomeCam Pro, LAN only)      │
+ │  • HTTP/MJPEG Console (:8080, Auth) & RTSP H.264 (:8554)        │
+ └─────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 2. Technology Evaluation & Selection Matrix
+## 2. Technology Stack (Verified Active)
 
-| Candidate | Decision | Rationale Based on Device Audit |
+| Layer | Technology | Rationale |
 | :--- | :--- | :--- |
-| **Termux (`v0.118.3` GitHub)** | **SELECTED** | Provides native `arm64-v8a` Linux packages (`python`, `openssh`, `sqlite`, `ffmpeg`, `nodejs`) directly in Android app sandbox with ~50 MB base overhead and no root required. |
-| **Termux:Boot (`v0.8.1` GitHub)** | **SELECTED** | Triggers `~/.termux/boot/` startup scripts automatically after device power-loss/reboot. Must match Termux's GitHub signing key. |
-| **Native Android Foreground Services** | **SELECTED** | Provided natively by Termux (`termux-wake-lock` + persistent notification), Tailscale (`VpnService`), and HomeCam Pro (`FOREGROUND_SERVICE_CAMERA`) to prevent Android 16 / Go LMK kills. |
-| **OpenSSH (`sshd` + `sftp`)** | **SELECTED** | Lightweight (~5 MB RAM), industry-standard encrypted shell & SFTP on port `8022` (non-root), configured for key-only auth (`PasswordAuthentication no`). |
-| **Tailscale (Android App)** | **SELECTED** | Official `VpnService` app creates a real system `tun` interface without root. Solves JioFiber IPv4 CGNAT (`49.37.214.164`) via WireGuard NAT traversal + DERP relay fallback, allowing direct access to `:8090` and `:8022` without router port forwarding. |
-| **Raw WireGuard** | **REJECTED** | Cannot accept unsolicited inbound connections behind JioFiber IPv4 CGNAT without renting a public VPS relay server (violates zero-cost / no-cloud-hosting goal). |
-| **Python 3 (FastAPI / Starlette + Uvicorn)** | **SELECTED** | Installed natively in Termux; async I/O handles streaming uploads/downloads, WebSockets, reverse-proxying, and CCTV relaying in ~70–110 MB RAM. Rapid development and easy maintenance. |
-| **SQLite (WAL mode)** | **SELECTED** | Zero-daemon embedded ACID database; ideal for file metadata, EXIF/photo index, users, audit logs, app registry, and CCTV events on 2.8 GiB RAM. |
-| **FFmpeg** | **SELECTED** | Available in Termux (`arm64-v8a`); used strictly on-demand for video thumbnail extraction and lightweight remuxing/metadata probing—avoiding continuous CPU transcoding. |
-| **Progressive Web App (PWA)** | **SELECTED** | Single responsive web dashboard (`frontend/`) installable on Android, iOS, and desktop with dark/light themes, mobile-first layout, and zero Play Store friction. |
-| **File Browser / Nextcloud** | **REJECTED** | Nextcloud (PHP+DB+Redis) exceeds the 2.8 GiB RAM + 2.4 GHz Wi-Fi budget. Standalone FileBrowser lacks unified photo timelines, CCTV proxying, app hosting, and multi-volume storage aggregation. |
-| **Syncthing** | **DEFERRED** | Consumes 150–250 MB RAM continuously indexing files; replaced by direct HTTP incremental mobile photo sync + SFTP/WebDAV access to preserve RAM headroom. |
-| **WebDAV** | **OPTIONAL / BUILT-IN** | Implemented as a lightweight authenticated route or optional helper only if native OS drive mapping is needed; primary file access uses the Web Drive + SFTP. |
-| **Go Server** | **NOT USED FOR CORE** | Go is not installed on the Windows host (`go: MISSING`), whereas Python 3.15 (host) + Termux Python 3.12+ (phone) are native and allow immediate testing. |
-| **Android SAF** | **FALLBACK ONLY** | Granting Termux `MANAGE_EXTERNAL_STORAGE` (All Files Access) provides direct POSIX filesystem speed across internal storage, microSD, and USB OTG without SAF URI overhead. |
-| **Docker / K8s / VMs** | **REJECTED** | Unrooted Android 16 kernel (`Enforcing` SELinux, no cgroups/namespaces access for `shell`/apps) cannot run native Docker, and QEMU/VM overhead is impractical on 2.8 GiB RAM / Unisoc T603. |
+| **Core Backend** | Rust + Axum 0.7 + Tokio 1 + Hyper | Single ~12 MB ARM64 binary, `~25 MiB` RSS, zero GC pauses, `+sha2,+aes` ARMv8 crypto |
+| **Database & Search** | SQLite (`rusqlite 0.32` bundled) + WAL + FTS5 | Separate read-only connection prevents reads stalling behind writes; zero daemon RAM |
+| **In-Memory Caching** | `moka::sync::Cache` | Bounded concurrent TTL cache; eliminated ~28,800 SD card probe writes/day |
+| **Integrity Hashing** | `blake3` (primary) + `sha2` (compat) | 5–10× faster than SHA-256 on Cortex-A55 |
+| **Crypto & Auth** | `argon2` (Argon2id) + `chacha20poly1305` (XChaCha20-Poly1305) | Transparent PBKDF2→Argon2id upgrade; secrets & DB backups encrypted at rest |
+| **Compression** | `zstd` (level 3) | Compresses text/code/log file versions and SQLite DB snapshots (~75% smaller) |
+| **Media Streaming** | HTTP `206` Range + Direct Play + FFmpeg 9.1 + offline `hls.min.js` | Direct play prioritized; thermal-gated single-concurrency FFmpeg fallback |
+| **Photo Dedup** | Pure-Rust 64-bit perceptual dHash | Detects resized/recompressed duplicates in <1 ms with zero AI model RAM |
+| **Remote Access** | Tailscale WireGuard (+ `tailscale serve` HTTPS) / optional `cloudflared` | Zero router port-forwarding behind JioFiber CGNAT |
+| **Observability** | `tracing` + `tracing-subscriber` + native `libc::getifaddrs` | Zero subprocess `ifconfig` overhead; 30s cached battery telemetry |
+| **Frontend** | Zero-build Vanilla JS/CSS PWA + `hls.min.js` | Embedded in binary via `rust-embed`; `escJs()` + delegated `data-v6` XSS-safe handlers |
 
 ---
 
-## 3. Storage Architecture & Logical Aggregation
-
-Android does **not** support kernel-level RAID, LVM, or UnionFS across unrooted FUSE/vfat mounts. Instead, CloudHub implements **application-level logical storage aggregation**:
-
-1. **Volume Discovery Engine:** Scans mounted storage paths (`/storage/emulated/0`, `/storage/0CCF-6C4F`, and dynamic `/storage/[A-F0-9-]+` USB OTG / SD UUIDs) via `os.statvfs()` and checks writability + filesystem limits (e.g., `vfat` `< 4 GiB` file cap).
-2. **Unified Namespace:** Presents a single virtual `/CloudHub` directory tree in the UI and API while tracking each file's physical `volume_id` and `rel_path` in SQLite.
-3. **Intelligent Placement Policy:**
-   - **Small/Hot Files & Thumbnails/DB:** Prefer `internal` (`f2fs`, fast, supports >4 GB files).
-   - **Large Media / Archives / Backups:** Automatically select the connected volume with the largest free space that satisfies file-size constraints (`vfat` 4 GiB check) and threshold guardrails (`min_free_mb`).
-4. **Resilience & Replication:**
-   - Detects disconnected SD/USB volumes gracefully (marks files `offline` instead of deleting metadata).
-   - Optional **critical-folder replication** copies tagged files across two distinct physical volumes (e.g., `internal` ↔ `sdcard0` or `usb0`) with SHA-256 verification.
-5. **Distributed Storage Expansion (Future):** Ready for secondary nodes (e.g., Old Redmi phone over SFTP/Tailscale) registered as remote storage backends when connected.
-
----
-
-## 4. CCTV Integration Architecture
-
-Rather than replacing the already-working `HomeCam Pro` (`com.homecam.lite`) on the 890 MiB RAM Samsung Galaxy M01 Core:
-- **M01 Core remains a dedicated, ultra-lean CCTV appliance** on the private home Wi-Fi (`192.168.29.121:8080` / `:8554`), using MediaTek hardware H.264 (`OMX.MTK.VIDEO.ENCODER.AVC`) at `640x480 @ 10–15fps` to stay thermally safe (`~50°C` CPU).
-- **Redmi A3x acts as the secure CCTV Gateway & Archiver:**
-  - Authenticates to M01 Core locally over LAN using stored encrypted credentials.
-  - Proxies live MJPEG / snapshots / status / PTZ-controls / events into the unified CloudHub Dashboard (accessible remotely via Tailscale without exposing M01 Core).
-  - Periodically pulls new motion-triggered recordings and snapshots from M01 Core onto Redmi A3x storage, freeing M01 Core's limited `7.2 GB` internal flash.
-  - Enforces **user-approved retention policies** (no auto-deletion occurs until explicitly enabled).
-
----
-
-## 5. Security & Reliability Boundaries
-
-- **Zero Public Port Exposure:** Router port forwarding is disabled. Remote access uses Tailscale WireGuard encryption + device identity.
-- **Defense in Depth:** Even inside Tailscale/LAN, CloudHub enforces authenticated sessions (PBKDF2-HMAC-SHA256 password hashing + HMAC-SHA256 HTTP-only/Bearer tokens, login rate-limiting, CSRF protection, strict path-canonicalization jail against traversal, and redacted logs).
-- **24/7 Survivability:**
-  - Battery optimization whitelist (`deviceidle`) for Termux, Termux:Boot, Tailscale, and HomeCam.
-  - `termux-wake-lock` + Termux foreground notification.
-  - `Termux:Boot` auto-starts `sshd`, `cloudhub`, and `watchdog` on boot.
-  - Thermal monitoring (`dumpsys thermalservice` / battery temp) alerts and throttles background jobs (thumbnailing/hashing) if battery > `42°C` or thermal status elevates.
+## 3. Future Extensions (Not Yet Implemented / Hardware-Dependent)
+- **Tiny Kotlin Android Companion APK (`WorkManager` + SAF):** Reliable background Wi-Fi photo backup surviving OS force-stop, native battery/thermal telemetry without `Termux:API`, and consented SAF access for WhatsApp folder backups.
+- **Optional Laptop-Offloaded AI Indexing:** Run OCR / CLIP embeddings on Windows host over LAN and push compact vectors into SQLite, keeping Redmi A3x thermals & RAM pristine.
+- **True Client-Side E2EE WhatsApp Vault:** Optional mode over HTTPS (`tailscale serve`) where encryption keys never leave the browser.
