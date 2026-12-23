@@ -28,6 +28,7 @@ let needsSetup = false;
 let currentTab = 'overview';
 let currentPath = '/';
 let currentDriveMode = 'browse'; // 'browse' | 'recent' | 'favorites' | 'trash' | 'search'
+let driveSortMode = 'name_asc';
 let currentDriveItems = [];
 let currentPhotoItems = [];
 let currentAlbums = [];
@@ -35,6 +36,9 @@ let currentSelectedAlbum = '';
 let cameraBackupSources = [];
 let currentCamId = '';
 let lastCamStatus = null;
+let lastCamEventsCache = [];
+let camEventFilter = 'all';
+let musicQueue = [];
 let cctvTimer = null;
 let cctvPc = null;
 let cctvRtcSessionId = null;
@@ -308,13 +312,27 @@ function updateOfflineBanner() {
 // TOASTS & ACCESSIBLE MODALS / SHEETS
 // ============================================================================
 
-function toast(message, kind = 'ok', duration = 3000) {
+function toast(message, kind = 'ok', duration = 3000, action = null) {
   const stack = document.getElementById('toastStack');
   if (!stack) return;
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   const ic = kind === 'danger' ? 'alert' : kind === 'sync' ? 'sync' : kind === 'warn' ? 'shield' : 'check';
-  el.innerHTML = `${iconSvg(ic, 'ic ic-sm')}<span>${esc(message)}</span>`;
+  const msgSpan = document.createElement('span');
+  msgSpan.textContent = String(message ?? '');
+  el.innerHTML = iconSvg(ic, 'ic ic-sm');
+  el.appendChild(msgSpan);
+  if (action && action.label && typeof action.onClick === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action';
+    btn.textContent = action.label;
+    btn.onclick = () => {
+      el.remove();
+      action.onClick();
+    };
+    el.appendChild(btn);
+  }
   stack.appendChild(el);
   setTimeout(() => {
     el.style.opacity = '0';
@@ -602,7 +620,7 @@ function applyTheme(mode) {
     : (mode === 'light' ? 'light' : 'dark');
   document.documentElement.setAttribute('data-theme', resolved);
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#090d14' : '#f5f7fa');
+  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#070a10' : '#f4f6fa');
   localStorage.setItem(STORAGE_KEYS.theme, mode);
   const lbl = mode.charAt(0).toUpperCase() + mode.slice(1);
 
@@ -1096,8 +1114,10 @@ async function enterDashboard(user) {
   if (lastOverviewData) {
     renderOverview(lastOverviewData);
   } else {
-    document.getElementById('ovDevicesList').innerHTML = skeletonRowsHtml(3, true);
-    document.getElementById('ovSyncFeed').innerHTML = skeletonRowsHtml(3, true);
+    const devSkel = document.getElementById('ovDevicesList');
+    const feedSkel = document.getElementById('ovSyncFeed');
+    if (devSkel) devSkel.innerHTML = skeletonRowsHtml(3, true);
+    if (feedSkel) feedSkel.innerHTML = skeletonRowsHtml(3, true);
   }
 
   try {
@@ -1175,34 +1195,43 @@ function closeSidebar() {
 }
 
 const TAB_TITLES = {
-  overview: 'Overview',
-  media: 'Media',
-  files: 'Drive',
+  overview: 'Library',
+  files: 'Files',
   photos: 'Photos',
-  cctv: 'Live Cam',
-  whatsapp: 'WhatsApp Vault',
+  media: 'Movies & Series',
+  music: 'Music',
+  cctv: 'Camera',
+  devices: 'Devices',
+  admin: 'System Health',
   storage: 'Storage',
   apps: 'Apps & Logs',
-  devices: 'Devices',
+  whatsapp: 'Vault',
   security: 'Security',
   settings: 'Settings',
+  more: 'More',
 };
 
+const MORE_CHILD_TABS = new Set(['more', 'music', 'cctv', 'devices', 'admin', 'storage', 'apps', 'whatsapp', 'security', 'settings']);
+
 function switchTab(tab, opts = {}) {
-  // Backwards compatibility for old 'admin' links
-  if (tab === 'admin') tab = 'security';
   const prevTab = currentTab;
   if (prevTab === 'cctv' && tab !== 'cctv') {
     stopLiveCctv(false);
     clearInterval(cctvTimer);
   }
   currentTab = tab;
+  hideFileContextMenu();
   document.querySelectorAll('.tab-panel').forEach((el) => el.classList.add('hidden'));
   const panel = document.getElementById(`tab-${tab}`);
   if (panel) panel.classList.remove('hidden');
 
-  document.querySelectorAll('.nav-btn, .bnav-btn').forEach((b) => {
+  document.querySelectorAll('.nav-btn').forEach((b) => {
     const active = b.dataset.tab === tab;
+    b.classList.toggle('active', active);
+    if (b.dataset.tab) b.setAttribute('aria-current', active ? 'page' : 'false');
+  });
+  document.querySelectorAll('.bnav-btn').forEach((b) => {
+    const active = b.dataset.tab === 'more' ? MORE_CHILD_TABS.has(tab) : b.dataset.tab === tab;
     b.classList.toggle('active', active);
     if (b.dataset.tab) b.setAttribute('aria-current', active ? 'page' : 'false');
   });
@@ -1221,12 +1250,14 @@ function switchTab(tab, opts = {}) {
     }).catch(() => {});
   }
 
-  if (tab === 'overview') { loadOverview(); loadDevices(); }
-  else if (tab === 'media') { loadMediaHome(); if (window.V6UI && window.V6UI.loadPlaylists) window.V6UI.loadPlaylists(); }
+  if (tab === 'overview') { loadOverview(); loadDevices(); loadOverviewContent(); }
+  else if (tab === 'media') { loadMediaHome(); }
+  else if (tab === 'music') { loadMediaHome().then(() => renderMusicPage()); if (window.V6UI && window.V6UI.loadPlaylists) window.V6UI.loadPlaylists(); }
   else if (tab === 'files') { loadVolumeSelect(); refreshCurrentDriveView({ fromHistory: true }); }
   else if (tab === 'photos') { loadAlbums(); loadPhotos(); }
   else if (tab === 'cctv') loadCameras();
   else if (tab === 'whatsapp') { loadWhatsappVault(); }
+  else if (tab === 'admin') { loadOverview(); loadDevices(); loadJobsPanel(); }
   else if (tab === 'storage') loadStorage();
   else if (tab === 'apps') loadApps();
   else if (tab === 'devices') { loadDevices(); renderSyncFeed(); }
@@ -1291,6 +1322,10 @@ function renderDevices() {
   if (ovSyncMeta) ovSyncMeta.textContent = `${totalCnt} registered · seq #${syncSeq}`;
   if (ovDevBar) ovDevBar.style.width = totalCnt ? `${Math.round((onlineCnt / totalCnt) * 100)}%` : '0%';
   if (ovDevDot) ovDevDot.className = `status-dot ${onlineCnt > 0 ? 'online' : 'offline'}`;
+  const ovSumDev = document.getElementById('ovSummaryDevices');
+  const ovSumDevSub = document.getElementById('ovSummaryDevicesSub');
+  if (ovSumDev) ovSumDev.textContent = `${onlineCnt} online`;
+  if (ovSumDevSub) ovSumDevSub.textContent = `${totalCnt} registered · synced`;
 
   const devOnlineKpi = document.getElementById('devOnlineKpi');
   const devTotalKpi = document.getElementById('devTotalKpi');
@@ -1443,16 +1478,32 @@ function renderOverview(d) {
   const net = t.network || {};
 
   document.getElementById('heroMeta').textContent =
-    `${t.hostname || 'Alpha Cloud'} · Up ${fmtUptime(t.uptime_seconds)}${t.arch ? ` · ${t.arch}` : ''}`;
+    `Synced across your devices · ${s.file_count || 0} files · ${s.photo_count || 0} photos`;
+  const adminMeta = document.getElementById('adminHostMeta');
+  if (adminMeta) {
+    adminMeta.textContent = `${t.hostname || 'Alpha Cloud'} · Up ${fmtUptime(t.uptime_seconds)}${t.arch ? ` · ${t.arch}` : ''}`;
+  }
 
-  // Storage KPI
+  // Storage KPI (Admin) + Summary Strip (Overview)
   const storPct = s.total_bytes ? Math.round((s.used_bytes / s.total_bytes) * 100) : 0;
   document.getElementById('ovStorage').textContent = `${fmtBytes(s.free_bytes)}`;
   document.getElementById('ovStorPct').textContent = `${storPct}% used`;
   document.getElementById('ovCounts').textContent = `${fmtBytes(s.used_bytes)} of ${fmtBytes(s.total_bytes)} · ${s.file_count || 0} files`;
   setBar('ovStorBarWrap', 'ovStorBar', storPct, { warn: 75, danger: 90 });
 
-  // Memory & CPU KPI (clear separation instead of ambiguous "100% / 51%")
+  const sumStor = document.getElementById('ovSummaryStor');
+  const sumStorSub = document.getElementById('ovSummaryStorSub');
+  const sumPhotos = document.getElementById('ovSummaryPhotos');
+  const sumMedia = document.getElementById('ovSummaryMedia');
+  const sumMediaSub = document.getElementById('ovSummaryMediaSub');
+  if (sumStor) sumStor.textContent = `${fmtBytes(s.free_bytes)} free`;
+  if (sumStorSub) sumStorSub.textContent = `${fmtBytes(s.used_bytes)} / ${fmtBytes(s.total_bytes)}`;
+  setBar('ovSummaryStorBarWrap', 'ovSummaryStorBar', storPct, { warn: 75, danger: 90 });
+  if (sumPhotos) sumPhotos.textContent = String(s.photo_count || 0);
+  if (sumMedia) sumMedia.textContent = `${s.media_count || 0} titles`;
+  if (sumMediaSub) sumMediaSub.textContent = 'Movies, series & music';
+
+  // Memory & CPU KPI (Admin only!)
   const memPct = mem.used_pct != null ? Math.round(mem.used_pct) : null;
   document.getElementById('ovRamVal').textContent = memPct != null ? `${memPct}%` : '--';
   document.getElementById('ovCpuBadge').textContent = t.cpu_pct != null ? `CPU ${Math.round(t.cpu_pct)}%` : 'CPU n/a';
@@ -1472,6 +1523,71 @@ function renderOverview(d) {
   const thState = t.thermal_state || 'normal';
   tp.textContent = thState.charAt(0).toUpperCase() + thState.slice(1);
   tp.className = `badge ${thState === 'normal' ? 'ok' : (thState === 'warm' ? 'warn' : 'danger')}`;
+
+  // Actionable Alerts (System Health + compact Overview line)
+  const alerts = [];
+  if (storPct >= 90) alerts.push({ level: 'danger', text: `Storage critically full (${storPct}% used) — free space or attach expansion storage.` });
+  else if (storPct >= 78) alerts.push({ level: 'warn', text: `Storage getting full (${storPct}% used) — consider running duplicate cleanup.` });
+  if (thState === 'hot' || thState === 'critical') alerts.push({ level: 'danger', text: `Host thermal state is ${thState} (${bat.temperature_c ?? '--'}°C) — transcoding paused.` });
+  else if (thState === 'warm') alerts.push({ level: 'warn', text: `Host is warm (${bat.temperature_c ?? '--'}°C) — monitor sustained load.` });
+  if ((sv.cameras_total || 0) > 0 && (sv.cameras_online || 0) < (sv.cameras_total || 0)) {
+    alerts.push({ level: 'warn', text: `${(sv.cameras_total || 0) - (sv.cameras_online || 0)} camera(s) offline — check phone power & Wi-Fi.` });
+  }
+
+  const hBadge = document.getElementById('ovHealthBadge');
+  const hTitle = document.getElementById('ovHealthTitle');
+  const hSub = document.getElementById('ovHealthSub');
+  const hIcon = document.getElementById('ovHealthIcon');
+  const hasDanger = alerts.some((a) => a.level === 'danger');
+  const hasWarn = alerts.some((a) => a.level === 'warn');
+  if (hBadge && hTitle && hSub && hIcon) {
+    if (hasDanger) {
+      hBadge.className = 'badge danger'; hBadge.textContent = 'Alert';
+      hIcon.className = 'item-icon danger';
+      hTitle.textContent = 'Needs attention';
+      hSub.textContent = alerts[0].text;
+    } else if (hasWarn) {
+      hBadge.className = 'badge warn'; hBadge.textContent = `${alerts.length}`;
+      hIcon.className = 'item-icon warn';
+      hTitle.textContent = 'System normal · notice';
+      hSub.textContent = alerts[0].text;
+    } else {
+      hBadge.className = 'badge ok'; hBadge.textContent = 'OK';
+      hIcon.className = 'item-icon ok';
+      hTitle.textContent = 'System healthy';
+      hSub.textContent = `${t.hostname || 'Host'} · Up ${fmtUptime(t.uptime_seconds)} · Diagnostics ›`;
+    }
+  }
+
+  const alertsBox = document.getElementById('adminAlertsBox');
+  if (alertsBox) {
+    alertsBox.innerHTML = alerts.length
+      ? alerts.map((a) => `<div class="alert-item ${a.level === 'danger' ? 'danger' : ''}">${iconSvg('alert', 'ic ic-sm')}<span class="grow">${esc(a.text)}</span></div>`).join('')
+      : `<div class="alert-item ok">${iconSvg('check', 'ic ic-sm')}<span class="grow">All systems nominal — storage, thermals, and sync are healthy.</span></div>`;
+  }
+
+  // Overview compact Camera & Sync card
+  const ovQs = document.getElementById('ovQuickStatus');
+  if (ovQs) {
+    ovQs.innerHTML = `
+      <div class="list-item list-item-clickable" onclick="switchTab('cctv')">
+        <div class="item-icon ${sv.cameras_online ? 'ok' : 'warn'}">${iconSvg('video', 'ic ic-sm')}</div>
+        <div class="grow">
+          <div class="item-title">Cameras</div>
+          <div class="item-meta">Live view &amp; motion events</div>
+        </div>
+        <span class="badge ${sv.cameras_online ? 'ok' : 'warn'}">${sv.cameras_online || 0} / ${sv.cameras_total || 0}</span>
+      </div>
+      <div class="list-item list-item-clickable" onclick="switchTab('apps')">
+        <div class="item-icon brand">${iconSvg('app', 'ic ic-sm')}</div>
+        <div class="grow">
+          <div class="item-title">Hosted Apps</div>
+          <div class="item-meta">Managed background apps</div>
+        </div>
+        <span class="badge">${sv.apps_running || 0} / ${sv.apps_total || 0}</span>
+      </div>
+    `;
+  }
 
   // Expandable technical details
   const techEl = document.getElementById('ovTechDetails');
@@ -1558,6 +1674,84 @@ function copyPrimaryAddress() {
   copyText(`${location.protocol}//${host}${port}`, 'Server URL copied');
 }
 
+async function loadOverviewContent() {
+  if (!currentUser) return;
+  // Recent Photos strip
+  const photoStrip = document.getElementById('ovRecentPhotos');
+  if (photoStrip) {
+    try {
+      const pd = await api('/api/photos/timeline?limit=6');
+      const items = (pd.items || []).slice(0, 6);
+      if (items.length) {
+        currentPhotoItems = pd.items || [];
+        photoStrip.innerHTML = items.map((p) => `
+          <button type="button" class="ov-photo-thumb" onclick="openPhotoLightbox('${escJs(p.id)}')" aria-label="View ${esc(p.name)}">
+            <img loading="lazy" src="/api/photos/${encodeURIComponent(p.id)}/thumb" alt="${esc(p.name)}" />
+            ${p.is_video ? `<span class="photo-tag">${iconSvg('play', 'ic ic-xs')}</span>` : ''}
+          </button>`).join('');
+      } else {
+        photoStrip.innerHTML = `<div class="card empty-state" style="grid-column:1/-1;padding:20px;"><span>No photos yet — upload or back up from Photos.</span></div>`;
+      }
+    } catch (_) {}
+  }
+
+  // Recent Files list
+  const filesBox = document.getElementById('ovRecentFiles');
+  if (filesBox) {
+    try {
+      const fd = await api('/api/files/recent');
+      const items = (fd.items || []).filter((x) => !x.is_dir).slice(0, 5);
+      if (items.length) {
+        filesBox.innerHTML = items.map((f) => {
+          const cat = fileCategory(f.mime_type, f.name);
+          const col = fileIconColor(cat, false);
+          return `<div class="list-item list-item-clickable" onclick="openDrivePreviewById('${escJs(f.id)}')">
+            <div class="item-icon" style="background:${col.bg};color:${col.fg};">${iconSvg(cat, 'ic ic-sm')}</div>
+            <div class="grow">
+              <div class="item-title truncate">${esc(f.name)}</div>
+              <div class="item-meta tnum truncate">${fmtBytes(f.size_bytes)} · ${esc(fmtRelTime(f.updated_at))}</div>
+            </div>
+            <span class="muted" style="font-size:16px;">›</span>
+          </div>`;
+        }).join('');
+      } else {
+        filesBox.innerHTML = `<div class="empty-state" style="padding:24px;"><span>No recent files yet — drop files anywhere in Files to upload.</span></div>`;
+      }
+    } catch (_) {}
+  }
+
+  // Continue Watching shelf
+  const cwWrap = document.getElementById('ovContinueWrap');
+  const cwShelf = document.getElementById('ovContinueShelf');
+  if (cwWrap && cwShelf) {
+    try {
+      const md = await api('/api/media/home');
+      mediaHomeData = md;
+      musicTracks = md.music || [];
+      const navMus = document.getElementById('navMusicCount');
+      if (navMus) navMus.textContent = String(musicTracks.length);
+      const cw = (md.continue_watching || []).slice(0, 6);
+      if (cw.length) {
+        cwWrap.classList.remove('hidden');
+        cwShelf.innerHTML = cw.map((it) => {
+          const pct = it.duration_s && it.position_s ? Math.min(100, Math.round((it.position_s / it.duration_s) * 100)) : 0;
+          return `<button type="button" class="poster-card wide" onclick="openVideoPlayer('${escJs(it.id)}')">
+            <div class="poster-art">
+              ${it.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(it.id)}/poster" alt="${esc(it.title)}" />` : iconSvg('play', 'ic ic-lg')}
+              <span class="poster-play-hover"><span class="poster-play-circle">${iconSvg('play', 'ic ic-sm')}</span></span>
+              ${pct > 1 ? `<div class="poster-progress"><span style="width:${pct}%"></span></div>` : ''}
+            </div>
+            <span class="poster-title">${esc(it.title)}</span>
+            <span class="poster-sub tnum">${pct > 0 ? `${pct}% watched · ` : ''}${fmtDuration(it.duration_s) || 'Video'}</span>
+          </button>`;
+        }).join('');
+      } else {
+        cwWrap.classList.add('hidden');
+      }
+    } catch (_) {}
+  }
+}
+
 // ============================================================================
 // DRIVE / FILES
 // ============================================================================
@@ -1585,12 +1779,12 @@ function setDriveChip(id) {
 function renderBreadcrumb(path, labelOverride = null) {
   const bc = document.getElementById('filesBreadcrumb');
   if (labelOverride) {
-    bc.innerHTML = `<button type="button" class="crumb-btn" onclick="browsePath('/')">Drive</button><span class="crumb-sep">/</span><span class="crumb-btn current">${esc(labelOverride)}</span>`;
+    bc.innerHTML = `<button type="button" class="crumb-btn" onclick="browsePath('/')">Files</button><span class="crumb-sep">/</span><span class="crumb-btn current">${esc(labelOverride)}</span>`;
     return;
   }
   const clean = (path || '/').replace(/^\/+|\/+$/g, '');
   const parts = clean ? clean.split('/') : [];
-  let html = `<button type="button" class="crumb-btn ${parts.length === 0 ? 'current' : ''}" onclick="browsePath('/')">Drive</button>`;
+  let html = `<button type="button" class="crumb-btn ${parts.length === 0 ? 'current' : ''}" onclick="browsePath('/')">Files</button>`;
   let acc = '';
   parts.forEach((p, idx) => {
     acc += '/' + p;
@@ -1730,7 +1924,80 @@ function openFileActions(fileId) {
   notifyOverlayOpen('genericModal');
 }
 
+function sortDriveItems(items) {
+  const arr = (items || []).slice();
+  const mode = driveSortMode || 'name_asc';
+  arr.sort((a, b) => {
+    if (!!a.is_dir !== !!b.is_dir) return a.is_dir ? -1 : 1;
+    if (mode === 'date_desc') return (b.updated_at || 0) - (a.updated_at || 0);
+    if (mode === 'size_desc') return (b.size_bytes || 0) - (a.size_bytes || 0);
+    if (mode === 'type_asc') {
+      const ta = fileCategory(a.mime_type, a.name);
+      const tb = fileCategory(b.mime_type, b.name);
+      return ta.localeCompare(tb) || a.name.localeCompare(b.name);
+    }
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  });
+  return arr;
+}
+
+function setDriveSort(mode) {
+  driveSortMode = mode || 'name_asc';
+  renderFiles(currentDriveItems, currentDriveMode === 'trash');
+}
+
+function hideFileContextMenu() {
+  const m = document.getElementById('fileCtxMenu');
+  if (m) m.classList.add('hidden');
+}
+
+function openFileContextMenu(ev, fileId) {
+  const f = currentDriveItems.find((x) => x.id === fileId);
+  const menu = document.getElementById('fileCtxMenu');
+  if (!f || !menu) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const inTrash = currentDriveMode === 'trash';
+  const dlUrl = `/api/files/${encodeURIComponent(f.id)}/content?download=true`;
+  let html = '';
+  if (inTrash) {
+    html = `
+      <button type="button" class="ctx-item" onclick="hideFileContextMenu(); trashAction('${escJs(f.id)}',false)">${iconSvg('restore', 'ic ic-sm')} Restore</button>
+      <div class="ctx-sep"></div>
+      <button type="button" class="ctx-item danger" onclick="hideFileContextMenu(); purgeFile('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('trash', 'ic ic-sm')} Delete forever</button>`;
+  } else if (f.is_dir) {
+    html = `
+      <button type="button" class="ctx-item" onclick="hideFileContextMenu(); browsePath('${escJs(f.virtual_path)}')">${iconSvg('folder', 'ic ic-sm')} Open folder</button>
+      <div class="ctx-sep"></div>
+      <button type="button" class="ctx-item danger" onclick="hideFileContextMenu(); purgeFile('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('trash', 'ic ic-sm')} Delete folder</button>`;
+  } else {
+    html = `
+      <button type="button" class="ctx-item" onclick="hideFileContextMenu(); openDrivePreview('${escJs(f.id)}')">${iconSvg('eye', 'ic ic-sm')} Preview</button>
+      <a class="ctx-item" href="${dlUrl}" onclick="hideFileContextMenu()">${iconSvg('download', 'ic ic-sm')} Download</a>
+      <button type="button" class="ctx-item" onclick="hideFileContextMenu(); favFile('${escJs(f.id)}',${!f.is_favorite})">${iconSvg('star', 'ic ic-sm')} ${f.is_favorite ? 'Remove favorite' : 'Favorite'}</button>
+      <button type="button" class="ctx-item" onclick="hideFileContextMenu(); shareFile('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('share', 'ic ic-sm')} Share link</button>
+      <button type="button" class="ctx-item" onclick="hideFileContextMenu(); renameFile('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('edit', 'ic ic-sm')} Rename</button>
+      <button type="button" class="ctx-item" onclick="hideFileContextMenu(); openVersionsSheet('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('sync', 'ic ic-sm')} Versions</button>
+      <button type="button" class="ctx-item" onclick="hideFileContextMenu(); openPermissionsSheet('${escJs(f.id)}','${escJs(f.name)}')">${iconSvg('lock', 'ic ic-sm')} Permissions</button>
+      <div class="ctx-sep"></div>
+      <button type="button" class="ctx-item danger" onclick="hideFileContextMenu(); trashAction('${escJs(f.id)}',true)">${iconSvg('trash', 'ic ic-sm')} Move to Trash</button>`;
+  }
+  menu.innerHTML = html;
+  menu.classList.remove('hidden');
+  const mw = 220;
+  const mh = 320;
+  const x = Math.min(window.innerWidth - mw - 10, Math.max(8, ev.clientX));
+  const y = Math.min(window.innerHeight - mh - 10, Math.max(8, ev.clientY));
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+}
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#fileCtxMenu')) hideFileContextMenu();
+});
+
 function renderFiles(items, inTrash) {
+  items = sortDriveItems(items);
   const grid = document.getElementById('filesGridView');
   const body = document.getElementById('filesBody');
   const mobList = document.getElementById('filesMobileList');
@@ -1743,7 +2010,7 @@ function renderFiles(items, inTrash) {
     const empty = `<div class="empty-state" style="grid-column:1/-1;">
       <div class="empty-icon">${iconSvg(inTrash ? 'trash' : 'folder', 'ic ic-lg')}</div>
       <strong>${inTrash ? 'Trash is empty' : 'No files here'}</strong>
-      <span>${inTrash ? 'Items moved to trash remain here until purged.' : 'Upload files or create a folder to get started.'}</span>
+      <span>${inTrash ? 'Items moved to trash remain here until purged.' : 'Drag & drop files anywhere or tap Upload to get started.'}</span>
     </div>`;
     grid.innerHTML = empty;
     body.innerHTML = `<tr><td colspan="5">${empty}</td></tr>`;
@@ -1751,11 +2018,12 @@ function renderFiles(items, inTrash) {
     return;
   }
 
-  // Grid View (clean cards, single More button for full actions — no tiny button clutter!)
+  // Grid View — clean non-overlapping checkbox (top-left), star (bottom-left), More (top-right)
   grid.innerHTML = items.map((f) => {
     const cat = fileCategory(f.mime_type, f.name);
     const col = fileIconColor(cat, f.is_dir);
     const isThumbImg = !f.is_dir && cat === 'image';
+    const sel = !!(window.V6UI && window.V6UI.selectedIds.has(f.id));
     const previewHtml = isThumbImg
       ? `<img loading="lazy" src="/api/photos/${encodeURIComponent(f.id)}/thumb" alt="${esc(f.name)}" onerror="this.src='/api/files/${encodeURIComponent(f.id)}/content';" />`
       : `<div style="width:46px;height:46px;border-radius:12px;background:${col.bg};color:${col.fg};display:grid;place-items:center;">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-lg')}</div>`;
@@ -1763,9 +2031,9 @@ function renderFiles(items, inTrash) {
       ? `browsePath('${escJs(f.virtual_path)}')`
       : `openDrivePreview('${escJs(f.id)}')`;
 
-    return `<div class="file-card" role="button" tabindex="0" onclick="${openAction}" onkeydown="if(event.key==='Enter'){${openAction};}">
+    return `<div class="file-card ${sel ? 'selected' : ''}" role="button" tabindex="0" onclick="${openAction}" oncontextmenu="openFileContextMenu(event,'${escJs(f.id)}')" onkeydown="if(event.key==='Enter'){${openAction};}">
       <div class="file-card-preview">
-        <input type="checkbox" class="drive-sel-chk" data-file-id="${esc(f.id)}" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="position:absolute;top:8px;left:8px;width:20px;height:20px;z-index:2;accent-color:var(--brand);" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
+        <input type="checkbox" class="drive-sel-chk file-card-sel" data-file-id="${esc(f.id)}" ${sel ? 'checked' : ''} aria-label="Select ${esc(f.name)}" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
         ${previewHtml}
         ${f.is_favorite ? `<span class="file-card-fav" aria-label="Favorite">${iconSvg('star', 'ic ic-xs')}</span>` : ''}
         <button type="button" class="file-card-more" onclick="event.stopPropagation(); openFileActions('${escJs(f.id)}')" aria-label="More actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>
@@ -1804,7 +2072,7 @@ function renderFiles(items, inTrash) {
              <button type="button" class="xs ghost" onclick="shareFile('${escJs(f.id)}','${escJs(f.name)}')" title="Share" aria-label="Share">${iconSvg('share', 'ic ic-sm')}</button>
              <button type="button" class="xs ghost" style="color:var(--danger-text);" onclick="trashAction('${escJs(f.id)}',true)" title="Move to trash" aria-label="Move to trash">${iconSvg('trash', 'ic ic-sm')}</button>
              <button type="button" class="xs ghost" onclick="openFileActions('${escJs(f.id)}')" title="More actions" aria-label="More actions">${iconSvg('more', 'ic ic-sm')}</button>`);
-    return `<tr><td>${nameCell}</td><td>${volBadge}</td><td class="tnum">${f.is_dir ? '—' : fmtBytes(f.size_bytes)}</td><td class="muted tnum">${dt}</td><td style="text-align:right;"><div class="row-nowrap" style="justify-content:flex-end;gap:2px;">${actions}</div></td></tr>`;
+    return `<tr oncontextmenu="openFileContextMenu(event,'${escJs(f.id)}')"><td>${nameCell}</td><td>${volBadge}</td><td class="tnum">${f.is_dir ? '—' : fmtBytes(f.size_bytes)}</td><td class="muted tnum">${dt}</td><td style="text-align:right;"><div class="row-nowrap" style="justify-content:flex-end;gap:2px;">${actions}</div></td></tr>`;
   }).join('');
 
   // Mobile Stacked List View
@@ -2121,16 +2389,32 @@ async function uploadSingleOrChunked(file, dirPath, volumeId, onProgress = () =>
   return rec;
 }
 
-const dz = document.getElementById('dropZone');
-if (dz) {
-  dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag'); });
-  dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
-  dz.addEventListener('drop', (e) => {
-    e.preventDefault();
-    dz.classList.remove('drag');
-    if (e.dataTransfer.files.length) handleFileInput(e.dataTransfer.files);
+// Full-surface drag-and-drop overlay for Files tab
+(function initFilesDropOverlay() {
+  let dragDepth = 0;
+  const overlay = document.getElementById('filesDropOverlay');
+  window.addEventListener('dragenter', (e) => {
+    if (currentTab !== 'files' || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    dragDepth++;
+    if (overlay) overlay.classList.remove('hidden');
   });
-}
+  window.addEventListener('dragover', (e) => {
+    if (currentTab !== 'files' || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+  });
+  window.addEventListener('dragleave', () => {
+    if (dragDepth > 0) dragDepth--;
+    if (dragDepth === 0 && overlay) overlay.classList.add('hidden');
+  });
+  window.addEventListener('drop', (e) => {
+    dragDepth = 0;
+    if (overlay) overlay.classList.add('hidden');
+    if (currentTab === 'files' && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      e.preventDefault();
+      handleFileInput(e.dataTransfer.files);
+    }
+  });
+})();
 
 async function favFile(id, val) {
   try {
@@ -2143,7 +2427,14 @@ async function favFile(id, val) {
 async function trashAction(id, val) {
   try {
     await api(`/api/files/${id}/trash?trashed=${val}`, { method: 'POST' });
-    toast(val ? 'Moved to trash' : 'Restored', 'ok', 2000);
+    if (val) {
+      toast('Moved to Trash', 'ok', 5000, {
+        label: 'Undo',
+        onClick: () => trashAction(id, false),
+      });
+    } else {
+      toast('Restored from Trash', 'ok', 2200);
+    }
     refreshCurrentDriveView();
   } catch (e) { toast(e.message, 'danger'); }
 }
@@ -3267,6 +3558,42 @@ async function syncCamRecordings() {
   }
 }
 
+function setCamEventFilter(mode) {
+  camEventFilter = mode || 'all';
+  document.querySelectorAll('#camEventFilterBar .chip').forEach((c) => {
+    c.classList.toggle('active', c.dataset.evf === camEventFilter);
+  });
+  renderCamEvents();
+}
+
+function renderCamEvents() {
+  const box = document.getElementById('camEventsBox');
+  if (!box || !currentCamId) { if (box) box.innerHTML = ''; return; }
+  const source = currentCamId;
+  const evs = (lastCamEventsCache || []).filter((ev) => {
+    const t = String(ev.type || '').toLowerCase();
+    if (camEventFilter === 'all') return true;
+    if (camEventFilter === 'motion') return t.includes('motion');
+    if (camEventFilter === 'tamper') return t.includes('tamper');
+    if (camEventFilter === 'ai') return !t.includes('motion') && !t.includes('tamper');
+    return true;
+  }).slice(0, 16);
+  box.innerHTML = evs.map((ev) => {
+    const snapUrl = ev.snapshotFile
+      ? `/api/cctv/${encodeURIComponent(source)}/events/snapshot?name=${encodeURIComponent(ev.snapshotFile)}`
+      : '';
+    return `
+      <div class="cctv-ev-card">
+        ${snapUrl ? `<a href="${esc(snapUrl)}" target="_blank" rel="noopener"><img src="${esc(snapUrl)}" alt="${esc(ev.type)}" loading="lazy" /></a>` : ''}
+        <div class="cctv-ev-body">
+          <div class="item-title">${esc((ev.type || 'event').toUpperCase())}</div>
+          <div class="item-meta truncate">${esc(ev.detail || ev.labels || '')}</div>
+          <div class="muted mono tnum" style="font-size:11.5px;margin-top:4px;">${new Date(ev.tsMs).toLocaleString()}</div>
+        </div>
+      </div>`;
+  }).join('') || '<div class="empty-state" style="padding:24px;grid-column:1/-1;"><span>No matching motion or AI events.</span></div>';
+}
+
 async function loadCamEvents() {
   const box = document.getElementById('camEventsBox');
   if (!box || !currentCamId) { if (box) box.innerHTML = ''; return; }
@@ -3274,21 +3601,8 @@ async function loadCamEvents() {
     const source = currentCamId;
     const d = await api(`/api/cctv/${encodeURIComponent(source)}/events`);
     if (source !== currentCamId) return;
-    const evs = (d.events || []).slice(0, 16);
-    box.innerHTML = evs.map((ev) => {
-      const snapUrl = ev.snapshotFile
-        ? `/api/cctv/${encodeURIComponent(source)}/events/snapshot?name=${encodeURIComponent(ev.snapshotFile)}`
-        : '';
-      return `
-        <div class="cctv-ev-card">
-          ${snapUrl ? `<a href="${esc(snapUrl)}" target="_blank" rel="noopener"><img src="${esc(snapUrl)}" alt="${esc(ev.type)}" loading="lazy" /></a>` : ''}
-          <div class="cctv-ev-body">
-            <div class="item-title">${esc((ev.type || 'event').toUpperCase())}</div>
-            <div class="item-meta truncate">${esc(ev.detail || ev.labels || '')}</div>
-            <div class="muted mono tnum" style="font-size:11px;margin-top:4px;">${new Date(ev.tsMs).toLocaleString()}</div>
-          </div>
-        </div>`;
-    }).join('') || '<div class="empty-state" style="padding:24px;grid-column:1/-1;"><span>No recent motion or AI events.</span></div>';
+    lastCamEventsCache = d.events || [];
+    renderCamEvents();
   } catch (e) {
     box.innerHTML = `<div class="empty-state" style="padding:24px;grid-column:1/-1;"><span>${esc(e.message)}</span></div>`;
   }
@@ -3792,26 +4106,51 @@ async function clearAuditLogs() {
 // ============================================================================
 
 const CMD_ACTIONS = [
-  { label: 'Overview', hint: 'Home', icon: 'server', run: () => switchTab('overview') },
-  { label: 'Media — Movies, Series & Music', hint: 'Stream', icon: 'play', run: () => switchTab('media') },
-  { label: 'Drive — Browse Files', hint: 'Files', icon: 'folder', run: () => switchTab('files') },
-  { label: 'Photos & Videos', hint: 'Media', icon: 'image', run: () => switchTab('photos') },
-  { label: 'Live Cam', hint: 'CCTV', icon: 'video', run: () => switchTab('cctv') },
-  { label: 'WhatsApp Backup Vault', hint: 'AEAD', icon: 'lock', run: () => switchTab('whatsapp') },
-  { label: 'Storage Volumes', hint: 'Disk', icon: 'server', run: () => switchTab('storage') },
-  { label: 'Apps & Logs', hint: 'Console', icon: 'app', run: () => switchTab('apps') },
-  { label: 'Devices', hint: 'Sync', icon: 'desktop', run: () => switchTab('devices') },
+  { label: 'Library — Overview', hint: 'G H', icon: 'server', run: () => switchTab('overview') },
+  { label: 'Files — Browse & Manage', hint: 'G F', icon: 'folder', run: () => switchTab('files') },
+  { label: 'Photos & Videos', hint: 'G P', icon: 'image', run: () => switchTab('photos') },
+  { label: 'Movies & Series', hint: 'G M', icon: 'play', run: () => switchTab('media') },
+  { label: 'Music — Tracks & Playlists', hint: 'G U', icon: 'audio', run: () => switchTab('music') },
+  { label: 'Camera — Live View', hint: 'G C', icon: 'video', run: () => switchTab('cctv') },
+  { label: 'Devices', hint: 'G D', icon: 'desktop', run: () => switchTab('devices') },
+  { label: 'System Health & Diagnostics', hint: 'G A', icon: 'sync', run: () => switchTab('admin') },
+  { label: 'Storage Volumes', hint: 'Admin', icon: 'server', run: () => switchTab('storage') },
+  { label: 'Apps & Logs', hint: 'Admin', icon: 'app', run: () => switchTab('apps') },
+  { label: 'WhatsApp Backup Vault', hint: 'Admin', icon: 'lock', run: () => switchTab('whatsapp') },
   { label: 'Security & Audit Logs', hint: 'Admin', icon: 'shield', run: () => switchTab('security') },
-  { label: 'Settings', hint: 'Prefs', icon: 'settings', run: () => switchTab('settings') },
+  { label: 'Settings', hint: 'G S', icon: 'settings', run: () => switchTab('settings') },
   { label: 'Sync All Devices Now', hint: 'SSE', icon: 'sync', run: () => forceResync() },
   { label: 'Open Sync Drawer', hint: 'Quick', icon: 'sync', run: () => openSyncDrawer() },
-  { label: 'New Folder in Drive', hint: 'Drive', icon: 'folder', run: () => { switchTab('files'); openMkdirModal(); } },
+  { label: 'New Folder in Files', hint: 'Files', icon: 'folder', run: () => { switchTab('files'); openMkdirModal(); } },
   { label: 'New Photo Album', hint: 'Photos', icon: 'image', run: () => { switchTab('photos'); openNewAlbumModal(); } },
+  { label: 'New Music Playlist', hint: 'Music', icon: 'audio', run: () => { switchTab('music'); if (window.V6UI) window.V6UI.createPlaylistPrompt(); } },
   { label: 'Scan & Index Storage', hint: 'Index', icon: 'sync', run: () => scanStorage() },
-  { label: 'Rename This Device', hint: 'Device', icon: 'edit', run: () => renameCurrentDevice() },
   { label: 'Switch Theme (Dark / Light / System)', hint: 'Theme', icon: 'moon', run: () => cycleTheme() },
+  { label: 'Keyboard Shortcuts', hint: '?', icon: 'settings', run: () => openShortcutsModal() },
   { label: 'Copy Server URL', hint: 'Share', icon: 'copy', run: () => copyPrimaryAddress() },
 ];
+
+function openShortcutsModal() {
+  const rows = [
+    ['Ctrl / ⌘ + K', 'Open Command Palette'],
+    ['/', 'Focus search on current screen'],
+    ['?', 'Show keyboard shortcuts'],
+    ['G then H / F / P', 'Jump to Library / Files / Photos'],
+    ['G then M / U / C', 'Jump to Movies / Music / Camera'],
+    ['G then D / A / S', 'Jump to Devices / Health / Settings'],
+    ['Esc', 'Close active menu, modal, or player'],
+    ['← / → (Player/Photos)', 'Seek ±10s or previous/next photo'],
+    ['Space / M / F (Player)', 'Play-Pause / Mute / Fullscreen'],
+  ];
+  infoModal({
+    title: 'Keyboard Shortcuts',
+    html: `<div class="list-clean">${rows.map(([k, desc]) => `
+      <div class="list-item">
+        <span class="text-sec" style="font-size:13px;">${esc(desc)}</span>
+        <span class="kbd">${esc(k)}</span>
+      </div>`).join('')}</div>`,
+  });
+}
 
 function openCmdPalette() {
   rememberFocus();
@@ -3855,7 +4194,12 @@ function handleCmdKey(e) {
   else if (e.key === 'Escape') { closeCmdPalette(); }
 }
 
+let gChordUntil = 0;
+
 document.addEventListener('keydown', (e) => {
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag);
+
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     if (!currentUser) return;
     e.preventDefault();
@@ -3863,12 +4207,33 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
+    hideFileContextMenu();
     if (!document.getElementById('cmdBackdrop').classList.contains('hidden')) closeCmdPalette();
     else if (!document.getElementById('syncDrawerBackdrop').classList.contains('hidden')) closeSyncDrawer();
     else if (!document.getElementById('previewModal').classList.contains('hidden')) closePreview();
     else if (!document.getElementById('registerAppModal').classList.contains('hidden')) closeModal('registerAppModal');
     else if (!document.getElementById('genericModal').classList.contains('hidden')) closeGenericModal(null);
     else if (document.getElementById('sidebar').classList.contains('open')) closeSidebar();
+    return;
+  }
+  if (!typing && currentUser && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (e.key === '?') { e.preventDefault(); openShortcutsModal(); return; }
+    if (e.key === '/') {
+      const searchMap = { files: 'fileSearchIn', photos: 'photoSearchIn', music: 'musicSearchIn', security: 'auditSearchIn' };
+      const targetId = searchMap[currentTab];
+      const inp = targetId && document.getElementById(targetId);
+      e.preventDefault();
+      if (inp) inp.focus();
+      else openCmdPalette();
+      return;
+    }
+    if (Date.now() < gChordUntil) {
+      gChordUntil = 0;
+      const jump = { h: 'overview', f: 'files', p: 'photos', m: 'media', u: 'music', c: 'cctv', d: 'devices', a: 'admin', s: 'settings' };
+      if (jump[k]) { e.preventDefault(); switchTab(jump[k]); return; }
+    }
+    if (k === 'g') { gChordUntil = Date.now() + 900; return; }
   }
   if (!document.getElementById('previewModal').classList.contains('hidden')) {
     if (e.key === 'ArrowRight') stepLightbox(1);
@@ -3877,11 +4242,11 @@ document.addEventListener('keydown', (e) => {
   if (!document.getElementById('videoPlayerModal').classList.contains('hidden')) {
     const v = document.getElementById('vpVideo');
     if (e.key === 'Escape') closeVideoPlayer();
-    else if (e.key === ' ' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'SELECT') { e.preventDefault(); v.paused ? v.play() : v.pause(); }
+    else if (e.key === ' ' && !typing) { e.preventDefault(); v.paused ? v.play() : v.pause(); }
     else if (e.key === 'ArrowRight') vpSeekRel(10);
     else if (e.key === 'ArrowLeft') vpSeekRel(-10);
     else if (e.key.toLowerCase() === 'm') v.muted = !v.muted;
-    else if (e.key.toLowerCase() === 'f' && v.requestFullscreen) { document.fullscreenElement ? document.exitFullscreen() : v.requestFullscreen(); }
+    else if (e.key.toLowerCase() === 'f') vpFullscreen();
   }
 });
 
@@ -4040,8 +4405,12 @@ async function loadMediaHome() {
     const shelves = document.getElementById('mediaShelves');
     const empty = document.getElementById('mediaEmpty');
 
-    const totalMedia = (d.movies?.length || 0) + (d.series?.length || 0) + (d.music?.length || 0);
-    if (!totalMedia) {
+    const totalVideo = (d.movies?.length || 0) + (d.series?.length || 0);
+    const navMus = document.getElementById('navMusicCount');
+    if (navMus) navMus.textContent = String(musicTracks.length);
+    if (currentTab === 'music') renderMusicPage();
+
+    if (!totalVideo) {
       hero.classList.add('hidden');
       shelves.innerHTML = '';
       empty.classList.remove('hidden');
@@ -4058,12 +4427,14 @@ async function loadMediaHome() {
         ${sp.has_poster ? `<img class="media-hero-bg" src="/api/media/${encodeURIComponent(sp.id)}/poster" alt="" />` : ''}
         <div class="media-hero-scrim"></div>
         <div class="media-hero-body">
+          <div class="media-hero-eyebrow">${sp.kind === 'episode' ? 'Featured Series' : 'Featured in Cinema'}</div>
           <div class="row" style="gap:6px;">${chips.map((c) => `<span class="badge">${esc(c)}</span>`).join('')}</div>
           <h1 class="media-hero-title">${esc(sp.show_title ? `${sp.show_title} — S${sp.season_num || 1}E${sp.episode_num || 1}` : sp.title)}</h1>
           ${sp.overview ? `<p class="media-hero-overview">${esc(sp.overview)}</p>` : ''}
-          <div class="row" style="margin-top:4px;">
+          <div class="row" style="margin-top:6px;">
             <button type="button" class="primary lg" onclick="openVideoPlayer('${escJs(sp.id)}')">${iconSvg('play', 'ic ic-sm')} <span>${playLbl}</span></button>
-            <button type="button" class="lg" onclick="quickToggleWatchlist('${escJs(sp.id)}', ${!sp.in_watchlist})">${sp.in_watchlist ? '✓ In Watchlist' : '+ Watchlist'}</button>
+            <button type="button" class="lg" onclick="openMediaDetailModal('${escJs(sp.id)}')">Details</button>
+            <button type="button" class="lg" onclick="quickToggleWatchlist('${escJs(sp.id)}', ${!sp.in_watchlist})">${sp.in_watchlist ? '✓ Watchlist' : '+ Watchlist'}</button>
           </div>
         </div>`;
       hero.classList.remove('hidden');
@@ -4079,6 +4450,7 @@ async function loadMediaHome() {
       return `<button type="button" class="poster-card ${wide ? 'wide' : ''}" onclick="openVideoPlayer('${escJs(it.id)}')">
         <div class="poster-art">
           ${it.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(it.id)}/poster" alt="${esc(it.title)}" />` : iconSvg('play', 'ic ic-lg')}
+          <span class="poster-play-hover"><span class="poster-play-circle">${iconSvg('play', 'ic ic-sm')}</span></span>
           ${!it.direct_play_ok ? '<span class="poster-badge">HLS</span>' : (it.height >= 1080 ? '<span class="poster-badge">HD</span>' : '')}
           ${pct > 1 ? `<div class="poster-progress"><span style="width:${pct}%"></span></div>` : ''}
         </div>
@@ -4106,27 +4478,46 @@ async function loadMediaHome() {
           <button type="button" class="poster-card" onclick="openSeriesSheet('${escJs(s.show_title)}')">
             <div class="poster-art">
               ${s.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(s.rep_id)}/poster" alt="${esc(s.show_title)}" />` : iconSvg('video', 'ic ic-lg')}
+              <span class="poster-play-hover"><span class="poster-play-circle">${iconSvg('play', 'ic ic-sm')}</span></span>
               <span class="poster-badge">${s.season_count}S · ${s.episode_count}E</span>
             </div>
             <span class="poster-title">${esc(s.show_title)}</span>
             <span class="poster-sub">${s.episode_count} episode${s.episode_count === 1 ? '' : 's'}</span>
           </button>`).join('')}</div>`);
     }
-    if (d.music?.length) {
-      parts.push(`<div class="card card-flush section-gap">
-        <div class="card-hdr"><h3>Music</h3><span class="muted tnum" style="font-size:12px;">${d.music.length} tracks</span></div>
-        <div class="list-clean">${d.music.map((t, i) => `
-          <div class="list-item list-item-clickable" onclick="playMusicTrack(${i})">
-            <div class="item-icon brand">${iconSvg('audio', 'ic ic-sm')}</div>
-            <div class="grow">
-              <div class="item-title truncate">${esc(t.title)}</div>
-              <div class="item-meta truncate">${esc([t.artist, t.album].filter(Boolean).join(' · ') || 'Audio')}</div>
-            </div>
-            <span class="muted mono tnum" style="font-size:11.5px;">${fmtDuration(t.duration_s)}</span>
-          </div>`).join('')}</div></div>`);
-    }
     shelves.innerHTML = parts.join('');
   } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function openMediaDetailModal(mediaId) {
+  try {
+    const d = await api(`/api/media/${encodeURIComponent(mediaId)}`);
+    const chips = [d.year, d.duration_s ? fmtDuration(d.duration_s) : null, d.width && d.height ? `${d.width}×${d.height}` : null, d.video_codec?.toUpperCase(), d.audio_codec?.toUpperCase(), d.direct_play_ok ? 'Direct Play' : 'HLS'].filter(Boolean);
+    const pct = d.duration_s && d.position_s ? Math.min(100, Math.round((d.position_s / d.duration_s) * 100)) : 0;
+    infoModal({
+      title: d.title,
+      html: `<div class="media-detail-split">
+        <div class="media-detail-poster">
+          ${d.has_poster ? `<img src="/api/media/${encodeURIComponent(d.id)}/poster" alt="${esc(d.title)}" />` : `<div style="height:100%;display:grid;place-items:center;color:var(--muted);">${iconSvg('play', 'ic ic-xl')}</div>`}
+        </div>
+        <div class="stack-sm">
+          <div class="row" style="gap:6px;">${chips.map((c) => `<span class="badge">${esc(c)}</span>`).join('')}</div>
+          ${d.overview ? `<p style="margin:6px 0;font-size:13.5px;color:var(--text-sec);line-height:1.55;">${esc(d.overview)}</p>` : '<p class="muted" style="font-size:13px;">No overview available yet.</p>'}
+          <div class="row" style="margin-top:8px;">
+            <button type="button" class="primary" onclick="closeGenericModal(); openVideoPlayer('${escJs(d.id)}')">${iconSvg('play', 'ic ic-sm')} <span>${pct > 2 && !d.completed ? 'Resume' : 'Play'}</span></button>
+            <button type="button" onclick="quickToggleWatchlist('${escJs(d.id)}', ${!d.in_watchlist}); closeGenericModal();">${d.in_watchlist ? '✓ Watchlist' : '+ Watchlist'}</button>
+          </div>
+        </div>
+      </div>`,
+    });
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+function vpFullscreen() {
+  const v = document.getElementById('vpVideo');
+  if (!v) return;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else if (v.requestFullscreen) v.requestFullscreen().catch(() => {});
 }
 
 async function scanMediaLibrary() {
@@ -4409,7 +4800,88 @@ async function deleteCastDev(id) {
   openCastModal();
 }
 
-// Persistent Music Mini-Player
+// Dedicated Music View + Upgraded Persistent Mini-Player (SVG Icons + Queue!)
+const SVG_PLAY = '<svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+const SVG_PAUSE = '<svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+
+function renderMusicPage() {
+  const listEl = document.getElementById('musicTracksList');
+  const cntEl = document.getElementById('musicTracksCount');
+  if (!listEl) return;
+  const q = (document.getElementById('musicSearchIn')?.value || '').trim().toLowerCase();
+  const indexed = musicTracks.map((t, i) => ({ t, i })).filter(({ t }) => {
+    if (!q) return true;
+    return [t.title, t.artist, t.album].some((s) => String(s || '').toLowerCase().includes(q));
+  });
+  if (cntEl) cntEl.textContent = `${indexed.length} track${indexed.length === 1 ? '' : 's'}`;
+  if (!indexed.length) {
+    listEl.innerHTML = `<div class="empty-state" style="padding:28px;">
+      <div class="empty-icon">${iconSvg('audio', 'ic ic-lg')}</div>
+      <strong>${q ? 'No matching tracks' : 'No music uploaded yet'}</strong>
+      <span>${q ? 'Try a different search filter.' : 'Place audio files in /Music/ or tap Upload Audio.'}</span>
+    </div>`;
+    return;
+  }
+  listEl.innerHTML = indexed.map(({ t, i }) => {
+    const active = i === musicIdx;
+    return `<div class="list-item list-item-clickable track-row ${active ? 'playing' : ''}" onclick="playMusicTrack(${i})">
+      <span class="track-num">${active ? iconSvg('play', 'ic ic-xs') : (i + 1)}</span>
+      <div class="item-icon ${active ? 'brand' : ''}">${iconSvg('audio', 'ic ic-sm')}</div>
+      <div class="grow">
+        <div class="item-title truncate">${esc(t.title)}</div>
+        <div class="item-meta truncate">${esc([t.artist, t.album].filter(Boolean).join(' · ') || 'Audio track')}</div>
+      </div>
+      <span class="muted mono tnum shrink-0" style="font-size:12px;">${fmtDuration(t.duration_s)}</span>
+      <button type="button" class="xs ghost shrink-0" onclick="event.stopPropagation(); musicAddToQueue(${i})" aria-label="Add ${esc(t.title)} to queue">+ Queue</button>
+    </div>`;
+  }).join('');
+}
+
+function musicPlayAll() {
+  if (!musicTracks.length) return toast('No music tracks available', 'warn');
+  musicQueue = musicTracks.slice();
+  playMusicTrack(musicShuffle ? Math.floor(Math.random() * musicTracks.length) : 0);
+}
+
+function musicAddToQueue(idx) {
+  const t = musicTracks[idx];
+  if (!t) return;
+  musicQueue.push(t);
+  toast(`Added "${t.title}" to queue`, 'ok', 2000);
+}
+
+function openMusicQueueModal() {
+  const list = musicQueue.length ? musicQueue : musicTracks;
+  const html = list.length
+    ? `<div class="list-clean">${list.map((t, i) => `
+        <div class="list-item list-item-clickable ${i === musicIdx ? 'track-row playing' : ''}" onclick="closeGenericModal(); playMusicTrack(${i})">
+          <span class="track-num">${i + 1}</span>
+          <div class="grow">
+            <div class="item-title truncate">${esc(t.title)}</div>
+            <div class="item-meta truncate">${esc([t.artist, t.album].filter(Boolean).join(' · ') || 'Audio')}</div>
+          </div>
+          <span class="muted mono tnum" style="font-size:11.5px;">${fmtDuration(t.duration_s)}</span>
+        </div>`).join('')}</div>`
+    : '<div class="empty-state" style="padding:20px;"><span>Queue is empty.</span></div>';
+  infoModal({ title: `Up Next (${list.length})`, html });
+}
+
+function updateMusicUiState(playing, track) {
+  const btn = document.getElementById('musicPlayBtn');
+  const eq = document.getElementById('musicEq');
+  if (btn) btn.innerHTML = playing ? SVG_PAUSE : SVG_PLAY;
+  if (eq) eq.classList.toggle('paused', !playing);
+  if (track) {
+    const ht = document.getElementById('musicHeroTitle');
+    const hs = document.getElementById('musicHeroSub');
+    const he = document.getElementById('musicHeroEyebrow');
+    if (he) he.textContent = playing ? 'Now Playing' : 'Paused';
+    if (ht) ht.textContent = track.title;
+    if (hs) hs.textContent = [track.artist, track.album].filter(Boolean).join(' · ') || 'Alpha Cloud Audio';
+  }
+  if (currentTab === 'music') renderMusicPage();
+}
+
 function playMusicTrack(idx) {
   if (!musicTracks[idx]) return;
   musicIdx = idx;
@@ -4419,7 +4891,7 @@ function playMusicTrack(idx) {
   a.play().catch(() => {});
   document.getElementById('musicBar').classList.remove('hidden');
   document.getElementById('musicTitle').textContent = t.artist ? `${t.title} — ${t.artist}` : t.title;
-  document.getElementById('musicPlayBtn').textContent = '❚❚';
+  updateMusicUiState(true, t);
   a.ontimeupdate = () => {
     if (a.duration) {
       document.getElementById('musicScrub').value = String(Math.round((a.currentTime / a.duration) * 100));
@@ -4435,8 +4907,8 @@ function playMusicTrack(idx) {
 }
 function musicTogglePlay() {
   const a = document.getElementById('musicAudio');
-  if (a.paused) { a.play(); document.getElementById('musicPlayBtn').textContent = '❚❚'; }
-  else { a.pause(); document.getElementById('musicPlayBtn').textContent = '▶'; }
+  if (a.paused) { a.play().catch(() => {}); updateMusicUiState(true, musicTracks[musicIdx]); }
+  else { a.pause(); updateMusicUiState(false, musicTracks[musicIdx]); }
 }
 function musicPrev() {
   if (!musicTracks.length) return;
@@ -4454,7 +4926,12 @@ function musicNext() {
   playMusicTrack((musicIdx + 1) % musicTracks.length);
 }
 function musicSeek(pct) { const a = document.getElementById('musicAudio'); if (a.duration) a.currentTime = (Number(pct) / 100) * a.duration; }
-function musicClose() { const a = document.getElementById('musicAudio'); a.pause(); document.getElementById('musicBar').classList.add('hidden'); }
+function musicClose() {
+  const a = document.getElementById('musicAudio');
+  a.pause();
+  document.getElementById('musicBar').classList.add('hidden');
+  updateMusicUiState(false, null);
+}
 
 window.AlphaState = { driveItems: () => currentDriveItems };
 window.AlphaMusic = {

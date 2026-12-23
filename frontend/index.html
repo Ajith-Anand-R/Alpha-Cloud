@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#090d14" />
+  <meta name="theme-color" content="#070a10" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Alpha Cloud" />
@@ -11,8 +11,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="64x64" href="/static/assets/favicon-64.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/assets/apple-touch-icon.png" />
-  <link rel="manifest" href="/static/manifest.json?v=4" />
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="manifest" href="/static/manifest.json?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
@@ -78,7 +78,7 @@
   <div id="appView" class="app-shell hidden">
     <div id="sidebarBackdrop" class="sidebar-backdrop hidden" onclick="closeSidebar()"></div>
 
-    <!-- Navigation Sidebar (Desktop collapsible w/ tooltips, Mobile drawer) -->
+    <!-- Adaptive Collapsible Sidebar (Desktop) -->
     <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
       <div class="sidebar-top">
         <button type="button" class="sidebar-brand" onclick="switchTab('overview')" data-tooltip="Alpha Cloud" aria-label="Alpha Cloud home">
@@ -94,19 +94,14 @@
       </div>
 
       <div class="sidebar-scroll">
-        <div class="sidebar-section-label">Workspace</div>
+        <div class="sidebar-section-label">Library</div>
         <button type="button" class="nav-btn active" data-tab="overview" data-tooltip="Overview" aria-label="Overview" onclick="switchTab('overview')">
-          <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <svg class="ic" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>
           <span class="nav-label">Overview</span>
         </button>
-        <button type="button" class="nav-btn" data-tab="media" data-tooltip="Media" aria-label="Media" onclick="switchTab('media')">
-          <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><polygon points="10 9 16 12 10 15 10 9"/></svg>
-          <span class="nav-label">Media</span>
-          <span class="nav-count" id="navMediaCount">0</span>
-        </button>
-        <button type="button" class="nav-btn" data-tab="files" data-tooltip="Drive" aria-label="Drive" onclick="switchTab('files')">
+        <button type="button" class="nav-btn" data-tab="files" data-tooltip="Files" aria-label="Files" onclick="switchTab('files')">
           <svg class="ic" viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
-          <span class="nav-label">Drive</span>
+          <span class="nav-label">Files</span>
           <span class="nav-count" id="navFileCount">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="photos" data-tooltip="Photos" aria-label="Photos" onclick="switchTab('photos')">
@@ -114,17 +109,35 @@
           <span class="nav-label">Photos</span>
           <span class="nav-count" id="navPhotoCount">0</span>
         </button>
-        <button type="button" class="nav-btn" data-tab="cctv" data-tooltip="Live Cam" aria-label="Live Cam" onclick="switchTab('cctv')">
-          <svg class="ic" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
-          <span class="nav-label">Live Cam</span>
-          <span class="nav-count" id="navCamCount">0</span>
+
+        <div class="sidebar-section-label">Entertainment</div>
+        <button type="button" class="nav-btn" data-tab="media" data-tooltip="Movies & Series" aria-label="Movies and Series" onclick="switchTab('media')">
+          <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"/></svg>
+          <span class="nav-label">Movies</span>
+          <span class="nav-count" id="navMediaCount">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="music" data-tooltip="Music" aria-label="Music" onclick="switchTab('music')">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+          <span class="nav-label">Music</span>
+          <span class="nav-count" id="navMusicCount">0</span>
         </button>
 
-        <div class="sidebar-section-label">Infrastructure</div>
-        <button type="button" class="nav-btn" data-tab="whatsapp" data-tooltip="WhatsApp Vault" aria-label="WhatsApp Vault" onclick="switchTab('whatsapp')">
-          <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          <span class="nav-label">WhatsApp Vault</span>
-          <span class="nav-count" id="navVaultCount">0</span>
+        <div class="sidebar-section-label">Home &amp; Sync</div>
+        <button type="button" class="nav-btn" data-tab="cctv" data-tooltip="Camera" aria-label="Camera" onclick="switchTab('cctv')">
+          <svg class="ic" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
+          <span class="nav-label">Camera</span>
+          <span class="nav-count" id="navCamCount">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="devices" data-tooltip="Devices" aria-label="Devices" onclick="switchTab('devices')">
+          <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span class="nav-label">Devices</span>
+          <span class="nav-count" id="navDevCount">1</span>
+        </button>
+
+        <div class="sidebar-section-label">Administration</div>
+        <button type="button" class="nav-btn" data-tab="admin" data-tooltip="System Health" aria-label="System Health" onclick="switchTab('admin')">
+          <svg class="ic" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span class="nav-label">System Health</span>
         </button>
         <button type="button" class="nav-btn" data-tab="storage" data-tooltip="Storage" aria-label="Storage" onclick="switchTab('storage')">
           <svg class="ic" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
@@ -134,13 +147,11 @@
           <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 8 4 4-4 4"/><line x1="12" y1="16" x2="18" y2="16"/></svg>
           <span class="nav-label">Apps &amp; Logs</span>
         </button>
-        <button type="button" class="nav-btn" data-tab="devices" data-tooltip="Devices" aria-label="Devices" onclick="switchTab('devices')">
-          <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-          <span class="nav-label">Devices</span>
-          <span class="nav-count" id="navDevCount">1</span>
+        <button type="button" class="nav-btn" data-tab="whatsapp" data-tooltip="WhatsApp Vault" aria-label="WhatsApp Vault" onclick="switchTab('whatsapp')">
+          <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span class="nav-label">Vault</span>
+          <span class="nav-count" id="navVaultCount">0</span>
         </button>
-
-        <div class="sidebar-section-label">System</div>
         <button type="button" class="nav-btn" data-tab="security" data-tooltip="Security" aria-label="Security" onclick="switchTab('security')">
           <svg class="ic" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
           <span class="nav-label">Security</span>
@@ -191,6 +202,10 @@
             <kbd>⌘K</kbd>
           </button>
 
+          <button type="button" class="topbar-icon-btn topbar-hide-sm" onclick="openShortcutsModal()" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M7 13h10"/></svg>
+          </button>
+
           <button type="button" id="syncPill" class="sync-pill syncing" onclick="openSyncDrawer()" aria-label="Sync status" title="Live sync & devices">
             <span class="status-dot"></span>
             <span class="sync-text" id="syncPillText">Syncing</span>
@@ -211,354 +226,382 @@
 
       <main id="mainContent" class="content" tabindex="-1">
 
-        <!-- ========== 1. OVERVIEW ========== -->
+        <!-- ========== 1. OVERVIEW (LIBRARY HOME) ========== -->
         <section id="tab-overview" class="tab-panel" aria-labelledby="heroGreeting">
           <div class="overview-header">
             <div style="min-width:0;">
               <h1 class="overview-greeting" id="heroGreeting">Welcome back</h1>
-              <p class="overview-meta" id="heroMeta">Connecting to live host telemetry…</p>
+              <p class="overview-meta" id="heroMeta">Your private cloud — synced across every device</p>
             </div>
             <div class="overview-actions">
               <label class="btn primary" style="cursor:pointer;">
                 <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                <span>Upload Files</span>
+                <span>Upload</span>
                 <input type="file" multiple class="hidden" onchange="quickUpload(this.files); this.value='';" />
               </label>
-              <button type="button" onclick="switchTab('photos')">
-                <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/></svg>
-                <span>Photos</span>
+              <button type="button" onclick="switchTab('files'); openMkdirModal();">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                <span>New Folder</span>
               </button>
-              <button type="button" onclick="switchTab('cctv')">
-                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
-                <span>Live Cam</span>
+              <button type="button" onclick="scanStorage()">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                <span>Scan</span>
               </button>
             </div>
           </div>
 
-          <!-- Priority Metric Strip -->
-          <div class="kpi-grid">
-            <button type="button" class="kpi kpi-interactive" onclick="switchTab('storage')">
-              <div class="kpi-top">
-                <span class="kpi-label">Storage free</span>
-                <span class="badge" id="ovStorPct">--</span>
-              </div>
-              <div class="kpi-val" id="ovStorage">--</div>
-              <div class="kpi-sub" id="ovCounts">--</div>
-              <div class="kpi-bar"><div class="bar ok" id="ovStorBarWrap"><div id="ovStorBar" style="width:0%"></div></div></div>
+          <!-- Compact Personal Summary Strip -->
+          <div class="summary-strip">
+            <button type="button" class="summary-tile" onclick="switchTab('storage')">
+              <span class="item-icon brand"><svg class="ic ic-sm" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></span>
+              <span class="summary-tile-body">
+                <span class="summary-tile-label">Storage free</span>
+                <span class="summary-tile-val" id="ovSummaryStor">--</span>
+                <span class="summary-tile-sub" id="ovSummaryStorSub">--</span>
+                <span class="bar ok" id="ovSummaryStorBarWrap"><span id="ovSummaryStorBar" style="width:0%;display:block;height:100%;"></span></span>
+              </span>
             </button>
 
-            <button type="button" class="kpi kpi-interactive" onclick="switchTab('devices')">
-              <div class="kpi-top">
-                <span class="kpi-label">Devices</span>
-                <span class="status-dot online" id="ovDevDot"></span>
-              </div>
-              <div class="kpi-val" id="ovDevices">--</div>
-              <div class="kpi-sub" id="ovSyncMeta">Live sync mesh</div>
-              <div class="kpi-bar"><div class="bar"><div id="ovDevBar" style="width:0%"></div></div></div>
+            <button type="button" class="summary-tile" onclick="switchTab('photos')">
+              <span class="item-icon ok"><svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/></svg></span>
+              <span class="summary-tile-body">
+                <span class="summary-tile-label">Photos</span>
+                <span class="summary-tile-val" id="ovSummaryPhotos">--</span>
+                <span class="summary-tile-sub">Backed up &amp; indexed</span>
+              </span>
             </button>
 
-            <div class="kpi">
-              <div class="kpi-top">
-                <span class="kpi-label">Memory</span>
-                <span class="badge" id="ovCpuBadge">CPU --</span>
-              </div>
-              <div class="kpi-val" id="ovRamVal">--</div>
-              <div class="kpi-sub" id="ovMemDetail">--</div>
-              <div class="kpi-bar"><div class="bar" id="ovRamBarWrap"><div id="ovRamBar" style="width:0%"></div></div></div>
-            </div>
+            <button type="button" class="summary-tile" onclick="switchTab('media')">
+              <span class="item-icon purple"><svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16"/></svg></span>
+              <span class="summary-tile-body">
+                <span class="summary-tile-label">Cinema &amp; Music</span>
+                <span class="summary-tile-val" id="ovSummaryMedia">--</span>
+                <span class="summary-tile-sub" id="ovSummaryMediaSub">Ready to stream</span>
+              </span>
+            </button>
 
-            <div class="kpi">
-              <div class="kpi-top">
-                <span class="kpi-label">Power</span>
-                <span class="badge ok" id="thermalPill">Normal</span>
-              </div>
-              <div class="kpi-val" id="ovBattery">--</div>
-              <div class="kpi-sub" id="ovTemp">--</div>
-              <div class="kpi-bar"><div class="bar ok" id="ovBatBarWrap"><div id="ovBatBar" style="width:100%"></div></div></div>
-            </div>
+            <button type="button" class="summary-tile" onclick="switchTab('devices')">
+              <span class="item-icon info"><svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></span>
+              <span class="summary-tile-body">
+                <span class="summary-tile-label">Devices</span>
+                <span class="summary-tile-val" id="ovSummaryDevices">--</span>
+                <span class="summary-tile-sub" id="ovSummaryDevicesSub">Sync active</span>
+              </span>
+            </button>
           </div>
 
-          <!-- Primary Bento Grid -->
-          <div class="grid-asym">
-            <div class="card card-flush">
-              <div class="card-hdr">
-                <div>
-                  <h3>Synced Devices</h3>
-                  <div class="card-sub">Active sessions across your phones &amp; computers</div>
-                </div>
-                <button type="button" class="ghost sm" onclick="switchTab('devices')">Manage</button>
-              </div>
-              <div id="ovDevicesList" class="list-clean"></div>
+          <!-- Continue Watching Shelf (rendered dynamically when media exists) -->
+          <div id="ovContinueWrap" class="hidden">
+            <div class="section-hdr">
+              <h3 class="section-title">Continue Watching</h3>
+              <button type="button" class="section-link" onclick="switchTab('media')">Open Movies ›</button>
             </div>
-
-            <div class="card card-flush">
-              <div class="card-hdr">
-                <div>
-                  <h3>Activity</h3>
-                  <div class="card-sub">Recent sync events, grouped</div>
-                </div>
-                <span class="badge mono" id="ovFeedSeq">#0</span>
-              </div>
-              <div id="ovSyncFeed" class="list-clean"></div>
-            </div>
+            <div id="ovContinueShelf" class="media-shelf"></div>
           </div>
 
-          <!-- Secondary Grid (3-col on 1440+, 2-col on laptop, 1-col on mobile) -->
-          <div class="grid-2 overview-lower section-gap">
-            <div class="card card-flush">
-              <div class="card-hdr">
-                <h3>Services</h3>
-                <button type="button" class="ghost sm" onclick="loadOverview()">Refresh</button>
+          <!-- Main Library Asymmetric Grid -->
+          <div class="grid-asym section-gap">
+            <div class="stack-lg">
+              <!-- Recent Photos -->
+              <div>
+                <div class="section-hdr">
+                  <h3 class="section-title">Recent Photos</h3>
+                  <button type="button" class="section-link" onclick="switchTab('photos')">View all ›</button>
+                </div>
+                <div id="ovRecentPhotos" class="ov-photo-strip"></div>
               </div>
-              <div id="ovServices" class="list-clean"></div>
+
+              <!-- Recent Files -->
+              <div class="card card-flush">
+                <div class="card-hdr">
+                  <div>
+                    <h3>Recent Files</h3>
+                    <div class="card-sub">Quick access to your latest documents &amp; uploads</div>
+                  </div>
+                  <button type="button" class="ghost sm" onclick="switchTab('files')">Browse Files</button>
+                </div>
+                <div id="ovRecentFiles" class="list-clean"></div>
+              </div>
             </div>
 
-            <div class="card card-flush">
-              <div class="card-hdr">
-                <h3>Network Access</h3>
-                <button type="button" class="ghost sm" onclick="copyPrimaryAddress()">Copy URL</button>
-              </div>
-              <div id="ovNet" class="list-clean"></div>
-            </div>
+            <!-- Right Column: Health Summary + Activity + Devices -->
+            <div class="stack">
+              <button type="button" class="health-mini" onclick="switchTab('admin')">
+                <span class="item-icon ok" id="ovHealthIcon"><svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>
+                <span class="grow">
+                  <span class="item-title" style="display:block;" id="ovHealthTitle">System healthy</span>
+                  <span class="item-meta" style="display:block;" id="ovHealthSub">Open Administration for diagnostics &amp; logs</span>
+                </span>
+                <span class="badge ok" id="ovHealthBadge">OK</span>
+              </button>
 
-            <div class="card">
-              <div class="card-hdr">
-                <h3>Quick Actions</h3>
+              <div class="card card-flush">
+                <div class="card-hdr">
+                  <div>
+                    <h3>Recent Activity</h3>
+                    <div class="card-sub">Live sync events across devices</div>
+                  </div>
+                  <span class="badge mono" id="ovFeedSeq">#0</span>
+                </div>
+                <div id="ovSyncFeed" class="list-clean"></div>
               </div>
-              <div class="list-clean">
-                <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('files'); openMkdirModal();">
-                  <span class="item-icon brand"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg></span>
-                  <span class="grow">
-                    <span class="item-title" style="display:block;">New folder in Drive</span>
-                    <span class="item-meta" style="display:block;">Organize synced files</span>
-                  </span>
-                </button>
-                <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="scanStorage()">
-                  <span class="item-icon ok"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></span>
-                  <span class="grow">
-                    <span class="item-title" style="display:block;">Scan &amp; index storage</span>
-                    <span class="item-meta" style="display:block;">Discover new files &amp; media</span>
-                  </span>
-                </button>
-                <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="forceResync()">
-                  <span class="item-icon info"><svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>
-                  <span class="grow">
-                    <span class="item-title" style="display:block;">Sync all devices now</span>
-                    <span class="item-meta" style="display:block;">Refresh telemetry &amp; feed</span>
-                  </span>
-                </button>
+
+              <div class="card card-flush">
+                <div class="card-hdr">
+                  <h3>Camera &amp; Sync</h3>
+                  <button type="button" class="ghost sm" onclick="switchTab('cctv')">Open Camera</button>
+                </div>
+                <div id="ovQuickStatus" class="list-clean"></div>
               </div>
-              <details class="disclosure">
-                <summary>
-                  <svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                  Host technical details
-                </summary>
-                <div class="disclosure-body stack-sm mono muted" id="ovTechDetails" style="font-size:11.5px;">--</div>
-              </details>
             </div>
           </div>
         </section>
 
-        <!-- ========== 1B. NETFLIX-STYLE MEDIA ========== -->
-        <section id="tab-media" class="tab-panel hidden" aria-label="Media Library">
+        <!-- ========== 2. FILES (DRIVE) ========== -->
+        <section id="tab-files" class="tab-panel hidden files-surface" aria-label="Files">
+          <div id="filesDropOverlay" class="files-drop-overlay hidden" aria-hidden="true">
+            <div class="files-drop-box">
+              <svg class="ic ic-xl" style="color:var(--brand-bright);" viewBox="0 0 24 24"><path d="M4 14.9A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg>
+              <strong style="font-size:17px;">Drop files to upload</strong>
+              <span class="muted" style="font-size:13px;">Large files use fast resumable chunks</span>
+            </div>
+          </div>
+
+          <div class="between files-header-row" style="margin-bottom:12px;">
+            <div class="breadcrumb grow" id="filesBreadcrumb" aria-label="Folder path"></div>
+            <div class="row-nowrap">
+              <div class="search-box">
+                <svg class="ic ic-sm search-ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="fileSearchIn" type="search" placeholder="Search files… (/)" aria-label="Search files" onkeydown="if(event.key==='Enter') searchFiles()" oninput="toggleSearchClear('fileSearchIn','fileSearchClear')" />
+                <button type="button" id="fileSearchClear" class="search-clear hidden" onclick="clearFileSearch()" aria-label="Clear search">✕</button>
+              </div>
+              <div class="segmented shrink-0" role="group" aria-label="View mode">
+                <button type="button" id="driveViewGridBtn" class="active" onclick="setDriveView('grid')" aria-label="Grid view" title="Grid view">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                </button>
+                <button type="button" id="driveViewListBtn" onclick="setDriveView('list')" aria-label="List view" title="List view">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="drive-toolbar">
+            <div class="chip-bar" role="tablist" aria-label="File filters">
+              <button type="button" class="chip active" id="chipDriveAll" onclick="browsePath('/')">All Files</button>
+              <button type="button" class="chip" id="chipDriveRecent" onclick="loadRecentFiles()">Recent</button>
+              <button type="button" class="chip" id="chipDriveFav" onclick="loadFavFiles()">Favorites</button>
+              <button type="button" class="chip" id="chipDriveTrash" onclick="loadTrashFiles()">Trash</button>
+            </div>
+            <div class="row">
+              <select id="driveSortSel" aria-label="Sort files" onchange="setDriveSort(this.value)">
+                <option value="name_asc">Sort: Name (A–Z)</option>
+                <option value="date_desc">Sort: Newest</option>
+                <option value="size_desc">Sort: Largest</option>
+                <option value="type_asc">Sort: Type</option>
+              </select>
+              <select id="uploadVolSel" aria-label="Target storage volume"></select>
+              <select id="uploadVisSel" aria-label="Default upload visibility">
+                <option value="shared">Shared</option>
+                <option value="private">Private</option>
+              </select>
+              <button type="button" class="danger sm hidden" id="emptyTrashBtn" onclick="emptyTrash()">Empty Trash</button>
+              <button type="button" class="sm" onclick="openMkdirModal()">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                <span>New Folder</span>
+              </button>
+              <label class="btn primary sm" style="cursor:pointer;">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span>Upload</span>
+                <input id="fileUploadIn" type="file" multiple class="hidden" onchange="handleFileInput(this.files); this.value='';" />
+              </label>
+            </div>
+          </div>
+
+          <div class="drive-meta-row">
+            <div class="row" style="gap:6px;">
+              <button type="button" class="xs" onclick="V6UI.selectAllVisible()">Select All</button>
+              <button type="button" class="xs" onclick="V6UI.downloadFolderZip()">Download ZIP</button>
+              <button type="button" class="xs" onclick="V6UI.runUnifiedFtsPrompt()">Deep Search</button>
+              <span class="muted topbar-hide-sm" style="font-size:12px;margin-left:4px;">Drag &amp; drop anywhere to upload · Right-click for actions</span>
+            </div>
+            <div id="driveBatchBar" class="batch-bar hidden">
+              <span id="driveBatchCount" class="badge brand">0 selected</span>
+              <button type="button" class="xs primary" onclick="V6UI.downloadSelectedZip()">ZIP</button>
+              <button type="button" class="xs" onclick="V6UI.runBatch('move')">Move</button>
+              <button type="button" class="xs" onclick="V6UI.runBatch('visibility')">ACL</button>
+              <button type="button" class="xs" id="batchTrashBtn" onclick="V6UI.runBatch('trash')">Trash</button>
+              <button type="button" class="xs hidden" id="batchRestoreBtn" onclick="V6UI.runBatch('restore')">Restore</button>
+              <button type="button" class="xs danger" onclick="V6UI.runBatch('delete')">Delete</button>
+              <button type="button" class="xs ghost" onclick="V6UI.clearSelection()">Clear</button>
+            </div>
+          </div>
+
+          <div id="filesGridView" class="file-grid"></div>
+          <div id="filesListView" class="card card-flush hidden">
+            <div class="table-wrap desktop-table">
+              <table>
+                <thead><tr><th>Name</th><th>Volume</th><th>Size</th><th>Modified</th><th style="text-align:right;">Actions</th></tr></thead>
+                <tbody id="filesBody"></tbody>
+              </table>
+            </div>
+            <div id="filesMobileList" class="mobile-list"></div>
+          </div>
+        </section>
+
+        <!-- ========== 3. PHOTOS (IMMERSIVE GALLERY) ========== -->
+        <section id="tab-photos" class="tab-panel hidden" aria-label="Photos">
           <div class="view-header">
             <div>
-              <h2 class="view-title">Media</h2>
-              <p class="view-sub">Movies, series &amp; music streamed directly from your cloud</p>
+              <h2 class="view-title">Photos</h2>
+              <p class="view-sub" id="photosSubMeta">EXIF timeline, albums &amp; deduplicated backup</p>
+            </div>
+            <div class="row">
+              <div class="search-box">
+                <svg class="ic ic-sm search-ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="photoSearchIn" type="search" placeholder="Search photos or camera…" aria-label="Search photos" onkeydown="if(event.key==='Enter') loadPhotos()" oninput="toggleSearchClear('photoSearchIn','photoSearchClear')" />
+                <button type="button" id="photoSearchClear" class="search-clear hidden" onclick="clearPhotoSearch()" aria-label="Clear search">✕</button>
+              </div>
+              <div class="segmented" role="group" aria-label="Grid density">
+                <button type="button" data-density="compact" onclick="setPhotoDensity('compact')" title="Compact">S</button>
+                <button type="button" data-density="comfortable" class="active" onclick="setPhotoDensity('comfortable')" title="Comfortable">M</button>
+                <button type="button" data-density="spacious" onclick="setPhotoDensity('spacious')" title="Spacious">L</button>
+              </div>
+              <label class="btn primary sm" style="cursor:pointer;">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span>Backup</span>
+                <input type="file" accept="image/*,video/*" multiple class="hidden" onchange="backupPhotos(this.files); this.value='';" />
+              </label>
+            </div>
+          </div>
+
+          <div class="drive-toolbar">
+            <div id="albumChips" class="chip-bar"></div>
+            <div class="row" style="gap:6px;">
+              <button type="button" class="sm" onclick="openNewAlbumModal()">+ Album</button>
+              <button type="button" class="sm" onclick="V6UI.organizePhotosByDate()">Organize</button>
+              <button type="button" class="sm" onclick="V6UI.findSimilarPhotos()">Duplicates</button>
+              <button type="button" class="danger sm hidden" id="deleteAlbumBtn" onclick="deleteSelectedAlbum()">Delete Album</button>
+            </div>
+          </div>
+
+          <div id="backupStatusWrap" class="card hidden" style="margin-bottom:14px;padding:12px 16px;">
+            <div class="between" style="font-size:12.5px;margin-bottom:6px;">
+              <span id="backupStatus" class="text-sec"></span>
+              <span id="backupPct" class="mono muted tnum">0%</span>
+            </div>
+            <div class="bar"><div id="backupBar" style="width:0%"></div></div>
+          </div>
+
+          <div id="photosContainer"></div>
+        </section>
+
+        <!-- ========== 4. MOVIES (CINEMA) ========== -->
+        <section id="tab-media" class="tab-panel hidden" aria-label="Movies and Series">
+          <div class="view-header">
+            <div>
+              <h2 class="view-title">Movies &amp; Series</h2>
+              <p class="view-sub">Direct-play cinema with subtitles, HLS &amp; watch sync</p>
             </div>
             <div class="row">
               <button type="button" class="sm" onclick="scanMediaLibrary()">Scan Library</button>
               <button type="button" class="sm" onclick="openCastModal()">Cast / TV</button>
               <label class="btn primary sm" style="cursor:pointer;">
-                <span>Upload Media</span>
-                <input type="file" accept="video/*,audio/*,.srt,.vtt,.mkv" multiple class="hidden" onchange="uploadMediaFiles(this.files); this.value='';" />
+                <span>Upload Video</span>
+                <input type="file" accept="video/*,.srt,.vtt,.mkv" multiple class="hidden" onchange="uploadMediaFiles(this.files); this.value='';" />
               </label>
             </div>
           </div>
 
           <div id="mediaHero" class="media-hero hidden"></div>
           <div id="mediaShelves"></div>
-          <div class="card card-flush section-gap">
-            <div class="card-hdr">
-              <div>
-                <h3>Music Playlists</h3>
-                <div class="card-sub">Organize audio tracks with shuffle &amp; repeat</div>
-              </div>
-              <div class="row" style="gap:6px;">
-                <button type="button" class="xs" id="plShuffleBtn" onclick="V6UI.toggleShuffle()">Shuffle</button>
-                <button type="button" class="xs" id="plRepeatBtn" onclick="V6UI.toggleRepeat()">Repeat</button>
-                <button type="button" class="xs primary" onclick="V6UI.createPlaylistPrompt()">+ Playlist</button>
-              </div>
-            </div>
-            <div id="mediaPlaylistsBox" class="list-clean"></div>
-          </div>
           <div id="mediaEmpty" class="card hidden">
             <div class="empty-state">
-              <div class="empty-icon"><svg class="ic ic-lg" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><polygon points="10 9 16 12 10 15 10 9"/></svg></div>
-              <strong>Your media library is ready</strong>
-              <span>Place files in <code>/Movies/Title (Year)/</code>, <code>/Series/Show/Season 01/Show.S01E01.mp4</code>, or <code>/Music/Artist/Album/01 - Track.mp3</code>, then tap Scan Library.</span>
+              <div class="empty-icon"><svg class="ic ic-lg" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16"/></svg></div>
+              <strong>Your cinema library is ready</strong>
+              <span>Place videos in <code>/Movies/Title (Year)/</code> or <code>/Series/Show/Season 01/</code>, then tap Scan Library.</span>
               <div class="row" style="margin-top:8px;">
                 <button type="button" class="primary sm" onclick="scanMediaLibrary()">Scan Library</button>
-                <button type="button" class="sm" onclick="switchTab('files')">Open Drive</button>
+                <button type="button" class="sm" onclick="switchTab('files')">Open Files</button>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- ========== 2. DRIVE / FILES ========== -->
-        <section id="tab-files" class="tab-panel hidden" aria-label="Drive">
-          <div class="card">
+        <!-- ========== 5. MUSIC (DEDICATED FLAGSHIP VIEW) ========== -->
+        <section id="tab-music" class="tab-panel hidden" aria-label="Music">
+          <div class="view-header">
+            <div>
+              <h2 class="view-title">Music</h2>
+              <p class="view-sub">Lossless &amp; mobile-ready streaming with lock-screen controls</p>
+            </div>
+            <div class="row">
+              <div class="search-box">
+                <svg class="ic ic-sm search-ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="musicSearchIn" type="search" placeholder="Filter tracks or artists…" aria-label="Filter music" oninput="renderMusicPage()" />
+              </div>
+              <label class="btn primary sm" style="cursor:pointer;">
+                <span>Upload Audio</span>
+                <input type="file" accept="audio/*" multiple class="hidden" onchange="uploadMediaFiles(this.files); this.value='';" />
+              </label>
+            </div>
+          </div>
+
+          <div class="music-hero">
+            <div class="music-hero-art">
+              <svg class="ic" style="width:40px;height:40px;" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            </div>
+            <div class="grow">
+              <div class="media-hero-eyebrow" id="musicHeroEyebrow">Personal Audio Library</div>
+              <h3 class="view-title" id="musicHeroTitle" style="margin-top:2px;">Ready to play</h3>
+              <p class="view-sub" id="musicHeroSub">Play all tracks, shuffle, or build custom playlists</p>
+              <div class="row" style="margin-top:12px;">
+                <button type="button" class="primary sm" onclick="musicPlayAll()">Play All</button>
+                <button type="button" class="sm" id="plShuffleBtn" onclick="V6UI.toggleShuffle()">Shuffle</button>
+                <button type="button" class="sm" id="plRepeatBtn" onclick="V6UI.toggleRepeat()">Repeat</button>
+                <button type="button" class="sm" onclick="openMusicQueueModal()">Queue</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-hdr">
+            <h3 class="section-title">Playlists</h3>
+            <button type="button" class="sm primary" onclick="V6UI.createPlaylistPrompt()">+ New Playlist</button>
+          </div>
+          <div id="mediaPlaylistsBox" class="list-clean card card-flush" style="margin-bottom:20px;"></div>
+
+          <div class="card card-flush">
             <div class="card-hdr">
-              <div class="breadcrumb grow" id="filesBreadcrumb" aria-label="Folder path"></div>
-              <div class="row-nowrap">
-                <div class="search-box">
-                  <svg class="ic ic-sm search-ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                  <input id="fileSearchIn" type="search" placeholder="Search Drive…" aria-label="Search files" onkeydown="if(event.key==='Enter') searchFiles()" oninput="toggleSearchClear('fileSearchIn','fileSearchClear')" />
-                  <button type="button" id="fileSearchClear" class="search-clear hidden" onclick="clearFileSearch()" aria-label="Clear search">✕</button>
-                </div>
-                <div class="segmented shrink-0" role="group" aria-label="View mode">
-                  <button type="button" id="driveViewGridBtn" class="active" onclick="setDriveView('grid')" aria-label="Grid view" title="Grid view">
-                    <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-                  </button>
-                  <button type="button" id="driveViewListBtn" onclick="setDriveView('list')" aria-label="List view" title="List view">
-                    <svg class="ic ic-sm" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-                  </button>
-                </div>
-              </div>
+              <h3>All Tracks</h3>
+              <span class="muted tnum" id="musicTracksCount" style="font-size:12px;">0 tracks</span>
             </div>
-
-            <div class="drive-toolbar">
-              <div class="chip-bar" role="tablist" aria-label="File filters">
-                <button type="button" class="chip active" id="chipDriveAll" onclick="browsePath('/')">All Files</button>
-                <button type="button" class="chip" id="chipDriveRecent" onclick="loadRecentFiles()">Recent</button>
-                <button type="button" class="chip" id="chipDriveFav" onclick="loadFavFiles()">Favorites</button>
-                <button type="button" class="chip" id="chipDriveTrash" onclick="loadTrashFiles()">Trash</button>
-              </div>
-              <div class="row">
-                <select id="uploadVolSel" aria-label="Target storage volume"></select>
-                <select id="uploadVisSel" aria-label="Default upload visibility">
-                  <option value="shared">Shared (All users)</option>
-                  <option value="private">Private (Only me)</option>
-                </select>
-                <button type="button" class="danger sm hidden" id="emptyTrashBtn" onclick="emptyTrash()">
-                  <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
-                  <span>Empty Trash</span>
-                </button>
-                <button type="button" class="sm" onclick="openMkdirModal()">
-                  <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
-                  <span>New Folder</span>
-                </button>
-                <label class="btn primary sm" style="cursor:pointer;">
-                  <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                  <span>Upload</span>
-                  <input id="fileUploadIn" type="file" multiple class="hidden" onchange="handleFileInput(this.files); this.value='';" />
-                </label>
-              </div>
-            </div>
-
-            <div id="dropZone" class="dropzone" role="button" tabindex="0" onclick="document.getElementById('fileUploadIn').click()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();document.getElementById('fileUploadIn').click();}">
-              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M4 14.9A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg>
-              <span>Drop files here or tap to upload (resumable chunks for large files)</span>
-            </div>
-
-            <div class="row" style="margin:8px 0;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-              <div class="row" style="gap:6px;">
-                <button type="button" class="xs" onclick="V6UI.selectAllVisible()">Select All</button>
-                <button type="button" class="xs" onclick="V6UI.downloadFolderZip()">Download Folder ZIP</button>
-                <button type="button" class="xs" onclick="V6UI.runUnifiedFtsPrompt()">FTS5 Search</button>
-              </div>
-              <div id="driveBatchBar" class="row hidden" style="gap:6px;flex-wrap:wrap;">
-                <span id="driveBatchCount" class="badge brand">0 selected</span>
-                <button type="button" class="xs primary" onclick="V6UI.downloadSelectedZip()">ZIP</button>
-                <button type="button" class="xs" onclick="V6UI.runBatch('move')">Move</button>
-                <button type="button" class="xs" onclick="V6UI.runBatch('visibility')">ACL</button>
-                <button type="button" class="xs" id="batchTrashBtn" onclick="V6UI.runBatch('trash')">Trash</button>
-                <button type="button" class="xs hidden" id="batchRestoreBtn" onclick="V6UI.runBatch('restore')">Restore</button>
-                <button type="button" class="xs danger" onclick="V6UI.runBatch('delete')">Delete</button>
-                <button type="button" class="xs ghost" onclick="V6UI.clearSelection()">Clear</button>
-              </div>
-            </div>
-
-            <div id="filesGridView" class="file-grid"></div>
-            <div id="filesListView" class="hidden">
-              <div class="table-wrap desktop-table">
-                <table>
-                  <thead><tr><th>Name</th><th>Volume</th><th>Size</th><th>Modified</th><th style="text-align:right;">Actions</th></tr></thead>
-                  <tbody id="filesBody"></tbody>
-                </table>
-              </div>
-              <div id="filesMobileList" class="mobile-list"></div>
-            </div>
+            <div id="musicTracksList" class="list-clean"></div>
           </div>
         </section>
 
-        <!-- ========== 3. PHOTOS ========== -->
-        <section id="tab-photos" class="tab-panel hidden" aria-label="Photos">
-          <div class="card">
-            <div class="card-hdr">
-              <div class="row">
-                <h3>Photos &amp; Videos</h3>
-                <button type="button" class="sm" onclick="openNewAlbumModal()">+ Album</button>
-                <button type="button" class="sm" onclick="V6UI.organizePhotosByDate()">Organize YYYY/MM</button>
-                <button type="button" class="sm" onclick="V6UI.findSimilarPhotos()">Find Similar</button>
-                <button type="button" class="danger sm hidden" id="deleteAlbumBtn" onclick="deleteSelectedAlbum()">Delete Album</button>
-              </div>
-              <div class="row">
-                <div class="search-box">
-                  <svg class="ic ic-sm search-ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                  <input id="photoSearchIn" type="search" placeholder="Search photos or camera…" aria-label="Search photos" onkeydown="if(event.key==='Enter') loadPhotos()" oninput="toggleSearchClear('photoSearchIn','photoSearchClear')" />
-                  <button type="button" id="photoSearchClear" class="search-clear hidden" onclick="clearPhotoSearch()" aria-label="Clear search">✕</button>
-                </div>
-                <div class="segmented" role="group" aria-label="Grid density">
-                  <button type="button" data-density="compact" onclick="setPhotoDensity('compact')" title="Compact">S</button>
-                  <button type="button" data-density="comfortable" class="active" onclick="setPhotoDensity('comfortable')" title="Comfortable">M</button>
-                  <button type="button" data-density="spacious" onclick="setPhotoDensity('spacious')" title="Spacious">L</button>
-                </div>
-                <label class="btn primary sm" style="cursor:pointer;">
-                  <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                  <span>Backup</span>
-                  <input type="file" accept="image/*,video/*" multiple class="hidden" onchange="backupPhotos(this.files); this.value='';" />
-                </label>
-              </div>
+        <!-- ========== 6. CAMERA (LIVE CAM) ========== -->
+        <section id="tab-cctv" class="tab-panel hidden" aria-label="Camera">
+          <div class="view-header">
+            <div class="row">
+              <h2 class="view-title">Camera</h2>
+              <select id="camSelect" onchange="selectCamera(this.value)" aria-label="Select camera"></select>
+              <span id="camOnlineBadge" class="badge warn">--</span>
+              <span id="camProtoBadge" class="badge hidden">--</span>
+              <span id="camTamperBadge" class="badge danger hidden">TAMPER</span>
             </div>
-
-            <div id="albumChips" class="chip-bar" style="margin-bottom:12px;"></div>
-            <div id="backupStatusWrap" class="hidden" style="margin-bottom:14px;">
-              <div class="between" style="font-size:12.5px;margin-bottom:6px;">
-                <span id="backupStatus" class="text-sec"></span>
-                <span id="backupPct" class="mono muted tnum">0%</span>
-              </div>
-              <div class="bar"><div id="backupBar" style="width:0%"></div></div>
+            <div class="row" id="camBackupActions">
+              <button type="button" class="sm" onclick="toggleCctvFullscreen()">Fullscreen</button>
+              <button type="button" class="sm" onclick="refreshAllCameraData()">Refresh</button>
+              <button type="button" class="sm" id="camCredentialsButton" onclick="openCamCredsModal()">Auth</button>
+              <button type="button" class="sm" id="camRetentionButton" onclick="openRetentionModal()">Retention</button>
+              <button type="button" class="sm" id="camPairButton" onclick="createCamPairingPin()">Pair PIN</button>
             </div>
-
-            <div id="photosContainer"></div>
           </div>
-        </section>
 
-        <!-- ========== 4. LIVE CAM / CCTV ========== -->
-        <section id="tab-cctv" class="tab-panel hidden" aria-label="Live Cam">
-          <div class="card">
-            <div class="card-hdr">
-              <div class="row">
-                <h3>Live Camera</h3>
-                <select id="camSelect" onchange="selectCamera(this.value)" aria-label="Select camera"></select>
-                <span id="camOnlineBadge" class="badge warn">--</span>
-                <span id="camProtoBadge" class="badge hidden">--</span>
-                <span id="camTamperBadge" class="badge danger hidden">TAMPER</span>
-              </div>
-              <div class="row" id="camBackupActions">
-                <button type="button" class="sm" onclick="toggleCctvFullscreen()">Fullscreen</button>
-                <button type="button" class="sm" onclick="refreshAllCameraData()">Refresh</button>
-                <button type="button" class="sm" id="camCredentialsButton" onclick="openCamCredsModal()">Camera Auth</button>
-                <button type="button" class="sm" id="camRetentionButton" onclick="openRetentionModal()">Retention</button>
-                <button type="button" class="sm" id="camPairButton" onclick="createCamPairingPin()">Pair PIN</button>
-              </div>
-            </div>
-
-            <div id="camSetupHint" class="empty-state hidden" style="padding:24px;">
-              <strong>No Alpha Cam source configured yet</strong>
-              <span class="muted" style="max-width:560px;">Add your camera phone to <code>configs/cloudhub.json</code> and restart Alpha Cloud to unlock live video, controls, events, and backups.</span>
-              <pre class="cctv-code-box mono">"cctv": {
+          <div id="camSetupHint" class="card empty-state hidden">
+            <strong>No Alpha Cam source configured yet</strong>
+            <span class="muted" style="max-width:560px;">Add your camera phone to <code>configs/cloudhub.json</code> and restart Alpha Cloud to unlock live video, controls, events, and backups.</span>
+            <pre class="cctv-code-box mono">"cctv": {
   "cameras": [
     {
       "id": "m01-core",
@@ -572,54 +615,52 @@
   ],
   "backup_interval_seconds": 0
 }</pre>
+          </div>
+
+          <div id="camMainPanel" class="card">
+            <div class="cctv-stage" id="cctvStage">
+              <div class="cctv-hud-top">
+                <span class="hud-pill" id="cctvHudLive"><span class="status-dot"></span> STANDBY</span>
+                <span class="hud-pill mono" id="cctvHudStats">--</span>
+              </div>
+              <video id="cctvRtcVideo" class="hidden" autoplay playsinline controls muted></video>
+              <img id="cctvImg" alt="Live camera feed" />
+              <div class="cctv-placeholder" id="cctvPlaceholder">
+                <svg class="ic ic-xl" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
+                <strong style="color:#f3f6fb;font-size:15px;">Ready to stream</strong>
+                <span style="font-size:13px;">Start WebRTC or MJPEG live view, or take a snapshot</span>
+              </div>
+              <div class="cctv-hud-bot">
+                <span class="hud-pill mono" id="camTelemetry">--</span>
+              </div>
             </div>
 
-            <div id="camMainPanel">
-              <div class="cctv-stage" id="cctvStage">
-                <div class="cctv-hud-top">
-                  <span class="hud-pill" id="cctvHudLive"><span class="status-dot"></span> STANDBY</span>
-                  <span class="hud-pill mono" id="cctvHudStats">--</span>
-                </div>
-                <video id="cctvRtcVideo" class="hidden" autoplay playsinline controls muted></video>
-                <img id="cctvImg" alt="Live camera feed" />
-                <div class="cctv-placeholder" id="cctvPlaceholder">
-                  <svg class="ic ic-xl" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
-                  <strong style="color:#e2e8f0;font-size:15px;">Ready to stream</strong>
-                  <span style="font-size:13px;">Start WebRTC or MJPEG live view, or take a snapshot</span>
-                </div>
-                <div class="cctv-hud-bot">
-                  <span class="hud-pill mono" id="camTelemetry">--</span>
-                </div>
-              </div>
-
-              <div class="control-dock">
-                <button type="button" class="sm primary" id="cctvStartBtn" onclick="startLiveCctv()">Start Live</button>
-                <button type="button" class="sm" id="cctvStopBtn" onclick="stopLiveCctv(true)">Stop Cam</button>
-                <button type="button" class="sm" id="cctvModeBtn" onclick="toggleCctvTransport()">Mode: WebRTC</button>
-                <button type="button" class="sm" id="cctvMuteBtn" onclick="toggleCctvAudio()">Unmute</button>
-                <button type="button" class="sm" id="cctvTalkBtn" onclick="toggleCctvTalk()">Talk</button>
-                <button type="button" class="sm" onclick="snapCctv()">Snapshot</button>
-                <button type="button" class="sm" id="cctvFlipBtn" onclick="camControl('switch_camera')">Flip Lens</button>
-                <button type="button" class="sm" id="cctvTorchBtn" onclick="camControl('toggle_torch')">Torch</button>
-                <button type="button" class="sm" id="cctvNightBtn" onclick="camControl('set_night_mode')">Night Mode</button>
-                <button type="button" class="sm" onclick="camControl('request_keyframe')">Keyframe</button>
-                <select id="camProfileSel" aria-label="Stream quality profile" onchange="camControl('set_profile',{profile:this.value})">
-                  <option value="ultra_eco">Ultra Eco · 240p 5fps</option>
-                  <option value="eco">Eco · 480p 10fps</option>
-                  <option value="balanced">Balanced · 480p 15fps</option>
-                  <option value="high">High · 720p 15fps</option>
-                </select>
-                <select id="camRotSel" aria-label="Rotation" onchange="camControl('set_params',{rotationDegrees:parseInt(this.value,10)})">
-                  <option value="0">0°</option>
-                  <option value="90">90°</option>
-                  <option value="180">180°</option>
-                  <option value="270">270°</option>
-                </select>
-                <div class="grow topbar-hide-sm"></div>
-                <button type="button" class="sm primary" id="camBackupButton" onclick="syncCamRecordings()">Back up now</button>
-              </div>
-              <div id="camBackupStatus" class="muted" role="status" style="margin-top:8px;font-size:12px;"></div>
+            <div class="control-dock">
+              <button type="button" class="sm primary" id="cctvStartBtn" onclick="startLiveCctv()">Start Live</button>
+              <button type="button" class="sm" id="cctvStopBtn" onclick="stopLiveCctv(true)">Stop</button>
+              <button type="button" class="sm" id="cctvModeBtn" onclick="toggleCctvTransport()">WebRTC</button>
+              <button type="button" class="sm" id="cctvMuteBtn" onclick="toggleCctvAudio()">Unmute</button>
+              <button type="button" class="sm" id="cctvTalkBtn" onclick="toggleCctvTalk()">Talk</button>
+              <button type="button" class="sm" onclick="snapCctv()">Snapshot</button>
+              <button type="button" class="sm" id="cctvFlipBtn" onclick="camControl('switch_camera')">Flip</button>
+              <button type="button" class="sm" id="cctvTorchBtn" onclick="camControl('toggle_torch')">Torch</button>
+              <button type="button" class="sm" id="cctvNightBtn" onclick="camControl('set_night_mode')">Night</button>
+              <button type="button" class="sm" onclick="camControl('request_keyframe')">Keyframe</button>
+              <select id="camProfileSel" aria-label="Stream quality profile" onchange="camControl('set_profile',{profile:this.value})">
+                <option value="ultra_eco">Ultra Eco · 240p</option>
+                <option value="eco">Eco · 480p 10fps</option>
+                <option value="balanced">Balanced · 480p</option>
+                <option value="high">High · 720p</option>
+              </select>
+              <select id="camRotSel" aria-label="Rotation" onchange="camControl('set_params',{rotationDegrees:parseInt(this.value,10)})">
+                <option value="0">0°</option>
+                <option value="90">90°</option>
+                <option value="180">180°</option>
+                <option value="270">270°</option>
+              </select>
+              <button type="button" class="sm primary" id="camBackupButton" onclick="syncCamRecordings()" style="margin-left:auto;">Back up now</button>
             </div>
+            <div id="camBackupStatus" class="muted" role="status" style="margin-top:8px;font-size:12px;"></div>
           </div>
 
           <div class="card section-gap" id="camTelemetryCard">
@@ -633,90 +674,17 @@
             </div>
           </div>
 
-          <div class="card section-gap" id="camControlsCard">
-            <div class="card-hdr">
-              <h3>Camera Controls &amp; Settings</h3>
-              <div class="row">
-                <button type="button" class="sm" onclick="copyCamRtspUrl()">Copy RTSP</button>
-                <button type="button" class="sm" onclick="openCamZonesModal()">ROI Zones</button>
-                <button type="button" class="sm" onclick="openCamSyncUrlModal()">Sync URL</button>
-                <button type="button" class="sm" onclick="camControl('sync_to_nvr')">Trigger Phone Sync</button>
-                <button type="button" class="sm" onclick="openCamWebRtcModal()">WebRTC Settings</button>
-              </div>
-            </div>
-            <div class="muted mono" id="camRtspLine" style="font-size:11px;margin-bottom:10px;"></div>
-            <div class="cctv-ctrl-grid">
-              <div>
-                <div class="cctv-ctrl-row">
-                  <span>Digital Zoom (<strong id="camZoomVal">1.0×</strong>)</span>
-                  <input id="camZoomRng" type="range" min="1" max="4" step="0.2" value="1" oninput="document.getElementById('camZoomVal').textContent=Number(this.value).toFixed(1)+'×'" onchange="camControl('set_zoom',{zoom:parseFloat(this.value)})" />
-                </div>
-                <div class="cctv-ctrl-row">
-                  <span>Exposure (<strong id="camExpVal">0</strong>)</span>
-                  <input id="camExpRng" type="range" min="-4" max="4" step="1" value="0" oninput="document.getElementById('camExpVal').textContent=this.value" onchange="camControl('set_exposure',{value:parseInt(this.value,10)})" />
-                </div>
-                <div class="cctv-ctrl-row">
-                  <span>Custom W×H / FPS</span>
-                  <div class="row" style="gap:6px;">
-                    <input id="camWidthIn" type="number" min="176" max="1920" step="16" style="width:66px;" aria-label="Width" placeholder="W" />
-                    <input id="camHeightIn" type="number" min="144" max="1080" step="16" style="width:66px;" aria-label="Height" placeholder="H" />
-                    <input id="camFpsIn" type="number" min="1" max="30" step="1" style="width:52px;" aria-label="FPS" placeholder="FPS" />
-                    <button type="button" class="sm" onclick="applyCamCustomRes()">Set</button>
-                  </div>
-                </div>
-                <div class="cctv-ctrl-row">
-                  <span>Bitrate / MJPEG Q</span>
-                  <div class="row" style="gap:6px;">
-                    <input id="camBitrateIn" type="number" min="100" max="4000" step="50" style="width:82px;" aria-label="Bitrate kbps" placeholder="kbps" />
-                    <input id="camQualityIn" type="number" min="20" max="95" step="5" style="width:64px;" aria-label="MJPEG quality" placeholder="Q" />
-                    <button type="button" class="sm" onclick="applyCamEncodeParams()">Apply</button>
-                  </div>
-                </div>
-                <div class="cctv-ctrl-row">
-                  <label for="camAdaptiveChk">Adaptive Bitrate</label>
-                  <input id="camAdaptiveChk" type="checkbox" onchange="camControl('set_adaptive',{enabled:this.checked})" />
-                </div>
-              </div>
-              <div>
-                <div class="cctv-ctrl-row">
-                  <label for="camMotionChk">Motion Detection &amp; Tamper</label>
-                  <div class="row" style="gap:10px;">
-                    <input id="camMotionChk" type="checkbox" title="Motion detection" onchange="saveCamMotion()" />
-                    <label style="font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:4px;"><input id="camTamperChk" type="checkbox" onchange="saveCamMotion()" /> Tamper</label>
-                  </div>
-                </div>
-                <div class="cctv-ctrl-row">
-                  <span>Motion Sensitivity (<strong id="camSensVal">50</strong>)</span>
-                  <input id="camSensRng" type="range" min="1" max="100" step="1" value="50" oninput="document.getElementById('camSensVal').textContent=this.value" onchange="saveCamMotion()" />
-                </div>
-                <div class="cctv-ctrl-row">
-                  <label for="camEdgeAiChk">Edge AI Object Detection</label>
-                  <input id="camEdgeAiChk" type="checkbox" onchange="camControl('set_edge_ai',{enabled:this.checked})" />
-                </div>
-                <div class="cctv-ctrl-row">
-                  <label for="camAudioChk">Audio / Two-Way Ready</label>
-                  <div class="row" style="gap:10px;">
-                    <label style="font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:4px;"><input id="camAudioChk" type="checkbox" onchange="saveCamAudio()" /> Mic</label>
-                    <label style="font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:4px;"><input id="camTwoWayChk" type="checkbox" onchange="saveCamAudio()" /> 2-Way</label>
-                  </div>
-                </div>
-                <div class="cctv-ctrl-row">
-                  <label for="camRecModeSel">Phone Recording Mode</label>
-                  <select id="camRecModeSel" onchange="camControl('set_recording',{mode:this.value})">
-                    <option value="off">Off</option>
-                    <option value="continuous">Continuous</option>
-                    <option value="motion">Motion</option>
-                    <option value="ai">Edge AI</option>
-                    <option value="scheduled">Scheduled</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-          </div>
-
           <div class="card card-flush section-gap" id="camEventsCard">
-            <div class="card-hdr">
-              <h3>Motion &amp; AI Events</h3>
+            <div class="card-hdr card-hdr-wrap">
+              <div class="row">
+                <h3>Motion &amp; AI Events</h3>
+                <div class="chip-bar" id="camEventFilterBar">
+                  <button type="button" class="chip active" data-evf="all" onclick="setCamEventFilter('all')">All</button>
+                  <button type="button" class="chip" data-evf="motion" onclick="setCamEventFilter('motion')">Motion</button>
+                  <button type="button" class="chip" data-evf="ai" onclick="setCamEventFilter('ai')">AI</button>
+                  <button type="button" class="chip" data-evf="tamper" onclick="setCamEventFilter('tamper')">Tamper</button>
+                </div>
+              </div>
               <button type="button" class="ghost sm" onclick="loadCamEvents()">Refresh</button>
             </div>
             <div id="camEventsBox" class="cctv-events-grid"></div>
@@ -725,181 +693,101 @@
           <div class="grid-2 section-gap">
             <div class="card card-flush" id="camRemoteRecsCard">
               <div class="card-hdr">
-                <h3>Phone Recordings (Alpha Cam)</h3>
+                <h3>Phone Recordings</h3>
                 <button type="button" class="ghost sm" onclick="loadRemoteCamRecordings()">Refresh</button>
               </div>
               <div id="camRemoteRecsBox" class="list-clean"></div>
             </div>
             <div class="card card-flush">
               <div class="card-hdr">
-                <h3>Archived Backups (Alpha Cloud)</h3>
+                <h3>Archived Backups</h3>
                 <button type="button" class="ghost sm" onclick="loadCamRecordings()">Refresh</button>
               </div>
               <div id="camRecsBox" class="list-clean"></div>
             </div>
           </div>
-        </section>
 
-        <!-- ========== 5. STORAGE ========== -->
-        <section id="tab-storage" class="tab-panel hidden" aria-label="Storage">
-          <div class="card">
-            <div class="card-hdr">
-              <div>
-                <h3>Storage Pool</h3>
-                <div class="card-sub tnum" id="storagePoolSummary">Aggregated across connected volumes</div>
-              </div>
-              <div class="row">
-                <button type="button" class="sm" id="scanStorageBtn" onclick="scanStorage()">Scan &amp; Index</button>
-                <button type="button" class="sm" onclick="startIntegrityScan()">Verify Integrity</button>
-                <button type="button" class="sm" onclick="loadDuplicates()">Find Duplicates</button>
-              </div>
-            </div>
-            <div id="storageStackedBar" class="stacked-bar" style="margin-bottom:10px;"></div>
-            <div id="storageLegend" class="row" style="font-size:12px;color:var(--text-sec);"></div>
-          </div>
-
-          <div id="volumesGrid" class="grid-2 section-gap"></div>
-
-          <div id="dupsCard" class="card card-flush hidden section-gap">
-            <div class="card-hdr">
-              <h3>Duplicate Files (SHA-256)</h3>
-              <button type="button" class="ghost sm" onclick="document.getElementById('dupsCard').classList.add('hidden')">Dismiss</button>
-            </div>
-            <div id="dupsBody" class="list-clean"></div>
-          </div>
-        </section>
-
-        <!-- ========== 5B. WHATSAPP BACKUP VAULT ========== -->
-        <section id="tab-whatsapp" class="tab-panel hidden" aria-label="WhatsApp Vault">
-          <div class="view-header">
-            <div>
-              <h2 class="view-title">WhatsApp Backup Vault</h2>
-              <p class="view-sub">Passphrase-encrypted storage (XChaCha20-Poly1305 + Argon2id · server processes plaintext briefly during ingest/preview)</p>
-            </div>
-          </div>
-
-          <div class="callout" style="margin-bottom:16px;">
-            <svg class="ic ic-sm shrink-0" viewBox="0 0 24 24"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            <div class="grow">
-              <strong>Important Android &amp; Restore Restrictions:</strong>
-              <span id="waRestrictionTxt">Android 11–16 Scoped Storage restricts apps from reading <code>Android/media/com.whatsapp</code> directly, and uninstalling WhatsApp may wipe local backups. Alpha Cloud <strong>cannot directly push-restore chats into WhatsApp</strong> — it stores encrypted backups &amp; searchable chat exports safely, and guides manual recovery.</span>
-              <div class="muted mono" id="waLocalProbe" style="margin-top:6px;font-size:11.5px;">Checking host path…</div>
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <div class="card">
-              <div class="card-hdr">
-                <div>
-                  <h3>Encrypt &amp; Store Backup</h3>
-                  <div class="card-sub">Passphrase is never stored — forgotten passphrases cannot be recovered</div>
-                </div>
-              </div>
-              <form class="stack" onsubmit="event.preventDefault(); uploadWhatsappBackup();">
-                <div class="auth-field">
-                  <label for="waKindSel">Backup Type</label>
-                  <select id="waKindSel" class="full">
-                    <option value="chat_export">Exported Chat (.txt or .zip)</option>
-                    <option value="media_bundle">Media Bundle (.zip)</option>
-                    <option value="local_db">Official Local DB (msgstore.db.crypt14 / .crypt15)</option>
-                  </select>
-                </div>
-                <div class="auth-field">
-                  <label for="waTitleIn">Label / Chat Name</label>
-                  <input id="waTitleIn" class="full" placeholder="e.g. Family Group 2026" />
-                </div>
-                <div class="auth-field">
-                  <label for="waPassIn">Encryption Passphrase (min 8 chars)</label>
-                  <input id="waPassIn" class="full" type="password" placeholder="Strong unique passphrase" minlength="8" required oninput="updateVaultPwMeter(this.value)" />
-                  <div class="pw-meter"><div id="waPwMeterFill"></div></div>
-                </div>
-                <div class="auth-field">
-                  <label for="waFileIn">Select Backup File</label>
-                  <input id="waFileIn" class="full" type="file" accept=".txt,.zip,.crypt14,.crypt15,.db,.tar,.gz" required />
-                </div>
-                <button type="submit" class="primary lg full" id="waUploadBtn">Encrypt &amp; Upload to Vault</button>
-              </form>
-            </div>
-
-            <div class="card">
-              <div class="card-hdr">
-                <h3>Backup &amp; Recovery Guide</h3>
-              </div>
-              <details class="disclosure" open style="border-top:none;margin-top:0;padding-top:0;">
-                <summary><svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>1. Export a searchable chat (Android / iOS)</summary>
-                <div class="disclosure-body muted" style="font-size:13px;">
-                  Open chat → Menu (⋮) → <strong>More</strong> → <strong>Export chat</strong> → choose <em>Without media</em> (.txt) or <em>Include media</em> (.zip), then upload here. You can unlock &amp; search messages in memory without writing plaintext to disk.
-                </div>
-              </details>
-              <details class="disclosure">
-                <summary><svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>2. Copy official local DB before uninstalling</summary>
-                <div class="disclosure-body muted" style="font-size:13px;">
-                  Connect phone to PC via USB (MTP) or use Files app to copy <code>Internal Storage/Android/media/com.whatsapp/WhatsApp/Databases/msgstore.db.crypt15</code> <strong>before</strong> uninstalling WhatsApp. Upload it above as <em>Official Local DB</em>.
-                </div>
-              </details>
-              <details class="disclosure">
-                <summary><svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>3. Manual restore into WhatsApp (official path only)</summary>
-                <div class="disclosure-body muted" style="font-size:13px;">
-                  Install WhatsApp (don't verify yet) → place your decrypted/original <code>msgstore.db.crypt15</code> back into <code>Android/media/com.whatsapp/WhatsApp/Databases/</code> via USB/PC → open WhatsApp and verify your <strong>exact phone number</strong> → tap <strong>Restore</strong> when prompted. Google Drive restore takes priority if signed into a Drive backup.
-                </div>
-              </details>
-            </div>
-          </div>
-
-          <div class="card card-flush section-gap">
-            <div class="card-hdr">
-              <h3>Encrypted Vault Items</h3>
-              <button type="button" class="ghost sm" onclick="loadWhatsappVault()">Refresh</button>
-            </div>
-            <div id="waItemsList" class="list-clean"></div>
-          </div>
-        </section>
-
-        <!-- ========== 6. APPS & LOGS (Terminal Console) ========== -->
-        <section id="tab-apps" class="tab-panel hidden" aria-label="Apps and Logs">
-          <div class="card card-flush">
-            <div class="card-hdr">
-              <div>
-                <h3>Hosted Applications</h3>
-                <div class="card-sub">Managed processes proxied behind Alpha Cloud auth</div>
-              </div>
-              <button type="button" class="primary sm" onclick="openModal('registerAppModal')">+ Register App</button>
-            </div>
-            <div class="table-wrap desktop-table">
-              <table>
-                <thead><tr><th>Name</th><th>Runtime</th><th>Port</th><th>Status</th><th>Memory</th><th style="text-align:right;">Actions</th></tr></thead>
-                <tbody id="appsBody"></tbody>
-              </table>
-            </div>
-            <div id="appsMobileList" class="mobile-list"></div>
-          </div>
-
-          <div id="appLogCard" class="terminal-card section-gap">
-            <div class="terminal-hdr">
-              <div class="row-nowrap">
-                <div class="terminal-dots" aria-hidden="true"><span></span><span></span><span></span></div>
-                <span class="mono" id="appLogTitle" style="font-weight:600;font-size:12.5px;">Console — select an app to inspect logs</span>
-              </div>
-              <div class="row">
-                <button type="button" class="xs" id="termWrapBtn" onclick="toggleLogWrap()">Wrap</button>
-                <button type="button" class="xs" id="termRefreshBtn" onclick="refreshActiveAppLog()">Refresh</button>
-                <button type="button" class="xs" onclick="copyText(document.getElementById('appLogPre').textContent, 'Logs copied')">Copy</button>
-              </div>
-            </div>
-            <pre id="appLogPre" class="log-terminal">Select "Logs" on any hosted application above to stream its process output here.</pre>
-          </div>
-
-          <div class="card section-gap">
+          <div class="card section-gap" id="camControlsCard">
             <details class="disclosure" style="border-top:none;margin-top:0;padding-top:0;">
               <summary>
                 <svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                Direct SSH / shell access note
+                <strong style="color:var(--text);font-size:14px;">Advanced Camera Controls &amp; Detection</strong>
               </summary>
-              <div class="disclosure-body stack-sm">
-                <p class="muted" style="margin:0;font-size:13px;">For security, Alpha Cloud intentionally does not expose an interactive root shell in the browser. Connect over your private LAN or Tailscale VPN with SSH:</p>
-                <div class="row">
-                  <code class="code-pill grow" id="sshHintCmd">ssh &lt;user&gt;@&lt;host&gt;</code>
-                  <button type="button" class="sm" onclick="copyText(document.getElementById('sshHintCmd').textContent, 'SSH command copied')">Copy</button>
+              <div class="disclosure-body">
+                <div class="row" style="margin-bottom:10px;">
+                  <button type="button" class="sm" onclick="copyCamRtspUrl()">Copy RTSP</button>
+                  <button type="button" class="sm" onclick="openCamZonesModal()">ROI Zones</button>
+                  <button type="button" class="sm" onclick="openCamSyncUrlModal()">Sync URL</button>
+                  <button type="button" class="sm" onclick="camControl('sync_to_nvr')">Trigger Sync</button>
+                  <button type="button" class="sm" onclick="openCamWebRtcModal()">WebRTC Settings</button>
+                </div>
+                <div class="muted mono" id="camRtspLine" style="font-size:11.5px;margin-bottom:10px;"></div>
+                <div class="cctv-ctrl-grid">
+                  <div>
+                    <div class="cctv-ctrl-row">
+                      <span>Digital Zoom (<strong id="camZoomVal">1.0×</strong>)</span>
+                      <input id="camZoomRng" type="range" min="1" max="4" step="0.2" value="1" oninput="document.getElementById('camZoomVal').textContent=Number(this.value).toFixed(1)+'×'" onchange="camControl('set_zoom',{zoom:parseFloat(this.value)})" />
+                    </div>
+                    <div class="cctv-ctrl-row">
+                      <span>Exposure (<strong id="camExpVal">0</strong>)</span>
+                      <input id="camExpRng" type="range" min="-4" max="4" step="1" value="0" oninput="document.getElementById('camExpVal').textContent=this.value" onchange="camControl('set_exposure',{value:parseInt(this.value,10)})" />
+                    </div>
+                    <div class="cctv-ctrl-row">
+                      <span>Custom W×H / FPS</span>
+                      <div class="row" style="gap:6px;">
+                        <input id="camWidthIn" type="number" min="176" max="1920" step="16" style="width:68px;" aria-label="Width" placeholder="W" />
+                        <input id="camHeightIn" type="number" min="144" max="1080" step="16" style="width:68px;" aria-label="Height" placeholder="H" />
+                        <input id="camFpsIn" type="number" min="1" max="30" step="1" style="width:54px;" aria-label="FPS" placeholder="FPS" />
+                        <button type="button" class="sm" onclick="applyCamCustomRes()">Set</button>
+                      </div>
+                    </div>
+                    <div class="cctv-ctrl-row">
+                      <span>Bitrate / MJPEG Q</span>
+                      <div class="row" style="gap:6px;">
+                        <input id="camBitrateIn" type="number" min="100" max="4000" step="50" style="width:82px;" aria-label="Bitrate kbps" placeholder="kbps" />
+                        <input id="camQualityIn" type="number" min="20" max="95" step="5" style="width:62px;" aria-label="MJPEG quality" placeholder="Q" />
+                        <button type="button" class="sm" onclick="applyCamEncodeParams()">Apply</button>
+                      </div>
+                    </div>
+                    <div class="cctv-ctrl-row">
+                      <label for="camAdaptiveChk">Adaptive Bitrate</label>
+                      <input id="camAdaptiveChk" type="checkbox" onchange="camControl('set_adaptive',{enabled:this.checked})" />
+                    </div>
+                  </div>
+                  <div>
+                    <div class="cctv-ctrl-row">
+                      <label for="camMotionChk">Motion Detection &amp; Tamper</label>
+                      <div class="row" style="gap:10px;">
+                        <input id="camMotionChk" type="checkbox" title="Motion detection" onchange="saveCamMotion()" />
+                        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;"><input id="camTamperChk" type="checkbox" onchange="saveCamMotion()" /> Tamper</label>
+                      </div>
+                    </div>
+                    <div class="cctv-ctrl-row">
+                      <span>Motion Sensitivity (<strong id="camSensVal">50</strong>)</span>
+                      <input id="camSensRng" type="range" min="1" max="100" step="1" value="50" oninput="document.getElementById('camSensVal').textContent=this.value" onchange="saveCamMotion()" />
+                    </div>
+                    <div class="cctv-ctrl-row">
+                      <label for="camEdgeAiChk">Edge AI Object Detection</label>
+                      <input id="camEdgeAiChk" type="checkbox" onchange="camControl('set_edge_ai',{enabled:this.checked})" />
+                    </div>
+                    <div class="cctv-ctrl-row">
+                      <label for="camAudioChk">Audio / Two-Way Ready</label>
+                      <div class="row" style="gap:10px;">
+                        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;"><input id="camAudioChk" type="checkbox" onchange="saveCamAudio()" /> Mic</label>
+                        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;"><input id="camTwoWayChk" type="checkbox" onchange="saveCamAudio()" /> 2-Way</label>
+                      </div>
+                    </div>
+                    <div class="cctv-ctrl-row">
+                      <label for="camRecModeSel">Phone Recording Mode</label>
+                      <select id="camRecModeSel" onchange="camControl('set_recording',{mode:this.value})">
+                        <option value="off">Off</option>
+                        <option value="continuous">Continuous</option>
+                        <option value="motion">Motion</option>
+                        <option value="ai">Edge AI</option>
+                        <option value="scheduled">Scheduled</option>
+                      </select>
+                    </div>
+                  </div>
                 </div>
               </div>
             </details>
@@ -952,8 +840,315 @@
           </div>
         </section>
 
-        <!-- ========== 8. SECURITY ========== -->
+        <!-- ========== 8. ADMINISTRATION (SYSTEM HEALTH HUB) ========== -->
+        <section id="tab-admin" class="tab-panel hidden" aria-label="System Health">
+          <div class="admin-subnav" role="navigation" aria-label="Administration sections">
+            <button type="button" class="admin-pill active" onclick="switchTab('admin')">System Health</button>
+            <button type="button" class="admin-pill" onclick="switchTab('storage')">Storage</button>
+            <button type="button" class="admin-pill" onclick="switchTab('apps')">Apps &amp; Logs</button>
+            <button type="button" class="admin-pill" onclick="switchTab('whatsapp')">Vault</button>
+            <button type="button" class="admin-pill" onclick="switchTab('security')">Security</button>
+            <button type="button" class="admin-pill" onclick="switchTab('settings')">Settings</button>
+          </div>
+
+          <div class="view-header">
+            <div>
+              <h2 class="view-title">System Health &amp; Diagnostics</h2>
+              <p class="view-sub" id="adminHostMeta">Connecting to live host telemetry…</p>
+            </div>
+            <div class="row">
+              <button type="button" class="sm" onclick="loadOverview(); loadJobsPanel();">Refresh</button>
+              <button type="button" class="sm" onclick="scanStorage()">Scan Storage</button>
+              <button type="button" class="sm primary" onclick="forceResync()">Sync All</button>
+            </div>
+          </div>
+
+          <!-- Actionable Alerts Strip -->
+          <div id="adminAlertsBox" class="stack-sm" style="margin-bottom:16px;"></div>
+
+          <!-- Detailed Hardware Diagnostics (Moved out of Overview!) -->
+          <div class="kpi-grid">
+            <button type="button" class="kpi kpi-interactive" onclick="switchTab('storage')">
+              <div class="kpi-top">
+                <span class="kpi-label">Storage free</span>
+                <span class="badge" id="ovStorPct">--</span>
+              </div>
+              <div class="kpi-val" id="ovStorage">--</div>
+              <div class="kpi-sub" id="ovCounts">--</div>
+              <div class="kpi-bar"><div class="bar ok" id="ovStorBarWrap"><div id="ovStorBar" style="width:0%"></div></div></div>
+            </button>
+
+            <button type="button" class="kpi kpi-interactive" onclick="switchTab('devices')">
+              <div class="kpi-top">
+                <span class="kpi-label">Connected devices</span>
+                <span class="status-dot online" id="ovDevDot"></span>
+              </div>
+              <div class="kpi-val" id="ovDevices">--</div>
+              <div class="kpi-sub" id="ovSyncMeta">Live sync mesh</div>
+              <div class="kpi-bar"><div class="bar"><div id="ovDevBar" style="width:0%"></div></div></div>
+            </button>
+
+            <div class="kpi">
+              <div class="kpi-top">
+                <span class="kpi-label">Memory (RAM)</span>
+                <span class="badge" id="ovCpuBadge">CPU --</span>
+              </div>
+              <div class="kpi-val" id="ovRamVal">--</div>
+              <div class="kpi-sub" id="ovMemDetail">--</div>
+              <div class="kpi-bar"><div class="bar" id="ovRamBarWrap"><div id="ovRamBar" style="width:0%"></div></div></div>
+            </div>
+
+            <div class="kpi">
+              <div class="kpi-top">
+                <span class="kpi-label">Battery &amp; Thermal</span>
+                <span class="badge ok" id="thermalPill">Normal</span>
+              </div>
+              <div class="kpi-val" id="ovBattery">--</div>
+              <div class="kpi-sub" id="ovTemp">--</div>
+              <div class="kpi-bar"><div class="bar ok" id="ovBatBarWrap"><div id="ovBatBar" style="width:100%"></div></div></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card card-flush">
+              <div class="card-hdr">
+                <h3>Services</h3>
+                <button type="button" class="ghost sm" onclick="loadOverview()">Refresh</button>
+              </div>
+              <div id="ovServices" class="list-clean"></div>
+            </div>
+
+            <div class="card card-flush">
+              <div class="card-hdr">
+                <h3>Network Access</h3>
+                <button type="button" class="ghost sm" onclick="copyPrimaryAddress()">Copy URL</button>
+              </div>
+              <div id="ovNet" class="list-clean"></div>
+            </div>
+          </div>
+
+          <div class="grid-2 section-gap">
+            <div class="card card-flush">
+              <div class="card-hdr">
+                <h3>Synced Devices</h3>
+                <button type="button" class="ghost sm" onclick="switchTab('devices')">Manage</button>
+              </div>
+              <div id="ovDevicesList" class="list-clean"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-hdr"><h3>Host Technical Details</h3></div>
+              <div class="stack-sm mono text-sec" id="ovTechDetails" style="font-size:12px;">--</div>
+              <div class="row" style="margin-top:14px;">
+                <button type="button" class="sm" onclick="startIntegrityScan()">Verify Integrity</button>
+                <button type="button" class="sm" onclick="V6UI.createBackupNow()">Snapshot DB</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========== 9. STORAGE ========== -->
+        <section id="tab-storage" class="tab-panel hidden" aria-label="Storage">
+          <div class="admin-subnav" role="navigation" aria-label="Administration sections">
+            <button type="button" class="admin-pill" onclick="switchTab('admin')">System Health</button>
+            <button type="button" class="admin-pill active" onclick="switchTab('storage')">Storage</button>
+            <button type="button" class="admin-pill" onclick="switchTab('apps')">Apps &amp; Logs</button>
+            <button type="button" class="admin-pill" onclick="switchTab('whatsapp')">Vault</button>
+            <button type="button" class="admin-pill" onclick="switchTab('security')">Security</button>
+            <button type="button" class="admin-pill" onclick="switchTab('settings')">Settings</button>
+          </div>
+
+          <div class="card">
+            <div class="card-hdr">
+              <div>
+                <h3>Storage Pool</h3>
+                <div class="card-sub tnum" id="storagePoolSummary">Aggregated across connected volumes</div>
+              </div>
+              <div class="row">
+                <button type="button" class="sm" id="scanStorageBtn" onclick="scanStorage()">Scan &amp; Index</button>
+                <button type="button" class="sm" onclick="startIntegrityScan()">Verify Integrity</button>
+                <button type="button" class="sm" onclick="loadDuplicates()">Find Duplicates</button>
+              </div>
+            </div>
+            <div id="storageStackedBar" class="stacked-bar" style="margin-bottom:10px;"></div>
+            <div id="storageLegend" class="row" style="font-size:12.5px;color:var(--text-sec);"></div>
+          </div>
+
+          <div id="volumesGrid" class="grid-2 section-gap"></div>
+
+          <div id="dupsCard" class="card card-flush hidden section-gap">
+            <div class="card-hdr">
+              <h3>Duplicate Files (SHA-256)</h3>
+              <button type="button" class="ghost sm" onclick="document.getElementById('dupsCard').classList.add('hidden')">Dismiss</button>
+            </div>
+            <div id="dupsBody" class="list-clean"></div>
+          </div>
+        </section>
+
+        <!-- ========== 10. WHATSAPP VAULT ========== -->
+        <section id="tab-whatsapp" class="tab-panel hidden" aria-label="WhatsApp Vault">
+          <div class="admin-subnav" role="navigation" aria-label="Administration sections">
+            <button type="button" class="admin-pill" onclick="switchTab('admin')">System Health</button>
+            <button type="button" class="admin-pill" onclick="switchTab('storage')">Storage</button>
+            <button type="button" class="admin-pill" onclick="switchTab('apps')">Apps &amp; Logs</button>
+            <button type="button" class="admin-pill active" onclick="switchTab('whatsapp')">Vault</button>
+            <button type="button" class="admin-pill" onclick="switchTab('security')">Security</button>
+            <button type="button" class="admin-pill" onclick="switchTab('settings')">Settings</button>
+          </div>
+
+          <div class="view-header">
+            <div>
+              <h2 class="view-title">WhatsApp Backup Vault</h2>
+              <p class="view-sub">Passphrase-encrypted storage (XChaCha20-Poly1305 + Argon2id)</p>
+            </div>
+          </div>
+
+          <div class="callout" style="margin-bottom:16px;">
+            <svg class="ic ic-sm shrink-0" viewBox="0 0 24 24"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <div class="grow">
+              <strong>Important Android &amp; Restore Restrictions:</strong>
+              <span id="waRestrictionTxt">Android 11–16 Scoped Storage restricts apps from reading <code>Android/media/com.whatsapp</code> directly. Alpha Cloud <strong>cannot directly push-restore chats into WhatsApp</strong> — it stores encrypted backups &amp; searchable chat exports safely, and guides manual recovery.</span>
+              <div class="muted mono" id="waLocalProbe" style="margin-top:6px;font-size:11.5px;">Checking host path…</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-hdr">
+                <div>
+                  <h3>Encrypt &amp; Store Backup</h3>
+                  <div class="card-sub">Passphrase is never stored — forgotten passphrases cannot be recovered</div>
+                </div>
+              </div>
+              <form class="stack" onsubmit="event.preventDefault(); uploadWhatsappBackup();">
+                <div class="auth-field">
+                  <label for="waKindSel">Backup Type</label>
+                  <select id="waKindSel" class="full">
+                    <option value="chat_export">Exported Chat (.txt or .zip)</option>
+                    <option value="media_bundle">Media Bundle (.zip)</option>
+                    <option value="local_db">Official Local DB (msgstore.db.crypt14 / .crypt15)</option>
+                  </select>
+                </div>
+                <div class="auth-field">
+                  <label for="waTitleIn">Label / Chat Name</label>
+                  <input id="waTitleIn" class="full" placeholder="e.g. Family Group 2026" />
+                </div>
+                <div class="auth-field">
+                  <label for="waPassIn">Encryption Passphrase (min 8 chars)</label>
+                  <input id="waPassIn" class="full" type="password" placeholder="Strong unique passphrase" minlength="8" required oninput="updateVaultPwMeter(this.value)" />
+                  <div class="pw-meter"><div id="waPwMeterFill"></div></div>
+                </div>
+                <div class="auth-field">
+                  <label for="waFileIn">Select Backup File</label>
+                  <input id="waFileIn" class="full" type="file" accept=".txt,.zip,.crypt14,.crypt15,.db,.tar,.gz" required />
+                </div>
+                <button type="submit" class="primary lg full" id="waUploadBtn">Encrypt &amp; Upload to Vault</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-hdr"><h3>Backup &amp; Recovery Guide</h3></div>
+              <details class="disclosure" open style="border-top:none;margin-top:0;padding-top:0;">
+                <summary><svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>1. Export a searchable chat</summary>
+                <div class="disclosure-body muted" style="font-size:13px;">
+                  Open chat → Menu (⋮) → <strong>More</strong> → <strong>Export chat</strong> → choose <em>Without media</em> (.txt) or <em>Include media</em> (.zip), then upload here.
+                </div>
+              </details>
+              <details class="disclosure">
+                <summary><svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>2. Copy official local DB</summary>
+                <div class="disclosure-body muted" style="font-size:13px;">
+                  Copy <code>Android/media/com.whatsapp/WhatsApp/Databases/msgstore.db.crypt15</code> via USB/Files app before uninstalling WhatsApp.
+                </div>
+              </details>
+              <details class="disclosure">
+                <summary><svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>3. Manual restore path</summary>
+                <div class="disclosure-body muted" style="font-size:13px;">
+                  Place <code>msgstore.db.crypt15</code> back into <code>Android/media/com.whatsapp/WhatsApp/Databases/</code> before verifying your phone number in WhatsApp.
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <div class="card card-flush section-gap">
+            <div class="card-hdr">
+              <h3>Encrypted Vault Items</h3>
+              <button type="button" class="ghost sm" onclick="loadWhatsappVault()">Refresh</button>
+            </div>
+            <div id="waItemsList" class="list-clean"></div>
+          </div>
+        </section>
+
+        <!-- ========== 11. APPS & LOGS ========== -->
+        <section id="tab-apps" class="tab-panel hidden" aria-label="Apps and Logs">
+          <div class="admin-subnav" role="navigation" aria-label="Administration sections">
+            <button type="button" class="admin-pill" onclick="switchTab('admin')">System Health</button>
+            <button type="button" class="admin-pill" onclick="switchTab('storage')">Storage</button>
+            <button type="button" class="admin-pill active" onclick="switchTab('apps')">Apps &amp; Logs</button>
+            <button type="button" class="admin-pill" onclick="switchTab('whatsapp')">Vault</button>
+            <button type="button" class="admin-pill" onclick="switchTab('security')">Security</button>
+            <button type="button" class="admin-pill" onclick="switchTab('settings')">Settings</button>
+          </div>
+
+          <div class="card card-flush">
+            <div class="card-hdr">
+              <div>
+                <h3>Hosted Applications</h3>
+                <div class="card-sub">Managed processes proxied behind Alpha Cloud auth</div>
+              </div>
+              <button type="button" class="primary sm" onclick="openModal('registerAppModal')">+ Register App</button>
+            </div>
+            <div class="table-wrap desktop-table">
+              <table>
+                <thead><tr><th>Name</th><th>Runtime</th><th>Port</th><th>Status</th><th>Memory</th><th style="text-align:right;">Actions</th></tr></thead>
+                <tbody id="appsBody"></tbody>
+              </table>
+            </div>
+            <div id="appsMobileList" class="mobile-list"></div>
+          </div>
+
+          <div id="appLogCard" class="terminal-card section-gap">
+            <div class="terminal-hdr">
+              <div class="row-nowrap">
+                <div class="terminal-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+                <span class="mono" id="appLogTitle" style="font-weight:600;font-size:12.5px;">Console — select an app to inspect logs</span>
+              </div>
+              <div class="row">
+                <button type="button" class="xs" id="termWrapBtn" onclick="toggleLogWrap()">Wrap</button>
+                <button type="button" class="xs" id="termRefreshBtn" onclick="refreshActiveAppLog()">Refresh</button>
+                <button type="button" class="xs" onclick="copyText(document.getElementById('appLogPre').textContent, 'Logs copied')">Copy</button>
+              </div>
+            </div>
+            <pre id="appLogPre" class="log-terminal">Select "Logs" on any hosted application above to stream its process output here.</pre>
+          </div>
+
+          <div class="card section-gap">
+            <details class="disclosure" style="border-top:none;margin-top:0;padding-top:0;">
+              <summary>
+                <svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                Direct SSH / shell access note
+              </summary>
+              <div class="disclosure-body stack-sm">
+                <p class="muted" style="margin:0;font-size:13px;">For security, Alpha Cloud does not expose an interactive root shell in the browser. Connect over your private LAN or Tailscale VPN with SSH:</p>
+                <div class="row">
+                  <code class="code-pill grow" id="sshHintCmd">ssh &lt;user&gt;@&lt;host&gt;</code>
+                  <button type="button" class="sm" onclick="copyText(document.getElementById('sshHintCmd').textContent, 'SSH command copied')">Copy</button>
+                </div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- ========== 12. SECURITY ========== -->
         <section id="tab-security" class="tab-panel hidden" aria-label="Security">
+          <div class="admin-subnav" role="navigation" aria-label="Administration sections">
+            <button type="button" class="admin-pill" onclick="switchTab('admin')">System Health</button>
+            <button type="button" class="admin-pill" onclick="switchTab('storage')">Storage</button>
+            <button type="button" class="admin-pill" onclick="switchTab('apps')">Apps &amp; Logs</button>
+            <button type="button" class="admin-pill" onclick="switchTab('whatsapp')">Vault</button>
+            <button type="button" class="admin-pill active" onclick="switchTab('security')">Security</button>
+            <button type="button" class="admin-pill" onclick="switchTab('settings')">Settings</button>
+          </div>
+
           <div id="securityLockedCard" class="card hidden">
             <div class="empty-state">
               <div class="empty-icon"><svg class="ic ic-lg" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
@@ -974,7 +1169,7 @@
 
               <div class="card card-flush">
                 <div class="card-hdr">
-                  <h3>Users</h3>
+                  <h3>Users &amp; Permissions</h3>
                   <button type="button" class="sm primary" onclick="openNewUserModal()">+ Add User</button>
                 </div>
                 <div class="table-wrap desktop-table">
@@ -1009,87 +1204,116 @@
           </div>
         </section>
 
-        <!-- ========== 9. SETTINGS ========== -->
+        <!-- ========== 13. SETTINGS ========== -->
         <section id="tab-settings" class="tab-panel hidden" aria-label="Settings">
+          <div class="admin-subnav" role="navigation" aria-label="Administration sections">
+            <button type="button" class="admin-pill" onclick="switchTab('admin')">System Health</button>
+            <button type="button" class="admin-pill" onclick="switchTab('storage')">Storage</button>
+            <button type="button" class="admin-pill" onclick="switchTab('apps')">Apps &amp; Logs</button>
+            <button type="button" class="admin-pill" onclick="switchTab('whatsapp')">Vault</button>
+            <button type="button" class="admin-pill" onclick="switchTab('security')">Security</button>
+            <button type="button" class="admin-pill active" onclick="switchTab('settings')">Settings</button>
+          </div>
+
           <div class="grid-2">
-            <div class="card">
-              <div class="card-hdr">
-                <div>
-                  <h3>Appearance &amp; Preferences</h3>
-                  <div class="card-sub">Automatically synced across all your signed-in devices</div>
+            <div class="stack">
+              <div class="card">
+                <div class="card-hdr">
+                  <div>
+                    <h3>Appearance &amp; Preferences</h3>
+                    <div class="card-sub">Automatically synced across all signed-in devices</div>
+                  </div>
+                </div>
+                <div class="stack">
+                  <div>
+                    <div style="font-size:12.5px;font-weight:600;color:var(--text-sec);margin-bottom:8px;">Theme</div>
+                    <div class="theme-cards" role="radiogroup" aria-label="Color theme">
+                      <button type="button" class="theme-card" data-theme-opt="dark" onclick="savePrefs({theme:'dark'})">
+                        <span class="theme-swatch dark"></span>
+                        <span style="font-size:12.5px;font-weight:600;">Dark</span>
+                      </button>
+                      <button type="button" class="theme-card" data-theme-opt="light" onclick="savePrefs({theme:'light'})">
+                        <span class="theme-swatch light"></span>
+                        <span style="font-size:12.5px;font-weight:600;">Light</span>
+                      </button>
+                      <button type="button" class="theme-card" data-theme-opt="system" onclick="savePrefs({theme:'system'})">
+                        <span class="theme-swatch system"></span>
+                        <span style="font-size:12.5px;font-weight:600;">System</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="list-clean">
+                    <div class="list-item">
+                      <div class="grow">
+                        <div class="item-title">Default Files view</div>
+                        <div class="item-meta">Grid thumbnails or compact list</div>
+                      </div>
+                      <select id="settingsDriveViewSel" aria-label="Default Files view" onchange="savePrefs({drive_view:this.value})">
+                        <option value="grid">Grid</option>
+                        <option value="list">List</option>
+                      </select>
+                    </div>
+                    <div class="list-item">
+                      <div class="grow">
+                        <div class="item-title">Photo grid density</div>
+                        <div class="item-meta">Thumbnail size in gallery</div>
+                      </div>
+                      <select id="settingsPhotoDensSel" aria-label="Photo grid density" onchange="savePrefs({photo_density:this.value})">
+                        <option value="compact">Compact</option>
+                        <option value="comfortable">Comfortable</option>
+                        <option value="spacious">Spacious</option>
+                      </select>
+                    </div>
+                    <div class="list-item">
+                      <div class="grow">
+                        <div class="item-title">Cross-device notifications</div>
+                        <div class="item-meta">Toast alerts when other devices act</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="settingsToastsChk" onchange="savePrefs({auto_sync_toasts:this.checked})" />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                    <div class="list-item topbar-hide-sm">
+                      <div class="grow">
+                        <div class="item-title">Collapse desktop sidebar</div>
+                        <div class="item-meta">Compact icon rail with hover tooltips</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="settingsCollapseChk" onchange="savePrefs({sidebar_collapsed:this.checked})" />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              <div class="stack">
-                <div>
-                  <div style="font-size:12.5px;font-weight:600;color:var(--text-sec);margin-bottom:8px;">Theme</div>
-                  <div class="theme-cards" role="radiogroup" aria-label="Color theme">
-                    <button type="button" class="theme-card" data-theme-opt="dark" onclick="savePrefs({theme:'dark'})">
-                      <span class="theme-swatch dark"></span>
-                      <span style="font-size:12.5px;font-weight:600;">Dark</span>
-                    </button>
-                    <button type="button" class="theme-card" data-theme-opt="light" onclick="savePrefs({theme:'light'})">
-                      <span class="theme-swatch light"></span>
-                      <span style="font-size:12.5px;font-weight:600;">Light</span>
-                    </button>
-                    <button type="button" class="theme-card" data-theme-opt="system" onclick="savePrefs({theme:'system'})">
-                      <span class="theme-swatch system"></span>
-                      <span style="font-size:12.5px;font-weight:600;">System</span>
-                    </button>
+              <div class="card card-flush">
+                <div class="card-hdr">
+                  <div>
+                    <h3>Background Jobs &amp; Thermals</h3>
+                    <div class="card-sub" id="jobsThermalSub">Checking hardware…</div>
                   </div>
+                  <button type="button" class="ghost sm" onclick="loadJobsPanel()">Refresh</button>
                 </div>
+                <div id="jobsList" class="list-clean"></div>
+              </div>
 
-                <div class="list-clean">
-                  <div class="list-item">
-                    <div class="grow">
-                      <div class="item-title">Default Drive view</div>
-                      <div class="item-meta">Grid thumbnails or compact table</div>
-                    </div>
-                    <select id="settingsDriveViewSel" aria-label="Default Drive view" onchange="savePrefs({drive_view:this.value})">
-                      <option value="grid">Grid</option>
-                      <option value="list">List</option>
-                    </select>
+              <div class="card card-flush">
+                <div class="card-hdr">
+                  <div>
+                    <h3>Automation Rules</h3>
+                    <div class="card-sub">Admin only · thermal-aware scheduled maintenance</div>
                   </div>
-                  <div class="list-item">
-                    <div class="grow">
-                      <div class="item-title">Photo grid density</div>
-                      <div class="item-meta">Thumbnail size in gallery</div>
-                    </div>
-                    <select id="settingsPhotoDensSel" aria-label="Photo grid density" onchange="savePrefs({photo_density:this.value})">
-                      <option value="compact">Compact</option>
-                      <option value="comfortable">Comfortable</option>
-                      <option value="spacious">Spacious</option>
-                    </select>
-                  </div>
-                  <div class="list-item">
-                    <div class="grow">
-                      <div class="item-title">Cross-device notifications</div>
-                      <div class="item-meta">Toast alerts when other devices upload or change files</div>
-                    </div>
-                    <label class="switch">
-                      <input type="checkbox" id="settingsToastsChk" onchange="savePrefs({auto_sync_toasts:this.checked})" />
-                      <span class="switch-track"></span>
-                    </label>
-                  </div>
-                  <div class="list-item topbar-hide-sm">
-                    <div class="grow">
-                      <div class="item-title">Collapse desktop sidebar</div>
-                      <div class="item-meta">Show icon rail with hover tooltips</div>
-                    </div>
-                    <label class="switch">
-                      <input type="checkbox" id="settingsCollapseChk" onchange="savePrefs({sidebar_collapsed:this.checked})" />
-                      <span class="switch-track"></span>
-                    </label>
-                  </div>
+                  <button type="button" class="sm primary" onclick="V6UI.createAutomationRule()">+ Rule</button>
                 </div>
+                <div id="automationsList" class="list-clean"></div>
               </div>
             </div>
 
             <div class="stack">
               <div class="card">
-                <div class="card-hdr">
-                  <h3>Account &amp; This Device</h3>
-                </div>
+                <div class="card-hdr"><h3>Account &amp; This Device</h3></div>
                 <div class="list-clean">
                   <div class="list-item">
                     <div class="user-avatar" id="settingsAvatar" style="width:40px;height:40px;font-size:15px;">A</div>
@@ -1114,12 +1338,8 @@
                     <button type="button" class="sm" onclick="forceResync()">Sync Now</button>
                   </div>
                 </div>
-
                 <details class="disclosure">
-                  <summary>
-                    <svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                    Technical &amp; PWA details
-                  </summary>
+                  <summary><svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>Technical &amp; PWA details</summary>
                   <div class="disclosure-body stack-sm" id="settingsTechBox">
                     <div class="between" style="font-size:12px;">
                       <span class="muted">Device ID</span>
@@ -1137,42 +1357,31 @@
                 </details>
               </div>
 
+              <div class="card card-flush">
+                <div class="card-hdr">
+                  <div>
+                    <h3>Two-Factor Auth &amp; Sessions</h3>
+                    <div class="card-sub" id="myQuotaMeta">Checking quota…</div>
+                  </div>
+                  <span class="badge" id="totpStatusBadge">Off</span>
+                </div>
+                <div style="padding:12px 18px;" class="row">
+                  <button type="button" class="sm primary" id="totpSetupBtn" onclick="V6UI.setupTotp()">Set Up 2FA</button>
+                  <button type="button" class="sm danger hidden" id="totpDisableBtn" onclick="V6UI.disableTotp()">Disable 2FA</button>
+                </div>
+                <div id="sessionsList" class="list-clean"></div>
+              </div>
+
               <div class="card">
                 <div class="card-hdr">
                   <h3>Optional TMDB Metadata</h3>
                   <span class="badge" id="tmdbStatusBadge">Offline</span>
                 </div>
-                <div class="card-sub" style="margin-bottom:10px;">Alpha Cloud stays 100% offline by default. Optionally add a TMDB API key (admin only) to fetch movie/series posters &amp; overviews.</div>
+                <div class="card-sub" style="margin-bottom:10px;">Stay 100% offline by default, or add a TMDB v3 API key to enrich movie posters &amp; overviews.</div>
                 <form class="row" onsubmit="event.preventDefault(); saveTmdbKey();">
                   <input id="tmdbKeyIn" class="grow mono" type="password" placeholder="TMDB v3 API key (blank to disable)" />
                   <button type="submit" class="sm primary">Save</button>
                 </form>
-              </div>
-
-              <div class="card card-flush">
-                <div class="card-hdr">
-                  <div>
-                    <h3>Background Jobs &amp; Thermals</h3>
-                    <div class="card-sub" id="jobsThermalSub">Checking hardware…</div>
-                  </div>
-                  <button type="button" class="ghost sm" onclick="loadJobsPanel()">Refresh</button>
-                </div>
-                <div id="jobsList" class="list-clean"></div>
-              </div>
-
-              <div class="card card-flush">
-                <div class="card-hdr">
-                  <div>
-                    <h3>Two-Factor Auth (TOTP) &amp; Sessions</h3>
-                    <div class="card-sub" id="myQuotaMeta">Checking quota…</div>
-                  </div>
-                  <span class="badge" id="totpStatusBadge">Off</span>
-                </div>
-                <div style="padding:12px 16px;" class="row">
-                  <button type="button" class="sm primary" id="totpSetupBtn" onclick="V6UI.setupTotp()">Set Up 2FA</button>
-                  <button type="button" class="sm danger hidden" id="totpDisableBtn" onclick="V6UI.disableTotp()">Disable 2FA</button>
-                </div>
-                <div id="sessionsList" class="list-clean"></div>
               </div>
 
               <div class="card card-flush">
@@ -1189,7 +1398,7 @@
                 <div class="card-hdr">
                   <div>
                     <h3>Automated SQLite Backups</h3>
-                    <div class="card-sub">Online WAL-safe snapshots, daily · mirrored to archive</div>
+                    <div class="card-sub">Encrypted daily snapshots mirrored to archive</div>
                   </div>
                   <button type="button" class="sm primary" onclick="V6UI.createBackupNow()">Snapshot Now</button>
                 </div>
@@ -1197,15 +1406,14 @@
               </div>
 
               <div class="card">
-                <div class="card-hdr"><h3>WebDAV Mount &amp; HTTPS Setup</h3></div>
+                <div class="card-hdr"><h3>WebDAV Mount &amp; HTTPS</h3></div>
                 <div class="stack-sm" style="font-size:12.5px;">
-                  <div class="muted">Mount Alpha Cloud in Windows Explorer, VLC, or Kodi using your login credentials:</div>
+                  <div class="muted">Mount Alpha Cloud in Windows Explorer, VLC, or Kodi:</div>
                   <div class="row-nowrap">
                     <code id="webdavUrlVal" class="mono grow" style="overflow-wrap:anywhere;">/dav/</code>
                     <button type="button" class="xs primary" onclick="copyText(document.getElementById('webdavUrlVal').textContent,'WebDAV URL copied')">Copy</button>
                   </div>
-                  <div class="muted" style="margin-top:6px;">For HTTPS everywhere (enables Chrome Background Fetch &amp; WebCrypto):</div>
-                  <code class="mono" style="font-size:11px;overflow-wrap:anywhere;">tailscale serve --bg 8090</code>
+                  <code class="mono muted" style="font-size:11.5px;overflow-wrap:anywhere;">tailscale serve --bg 8090</code>
                 </div>
               </div>
 
@@ -1219,17 +1427,85 @@
                 </div>
                 <div id="appPasswordsList" class="list-clean"></div>
               </div>
+            </div>
+          </div>
+        </section>
 
-              <div class="card card-flush">
-                <div class="card-hdr">
-                  <div>
-                    <h3>Automation Rules</h3>
-                    <div class="card-sub">Admin only · thermal-aware scheduled maintenance</div>
-                  </div>
-                  <button type="button" class="sm primary" onclick="V6UI.createAutomationRule()">+ Rule</button>
-                </div>
-                <div id="automationsList" class="list-clean"></div>
-              </div>
+        <!-- ========== 14. DEDICATED MOBILE MORE SCREEN ========== -->
+        <section id="tab-more" class="tab-panel hidden" aria-label="More">
+          <div class="view-header">
+            <div>
+              <h2 class="view-title">More</h2>
+              <p class="view-sub">Music, Camera, Devices &amp; Administration</p>
+            </div>
+            <label class="btn primary sm" style="cursor:pointer;">
+              <span>Upload</span>
+              <input type="file" multiple class="hidden" onchange="quickUpload(this.files); this.value='';" />
+            </label>
+          </div>
+
+          <div class="more-group">
+            <div class="more-group-label">Media &amp; Home</div>
+            <div class="card card-flush list-clean">
+              <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('music')">
+                <span class="item-icon purple"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></span>
+                <span class="grow"><span class="item-title" style="display:block;">Music</span><span class="item-meta" style="display:block;">Tracks, playlists &amp; queue</span></span>
+                <span class="muted">›</span>
+              </button>
+              <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('cctv')">
+                <span class="item-icon ok"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg></span>
+                <span class="grow"><span class="item-title" style="display:block;">Camera</span><span class="item-meta" style="display:block;">Live view, events &amp; backups</span></span>
+                <span class="muted">›</span>
+              </button>
+              <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('devices')">
+                <span class="item-icon info"><svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></span>
+                <span class="grow"><span class="item-title" style="display:block;">Devices</span><span class="item-meta" style="display:block;">Connected sessions &amp; sync</span></span>
+                <span class="muted">›</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="more-group">
+            <div class="more-group-label">Administration</div>
+            <div class="card card-flush list-clean">
+              <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('admin')">
+                <span class="item-icon brand"><svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>
+                <span class="grow"><span class="item-title" style="display:block;">System Health</span><span class="item-meta" style="display:block;">CPU, RAM, thermals &amp; alerts</span></span>
+                <span class="muted">›</span>
+              </button>
+              <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('storage')">
+                <span class="item-icon brand"><svg class="ic ic-sm" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></span>
+                <span class="grow"><span class="item-title" style="display:block;">Storage</span><span class="item-meta" style="display:block;">Volumes, scans &amp; duplicates</span></span>
+                <span class="muted">›</span>
+              </button>
+              <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('apps')">
+                <span class="item-icon"><svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 8 4 4-4 4"/><line x1="12" y1="16" x2="18" y2="16"/></svg></span>
+                <span class="grow"><span class="item-title" style="display:block;">Apps &amp; Logs</span><span class="item-meta" style="display:block;">Hosted apps &amp; console logs</span></span>
+                <span class="muted">›</span>
+              </button>
+              <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('whatsapp')">
+                <span class="item-icon warn"><svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
+                <span class="grow"><span class="item-title" style="display:block;">WhatsApp Vault</span><span class="item-meta" style="display:block;">Encrypted chat &amp; DB backups</span></span>
+                <span class="muted">›</span>
+              </button>
+              <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('security')">
+                <span class="item-icon ok"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
+                <span class="grow"><span class="item-title" style="display:block;">Security</span><span class="item-meta" style="display:block;">Users, permissions &amp; audit logs</span></span>
+                <span class="muted">›</span>
+              </button>
+              <button type="button" class="list-item list-item-clickable" style="width:100%;border:none;background:transparent;text-align:left;" onclick="switchTab('settings')">
+                <span class="item-icon"><svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></span>
+                <span class="grow"><span class="item-title" style="display:block;">Settings</span><span class="item-meta" style="display:block;">Theme, 2FA, backups &amp; WebDAV</span></span>
+                <span class="muted">›</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="more-group">
+            <div class="more-group-label">Quick Preferences</div>
+            <div class="row">
+              <button type="button" class="grow" onclick="cycleTheme()">Switch Theme</button>
+              <button type="button" class="danger grow" onclick="logout()">Sign Out</button>
             </div>
           </div>
         </section>
@@ -1237,30 +1513,33 @@
       </main>
     </div>
 
-    <!-- Mobile Bottom Navigation (5 thumb-friendly targets) -->
+    <!-- Mobile Bottom Navigation (5 clean ergonomic thumb targets) -->
     <nav class="bottom-nav" aria-label="Mobile navigation">
       <button type="button" class="bnav-btn active" data-tab="overview" onclick="switchTab('overview')">
-        <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-        <span>Home</span>
-      </button>
-      <button type="button" class="bnav-btn" data-tab="media" onclick="switchTab('media')">
-        <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><polygon points="10 9 16 12 10 15 10 9"/></svg>
-        <span>Media</span>
+        <svg class="ic" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>
+        <span>Library</span>
       </button>
       <button type="button" class="bnav-btn" data-tab="files" onclick="switchTab('files')">
         <svg class="ic" viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
-        <span>Drive</span>
+        <span>Files</span>
       </button>
       <button type="button" class="bnav-btn" data-tab="photos" onclick="switchTab('photos')">
         <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/></svg>
         <span>Photos</span>
       </button>
-      <button type="button" class="bnav-btn" onclick="toggleSidebar()" aria-label="More navigation">
-        <svg class="ic" viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+      <button type="button" class="bnav-btn" data-tab="media" onclick="switchTab('media')">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16"/></svg>
+        <span>Movies</span>
+      </button>
+      <button type="button" class="bnav-btn" data-tab="more" onclick="switchTab('more')" aria-label="More destinations">
+        <svg class="ic" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>
         <span>More</span>
       </button>
     </nav>
   </div>
+
+  <!-- ================= RIGHT-CLICK CONTEXT MENU (DESKTOP) ================= -->
+  <div id="fileCtxMenu" class="ctx-menu hidden" role="menu" aria-label="File actions"></div>
 
   <!-- ================= SYNC & DEVICES DRAWER / SHEET ================= -->
   <div id="syncDrawerBackdrop" class="drawer-backdrop hidden" onclick="if(event.target===this) closeSyncDrawer()">
@@ -1381,10 +1660,7 @@
           <input id="appCwdIn" class="full" placeholder="/path/to/app" />
         </div>
         <details class="disclosure">
-          <summary>
-            <svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-            Advanced options
-          </summary>
+          <summary><svg class="ic ic-xs chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>Advanced options</summary>
           <div class="disclosure-body stack">
             <div class="grid-2" style="gap:10px;">
               <div class="auth-field">
@@ -1410,9 +1686,9 @@
     </div>
   </div>
 
-  <!-- ================= GENERIC FORM / CONFIRM / ACTION SHEET MODAL ================= -->
+  <!-- ================= GENERIC MODAL / ACTION SHEET ================= -->
   <div id="genericModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeGenericModal(null)">
-    <div class="modal" style="max-width:440px;" role="dialog" aria-modal="true" aria-labelledby="genericModalTitle">
+    <div class="modal" style="max-width:480px;" role="dialog" aria-modal="true" aria-labelledby="genericModalTitle">
       <div class="sheet-handle" aria-hidden="true"></div>
       <div class="card-hdr">
         <h3 class="modal-title" id="genericModalTitle">Action</h3>
@@ -1422,18 +1698,30 @@
     </div>
   </div>
 
-  <!-- ================= PERSISTENT MUSIC MINI-PLAYER ================= -->
+  <!-- ================= PERSISTENT MUSIC MINI-PLAYER (SVG ICONS + QUEUE) ================= -->
   <div id="musicBar" class="music-bar hidden" role="region" aria-label="Music player">
-    <button type="button" class="icon-btn sm" onclick="musicPrev()" aria-label="Previous track">‹</button>
-    <button type="button" class="icon-btn sm primary" id="musicPlayBtn" onclick="musicTogglePlay()" aria-label="Play or pause">❚❚</button>
-    <button type="button" class="icon-btn sm" onclick="musicNext()" aria-label="Next track">›</button>
+    <div class="music-art-mini" aria-hidden="true">
+      <div class="music-eq paused" id="musicEq"><span></span><span></span><span></span></div>
+    </div>
+    <button type="button" class="icon-btn sm ghost" onclick="musicPrev()" aria-label="Previous track">
+      <svg class="ic ic-sm" viewBox="0 0 24 24"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+    </button>
+    <button type="button" class="icon-btn sm primary" id="musicPlayBtn" onclick="musicTogglePlay()" aria-label="Play or pause">
+      <svg class="ic ic-sm" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+    </button>
+    <button type="button" class="icon-btn sm ghost" onclick="musicNext()" aria-label="Next track">
+      <svg class="ic ic-sm" viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+    </button>
     <div class="grow" style="min-width:0;">
-      <div class="between" style="gap:6px;">
+      <div class="between" style="gap:6px;flex-wrap:nowrap;">
         <span class="truncate" id="musicTitle" style="font-size:13px;font-weight:600;">--</span>
         <span class="muted mono tnum shrink-0" id="musicTime" style="font-size:11px;">0:00</span>
       </div>
       <input type="range" class="music-scrub" id="musicScrub" min="0" max="100" value="0" oninput="musicSeek(this.value)" aria-label="Seek audio" />
     </div>
+    <button type="button" class="icon-btn sm ghost topbar-hide-sm" onclick="openMusicQueueModal()" aria-label="Open queue" title="Up Next Queue">
+      <svg class="ic ic-sm" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="16" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+    </button>
     <button type="button" class="icon-btn sm ghost" onclick="musicClose()" aria-label="Close music player">✕</button>
     <audio id="musicAudio" preload="metadata"></audio>
   </div>
@@ -1447,7 +1735,10 @@
           <h3 id="vpTitle" class="truncate">Now Playing</h3>
           <div id="vpMeta" class="muted mono tnum" style="font-size:11.5px;margin-top:2px;"></div>
         </div>
-        <button type="button" class="icon-btn sm ghost" onclick="closeVideoPlayer()" aria-label="Close player">✕</button>
+        <div class="row-nowrap">
+          <button type="button" class="xs ghost" onclick="vpFullscreen()" aria-label="Fullscreen">Fullscreen</button>
+          <button type="button" class="icon-btn sm ghost" onclick="closeVideoPlayer()" aria-label="Close player">✕</button>
+        </div>
       </div>
       <div class="player-wrap">
         <video id="vpVideo" controls playsinline crossorigin="anonymous"></video>
@@ -1473,7 +1764,7 @@
           <label class="btn xs" style="cursor:pointer;">+ .SRT<input type="file" accept=".srt,.vtt" class="hidden" onchange="V6UI.uploadSubtitleForCurrent(this.files); this.value='';" /></label>
           <button type="button" class="xs" id="vpHlsBtn" onclick="vpTriggerHls()">Prepare HLS</button>
           <button type="button" class="xs hidden" id="vpTmdbBtn" onclick="vpEnrichTmdb()">Fetch TMDB</button>
-          <button type="button" class="xs" onclick="vpCastCurrent()">Cast / Copy URL</button>
+          <button type="button" class="xs" onclick="vpCastCurrent()">Cast</button>
           <button type="button" class="xs" id="vpWlBtn" onclick="vpToggleWatchlist()">+ Watchlist</button>
         </div>
       </div>
@@ -1495,7 +1786,7 @@
         <span id="uploadDockMeta" class="muted mono tnum" style="font-size:11px;"></span>
       </div>
       <div class="row-nowrap" style="gap:4px;">
-        <button type="button" class="ghost xs hidden" id="uploadBgToggleBtn" onclick="toggleBgUploads()" title="Keep uploading in background (Chrome Android)">BG: ON</button>
+        <button type="button" class="ghost xs hidden" id="uploadBgToggleBtn" onclick="toggleBgUploads()" title="Keep uploading in background">BG: ON</button>
         <button type="button" class="ghost xs" onclick="clearFinishedUploads()">Clear</button>
       </div>
     </div>
@@ -1509,6 +1800,6 @@
   <script src="/static/vendor/hls.min.js?v=1"></script>
   <script src="/static/upload_engine.js?v=2"></script>
   <script src="/static/v6_ui.js?v=2"></script>
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>
