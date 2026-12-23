@@ -643,15 +643,20 @@ impl SyncHub {
 
     pub fn revoke_device(&self, device_id: &str, actor_user_id: i64, is_admin: bool) -> Result<bool, (u16, String)> {
         {
-            let conn = self.db.lock();
-            let row: Option<(i64, Option<String>)> = conn
+            let revoke_error = |err| {
+                tracing::error!(%err, "Device revocation failed");
+                (503, "Could not revoke device".into())
+            };
+            let mut conn = self.db.lock();
+            let tx = conn.transaction().map_err(revoke_error)?;
+            let row: Option<(i64, Option<String>)> = tx
                 .query_row(
                     "SELECT user_id, session_token_hash FROM sync_devices WHERE device_id = ?",
                     params![device_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .unwrap_or(None);
+                .map_err(revoke_error)?;
             let Some((owner_id, tok_hash)) = row else {
                 return Ok(false);
             };
@@ -659,9 +664,10 @@ impl SyncHub {
                 return Err((403, "Cannot revoke another user's device".into()));
             }
             if let Some(th) = tok_hash {
-                let _ = conn.execute("DELETE FROM sessions WHERE token_hash = ?", params![th]);
+                tx.execute("DELETE FROM sessions WHERE token_hash = ?", params![th]).map_err(revoke_error)?;
             }
-            let _ = conn.execute("DELETE FROM sync_devices WHERE device_id = ?", params![device_id]);
+            tx.execute("DELETE FROM sync_devices WHERE device_id = ?", params![device_id]).map_err(revoke_error)?;
+            tx.commit().map_err(revoke_error)?;
         }
         self.publish(
             "device_revoked",

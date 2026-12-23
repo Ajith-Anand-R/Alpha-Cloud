@@ -22,6 +22,7 @@ use uuid::Uuid;
 type HmacSha256 = Hmac<Sha256>;
 
 const MAX_CACHED_FDS: usize = 16;
+const CHUNK_LOCK_COUNT: usize = 64;
 const WRITE_BUF_SIZE: usize = 1024 * 1024; // 1 MiB coalesced pwrite buffer
 const MAX_UPLOAD_TOTAL_BYTES: i64 = 100 * 1024 * 1024 * 1024; // 100 GiB
 
@@ -64,7 +65,6 @@ struct StagedHandle {
 impl StagedHandle {
     fn open(path: &Path) -> Result<Self, String> {
         let file = OpenOptions::new()
-            .create(true)
             .read(true)
             .write(true)
             .open(path)
@@ -96,11 +96,11 @@ impl StagedHandle {
         }
     }
 
-    fn sync_data(&self) {
+    fn sync_data(&self) -> std::io::Result<()> {
         #[cfg(unix)]
-        let _ = self.file.sync_data();
+        return self.file.sync_data();
         #[cfg(not(unix))]
-        let _ = self.file.lock().sync_data();
+        return self.file.lock().sync_data();
     }
 }
 
@@ -195,6 +195,7 @@ pub struct UploadManager {
     pub storage: StorageManager,
     pub cfg: Arc<AppConfig>,
     fd_cache: Arc<Mutex<FdCache>>,
+    chunk_locks: Arc<[Arc<tokio::sync::Mutex<()>>; CHUNK_LOCK_COUNT]>,
     hmac_key: Arc<Vec<u8>>,
 }
 
@@ -206,6 +207,7 @@ impl UploadManager {
             storage,
             cfg,
             fd_cache: Arc::new(Mutex::new(FdCache::new(MAX_CACHED_FDS))),
+            chunk_locks: Arc::new(std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(())))),
             hmac_key: Arc::new(key),
         }
     }
@@ -565,6 +567,11 @@ impl UploadManager {
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: std::fmt::Display,
     {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (upload_id, chunk_idx).hash(&mut hasher);
+        let lock = &self.chunk_locks[(hasher.finish() as usize) % CHUNK_LOCK_COUNT];
+        let chunk_guard = Arc::new(lock.clone().lock_owned().await);
         let s = self
             .load_session(upload_id)
             .ok_or_else(|| UploadErr::NotFound("Upload session not found".into()))?;
@@ -586,7 +593,26 @@ impl UploadManager {
         } else {
             (s.total_size - start_offset).min(s.chunk_size)
         };
-        let max_allowed = self.max_chunk_bytes().max(expected_len);
+        let committed: Option<(i64, Option<String>, i64, i64)> = self.db.read().query_row(
+            "SELECT c.size_bytes, c.sha256, s.received_bytes,
+                    (SELECT COUNT(*) FROM upload_chunks WHERE upload_id = s.id)
+             FROM upload_chunks c JOIN upload_sessions s ON s.id = c.upload_id
+             WHERE c.upload_id = ? AND c.chunk_index = ?",
+            params![s.id, chunk_idx],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional().map_err(|e| UploadErr::Internal(e.to_string()))?;
+        if let Some((size, sha, received_bytes, received_count)) = committed {
+            if let (Some(expected), Some(actual)) = (&expected_chunk_sha, &sha) {
+                if !expected.is_empty() && !actual.eq_ignore_ascii_case(expected.trim()) {
+                    return Err(UploadErr::Unprocessable("Chunk already committed with a different checksum".into()));
+                }
+            }
+            return Ok(json!({
+                "ok": true, "upload_id": s.id, "chunk_index": chunk_idx,
+                "chunk_size": size, "chunk_sha256": sha, "received_bytes": received_bytes,
+                "received_chunks_count": received_count, "total_chunks": s.total_chunks,
+            }));
+        }
 
         let handle = {
             let cache = self.fd_cache.clone();
@@ -603,7 +629,10 @@ impl UploadManager {
         // instead of spawning 16–32 separate spawn_blocking tasks per chunk!
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, u64)>(4);
         let h_writer = handle.clone();
+        let writer_guard = chunk_guard.clone();
         let writer_task = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+            // Keep retries serialized until queued disk writes finish after a disconnect.
+            let _guard = writer_guard;
             let mut hasher = if need_hash { Some(Sha256::new()) } else { None };
             while let Some((buf, off)) = rx.blocking_recv() {
                 if let Some(ref mut h) = hasher {
@@ -629,10 +658,10 @@ impl UploadManager {
             if bytes.is_empty() {
                 continue;
             }
-            if written + (pending.len() as i64) + (bytes.len() as i64) > max_allowed {
+            if written + (pending.len() as i64) + (bytes.len() as i64) > expected_len {
                 drop(tx);
                 let _ = writer_task.await;
-                return Err(UploadErr::PayloadTooLarge("Chunk exceeds maximum allowed size".into()));
+                return Err(UploadErr::PayloadTooLarge("Chunk exceeds its declared length".into()));
             }
             pending.extend_from_slice(&bytes);
             if pending.len() >= WRITE_BUF_SIZE {
@@ -671,36 +700,27 @@ impl UploadManager {
 
         let now = now_ts();
         let (rx_bytes, rx_count) = {
-            let conn = self.db.lock();
-            // Fast path: INSERT new chunk and incrementally bump received_bytes (avoids full SUM scan!)
-            let inserted = conn
+            let mut conn = self.db.lock();
+            let db_error = |e: rusqlite::Error| UploadErr::Internal(e.to_string());
+            let tx = conn.transaction().map_err(db_error)?;
+            tx
                 .execute(
-                    "INSERT OR IGNORE INTO upload_chunks (upload_id, chunk_index, size_bytes, sha256, received_at) \
+                    "INSERT INTO upload_chunks (upload_id, chunk_index, size_bytes, sha256, received_at) \
                      VALUES (?, ?, ?, ?, ?)",
                     params![s.id, chunk_idx, written, actual_sha_opt, now],
                 )
-                .unwrap_or(0);
-            if inserted > 0 {
-                let _ = conn.execute(
-                    "UPDATE upload_sessions SET received_bytes = received_bytes + ?, updated_at = ? WHERE id = ?",
-                    params![written, now, s.id],
-                );
-            } else {
-                let _ = conn.execute(
-                    "UPDATE upload_chunks SET size_bytes=?, sha256=?, received_at=? WHERE upload_id=? AND chunk_index=?",
-                    params![written, actual_sha_opt, now, s.id, chunk_idx],
-                );
-                let _ = conn.execute(
-                    "UPDATE upload_sessions SET updated_at = ? WHERE id = ?",
-                    params![now, s.id],
-                );
-            }
-            let cnt: i64 = conn
+                .map_err(db_error)?;
+            tx.execute(
+                "UPDATE upload_sessions SET received_bytes = received_bytes + ?, updated_at = ? WHERE id = ?",
+                params![written, now, s.id],
+            ).map_err(db_error)?;
+            let cnt: i64 = tx
                 .query_row("SELECT COUNT(*) FROM upload_chunks WHERE upload_id = ?", params![s.id], |r| r.get(0))
-                .unwrap_or(0);
-            let sum_b: i64 = conn
+                .map_err(db_error)?;
+            let sum_b: i64 = tx
                 .query_row("SELECT received_bytes FROM upload_sessions WHERE id = ?", params![s.id], |r| r.get(0))
-                .unwrap_or(0);
+                .map_err(db_error)?;
+            tx.commit().map_err(db_error)?;
             (sum_b, cnt)
         };
 
@@ -757,12 +777,15 @@ impl UploadManager {
             )));
         }
 
-        let removed_h = self.fd_cache.lock().remove(&s.id);
-        if let Some(h) = removed_h {
-            tokio::task::spawn_blocking(move || h.sync_data())
-                .await
-                .map_err(|e| UploadErr::Internal(e.to_string()))?;
-        }
+        let removed_handle = self.fd_cache.lock().remove(&s.id);
+        let sync_path = tp.clone();
+        tokio::task::spawn_blocking(move || match removed_handle {
+            Some(handle) => handle.sync_data(),
+            None => OpenOptions::new().write(true).open(sync_path)?.sync_data(),
+        })
+        .await
+        .map_err(|e| UploadErr::Internal(e.to_string()))?
+        .map_err(|e| UploadErr::Internal(format!("Could not sync staged upload: {e}")))?;
         let _ = self.db.lock().execute("UPDATE upload_sessions SET state='assembling', updated_at=? WHERE id=?", params![now_ts(), s.id]);
 
         if s.target_kind == "whatsapp" {
@@ -954,7 +977,7 @@ fn _flush_writer(w: &mut std::io::BufWriter<File>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{load_config, StorageRootCfg};
+    use crate::config::{test_config, StorageRootCfg};
     use futures_util::stream;
 
     struct TmpDir(PathBuf);
@@ -974,8 +997,7 @@ mod tests {
         let td = TmpDir::new();
         let stor_dir = td.path().join("storage");
         fs::create_dir_all(&stor_dir).unwrap();
-        std::env::set_var("ALPHA_CLOUD_HOME", td.path());
-        let mut cfg = load_config(None).unwrap();
+        let mut cfg = test_config(td.path());
         cfg.storage.auto_discover_external = false;
         cfg.storage.roots = vec![StorageRootCfg {
             id: "vol1".into(),
@@ -1087,9 +1109,14 @@ mod tests {
         // Upload chunk 0 and chunk 1 (plus idempotent re-upload of chunk 2)
         let c0 = payload[..chunk_sz as usize].to_vec();
         let c1 = payload[chunk_sz as usize..(2 * chunk_sz) as usize].to_vec();
+        let mut oversized = c1.clone();
+        oversized.push(42);
+        assert!(matches!(um.write_chunk_stream(&up_id, alpha_id, true, 1, None, chunk_stream(oversized)).await,
+            Err(UploadErr::PayloadTooLarge(_))));
         um.write_chunk_stream(&up_id, alpha_id, true, 0, None, chunk_stream(c0)).await.unwrap();
         um.write_chunk_stream(&up_id, alpha_id, true, 1, None, chunk_stream(c1)).await.unwrap();
-        um.write_chunk_stream(&up_id, alpha_id, true, 2, Some(c2_sha), chunk_stream(c2)).await.unwrap();
+        let retry = um.write_chunk_stream(&up_id, alpha_id, true, 2, Some(c2_sha), chunk_stream(vec![42; c2.len()])).await.unwrap();
+        assert_eq!(retry["received_chunks_count"], 3);
 
         // Complete -> instant atomic rename + private visibility + owner preserved!
         let done = um.complete_upload(&up_id, alpha_id, true, vault, None).await.unwrap();

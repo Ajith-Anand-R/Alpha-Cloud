@@ -18,6 +18,7 @@ class AlphaApiClient(
 
     private fun open(method: String, path: String): HttpURLConnection {
         val conn = URL("$root$path").openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = false
         conn.requestMethod = method
         conn.connectTimeout = 10_000
         conn.readTimeout = 120_000

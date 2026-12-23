@@ -595,4 +595,38 @@ fn run_migrations(conn: &Connection) {
         [],
     );
     let _ = conn.execute("UPDATE upload_sessions SET owner_id = user_id WHERE owner_id IS NULL", []);
+
+    // v8: Flagship Cinema & Media metadata, audio tracks, chapters, HDR, markers, ratings & parental ceiling
+    for (col, ddl) in [
+        ("category", "ALTER TABLE media_items ADD COLUMN category TEXT NOT NULL DEFAULT 'general'"),
+        ("content_rating", "ALTER TABLE media_items ADD COLUMN content_rating TEXT NOT NULL DEFAULT ''"),
+        ("hdr_format", "ALTER TABLE media_items ADD COLUMN hdr_format TEXT"),
+        ("audio_tracks_json", "ALTER TABLE media_items ADD COLUMN audio_tracks_json TEXT NOT NULL DEFAULT '[]'"),
+        ("chapters_json", "ALTER TABLE media_items ADD COLUMN chapters_json TEXT NOT NULL DEFAULT '[]'"),
+        ("trailer_rel_path", "ALTER TABLE media_items ADD COLUMN trailer_rel_path TEXT"),
+        ("intro_start_s", "ALTER TABLE media_items ADD COLUMN intro_start_s REAL"),
+        ("intro_end_s", "ALTER TABLE media_items ADD COLUMN intro_end_s REAL"),
+        ("credits_start_s", "ALTER TABLE media_items ADD COLUMN credits_start_s REAL"),
+        ("play_count", "ALTER TABLE media_items ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0"),
+        ("last_played_at", "ALTER TABLE media_items ADD COLUMN last_played_at INTEGER"),
+    ] {
+        if !has_column(conn, "media_items", col) {
+            let _ = conn.execute(ddl, []);
+        }
+    }
+    if !has_column(conn, "users", "max_content_rating") {
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN max_content_rating TEXT NOT NULL DEFAULT ''", []);
+    }
+    let _ = conn.execute(
+        "CREATE TABLE IF NOT EXISTS media_ratings (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+            rating INTEGER NOT NULL CHECK(rating >= 1 AND rating <= 5),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, media_id)
+        )",
+        [],
+    );
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_media_category ON media_items(category, added_at DESC)", []);
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_media_trending ON media_items(play_count DESC, last_played_at DESC)", []);
 }

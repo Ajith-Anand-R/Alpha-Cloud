@@ -206,17 +206,22 @@ pub fn parse_whatsapp_chat_txt(raw: &str) -> Vec<Value> {
 
 /// Extract text chat from either a raw `.txt` buffer or inside a WhatsApp exported `.zip`.
 pub fn extract_chat_text_from_bytes(filename: &str, bytes: &[u8]) -> Option<String> {
+    const MAX_CHAT_TEXT_BYTES: usize = 16 * 1024 * 1024;
     if filename.to_ascii_lowercase().ends_with(".txt") {
-        return Some(String::from_utf8_lossy(bytes).to_string());
+        return (bytes.len() <= MAX_CHAT_TEXT_BYTES).then(|| String::from_utf8_lossy(bytes).into_owned());
     }
     if filename.to_ascii_lowercase().ends_with(".zip") {
         let cursor = std::io::Cursor::new(bytes);
         let mut archive = zip::ZipArchive::new(cursor).ok()?;
         for i in 0..archive.len() {
-            let mut file = archive.by_index(i).ok()?;
-            if file.name().to_ascii_lowercase().ends_with(".txt") {
+            let file = archive.by_index(i).ok()?;
+            if file.is_file() && file.size() <= MAX_CHAT_TEXT_BYTES as u64
+                && file.name().ok()?.to_ascii_lowercase().ends_with(".txt")
+            {
                 let mut s = String::new();
-                if file.read_to_string(&mut s).is_ok() {
+                if file.take(MAX_CHAT_TEXT_BYTES as u64 + 1).read_to_string(&mut s).is_ok()
+                    && s.len() <= MAX_CHAT_TEXT_BYTES
+                {
                     return Some(s);
                 }
             }
@@ -502,5 +507,13 @@ mod tests {
         assert_eq!(msgs[0]["text"], "Hi there\nsecond line");
         assert_eq!(msgs[1]["sender"], "Ajith");
         assert_eq!(msgs[1]["text"], "Hey!");
+
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("chat.txt", opts).unwrap();
+        zip.write_all(sample.as_bytes()).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        assert_eq!(extract_chat_text_from_bytes("export.zip", &bytes).as_deref(), Some(sample));
     }
 }

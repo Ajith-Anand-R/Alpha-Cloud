@@ -1,9 +1,13 @@
 package com.alphacloud.companion
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -20,12 +24,13 @@ import java.util.concurrent.TimeUnit
 /**
  * Ultra-light setup activity for Alpha Cloud Companion:
  * - Saves server URL & auth token
- * - Schedules Wi-Fi-only periodic PhotoSyncWorker
+ * - Schedules periodic PhotoSyncWorker on unmetered networks
  * - Provides consented SAF folder picker for WhatsApp local backups (honors Scoped Storage)
  */
 class MainActivity : Activity() {
     companion object {
         private const val REQ_SAF_WHATSAPP = 4001
+        private const val REQ_PHOTO_ACCESS = 4002
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -52,17 +57,26 @@ class MainActivity : Activity() {
         }
         val tokIn = EditText(this).apply {
             hint = "Bearer session token"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setText(prefs.getString("bearer_token", ""))
         }
         val saveBtn = Button(this).apply {
-            text = "Save & Enable Wi-Fi Auto-Backup"
+            text = "Save & Enable Photo Backup"
             setOnClickListener {
                 prefs.edit()
                     .putString("server_url", urlIn.text.toString().trim())
                     .putString("bearer_token", tokIn.text.toString().trim())
                     .apply()
-                schedulePhotoSync()
-                Toast.makeText(this@MainActivity, "Wi-Fi photo sync scheduled (hourly)", Toast.LENGTH_SHORT).show()
+                val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Manifest.permission.READ_MEDIA_IMAGES
+                } else {
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                }
+                if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+                    schedulePhotoSync()
+                } else {
+                    requestPermissions(arrayOf(permission), REQ_PHOTO_ACCESS)
+                }
             }
         }
         val safBtn = Button(this).apply {
@@ -103,6 +117,14 @@ class MainActivity : Activity() {
             ExistingPeriodicWorkPolicy.UPDATE,
             work,
         )
+        Toast.makeText(this, "Photo backup scheduled on unmetered networks", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_PHOTO_ACCESS && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            schedulePhotoSync()
+        }
     }
 
     @Deprecated("Deprecated in Java")

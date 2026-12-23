@@ -73,7 +73,7 @@ const deviceId = getOrCreateDeviceId();
 const localTabChannel = ('BroadcastChannel' in window) ? new BroadcastChannel('alpha-cloud-sync') : null;
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/static/sw.js').catch(() => {});
+  navigator.serviceWorker.register('/static/sw.js', { scope: '/' }).catch(() => {});
 }
 
 // ============================================================================
@@ -4245,8 +4245,13 @@ document.addEventListener('keydown', (e) => {
     else if (e.key === ' ' && !typing) { e.preventDefault(); v.paused ? v.play() : v.pause(); }
     else if (e.key === 'ArrowRight') vpSeekRel(10);
     else if (e.key === 'ArrowLeft') vpSeekRel(-10);
+    else if (e.key === 'ArrowUp' && !typing) { e.preventDefault(); v.volume = Math.min(1, v.volume + 0.1); }
+    else if (e.key === 'ArrowDown' && !typing) { e.preventDefault(); v.volume = Math.max(0, v.volume - 0.1); }
     else if (e.key.toLowerCase() === 'm') v.muted = !v.muted;
     else if (e.key.toLowerCase() === 'f') vpFullscreen();
+    else if (e.key.toLowerCase() === 'p') vpTogglePip();
+    else if (e.key.toLowerCase() === 'i') vpToggleDiagnostics();
+    else if (e.key.toLowerCase() === 'c') vpCycleSubtitles();
   }
 });
 
@@ -4381,10 +4386,67 @@ async function startIntegrityScan() {
 // ============================================================================
 
 let mediaHomeData = null;
+let cinemaCategory = 'all';
 let vpCurrent = null;
 let vpProgressTimer = null;
+let vpDiagTimer = null;
+let vpActiveMode = 'direct';
 let musicTracks = [];
 let musicIdx = -1;
+
+function detectClientCodecs() {
+  const v = document.createElement('video');
+  const test = (m) => { const r = v.canPlayType(m); return r === 'probably' ? 'yes' : r === 'maybe' ? 'maybe' : 'no'; };
+  return {
+    h264: test('video/mp4; codecs="avc1.42E01E, mp4a.40.2"'),
+    hevc: test('video/mp4; codecs="hvc1.1.6.L93.B0"'),
+    vp9: test('video/webm; codecs="vp9, opus"'),
+    av1: test('video/mp4; codecs="av01.0.05M.08"'),
+    mkv: test('video/x-matroska'),
+    ac3: test('audio/mp4; codecs="ac-3"'),
+    eac3: test('audio/mp4; codecs="ec-3"'),
+    hlsNative: test('application/vnd.apple.mpegurl'),
+    hlsJs: !!(window.Hls && window.Hls.isSupported()),
+  };
+}
+
+function setCinemaCategory(cat) {
+  cinemaCategory = cat || 'all';
+  document.querySelectorAll('#cinemaCatBar .chip').forEach((c) => c.classList.toggle('active', c.dataset.cat === cinemaCategory));
+  renderCinemaView();
+}
+
+async function openParentalModal() {
+  const cur = mediaHomeData?.parental_max_rating || '';
+  const res = await openFormModal({
+    title: 'Parental Content Filter',
+    note: 'Hide titles rated above this ceiling for your account. Unrated personal videos stay visible.',
+    fields: [{
+      name: 'max_rating',
+      label: 'Maximum content rating',
+      type: 'select',
+      value: cur,
+      options: [
+        { value: '', label: 'Allow All Ratings' },
+        { value: 'G', label: 'G / TV-G (Everyone)' },
+        { value: 'PG', label: 'PG / TV-PG' },
+        { value: 'PG-13', label: 'PG-13 / TV-14' },
+        { value: 'R', label: 'R / TV-MA' },
+      ],
+    }],
+    submitText: 'Apply',
+  });
+  if (!res) return;
+  try {
+    await api('/api/auth/parental', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ max_content_rating: res.max_rating }),
+    });
+    toast(res.max_rating ? `Filter set to ${res.max_rating} and below` : 'Parental filter cleared', 'ok');
+    loadMediaHome();
+  } catch (e) { toast(e.message, 'danger'); }
+}
 
 function fmtDuration(s) {
   if (!s || Number.isNaN(s)) return '';
@@ -4401,112 +4463,178 @@ async function loadMediaHome() {
     const d = await api('/api/media/home');
     mediaHomeData = d;
     musicTracks = d.music || [];
-    const hero = document.getElementById('mediaHero');
-    const shelves = document.getElementById('mediaShelves');
-    const empty = document.getElementById('mediaEmpty');
-
-    const totalVideo = (d.movies?.length || 0) + (d.series?.length || 0);
     const navMus = document.getElementById('navMusicCount');
     if (navMus) navMus.textContent = String(musicTracks.length);
+    const pBtn = document.getElementById('mediaParentalBtn');
+    if (pBtn) pBtn.textContent = d.parental_max_rating ? `Rating: ≤ ${d.parental_max_rating}` : 'Rating: All';
     if (currentTab === 'music') renderMusicPage();
+    renderCinemaView();
+  } catch (e) { toast(e.message, 'danger'); }
+}
 
-    if (!totalVideo) {
-      hero.classList.add('hidden');
-      shelves.innerHTML = '';
-      empty.classList.remove('hidden');
-      return;
-    }
-    empty.classList.add('hidden');
+function renderCinemaView() {
+  const d = mediaHomeData;
+  const hero = document.getElementById('mediaHero');
+  const shelves = document.getElementById('mediaShelves');
+  const empty = document.getElementById('mediaEmpty');
+  if (!d || !hero || !shelves || !empty) return;
 
-    if (d.spotlight) {
-      const sp = d.spotlight;
-      const pct = sp.duration_s ? Math.min(100, Math.round(((sp.position_s || 0) / sp.duration_s) * 100)) : 0;
-      const playLbl = pct > 2 && !sp.completed ? `Resume (${fmtDuration(sp.position_s)})` : 'Play';
-      const chips = [sp.year, sp.duration_s ? fmtDuration(sp.duration_s) : null, sp.video_codec?.toUpperCase(), sp.direct_play_ok ? 'Direct Play' : 'HLS/Remux'].filter(Boolean);
-      hero.innerHTML = `
-        ${sp.has_poster ? `<img class="media-hero-bg" src="/api/media/${encodeURIComponent(sp.id)}/poster" alt="" />` : ''}
-        <div class="media-hero-scrim"></div>
-        <div class="media-hero-body">
-          <div class="media-hero-eyebrow">${sp.kind === 'episode' ? 'Featured Series' : 'Featured in Cinema'}</div>
-          <div class="row" style="gap:6px;">${chips.map((c) => `<span class="badge">${esc(c)}</span>`).join('')}</div>
-          <h1 class="media-hero-title">${esc(sp.show_title ? `${sp.show_title} — S${sp.season_num || 1}E${sp.episode_num || 1}` : sp.title)}</h1>
-          ${sp.overview ? `<p class="media-hero-overview">${esc(sp.overview)}</p>` : ''}
-          <div class="row" style="margin-top:6px;">
-            <button type="button" class="primary lg" onclick="openVideoPlayer('${escJs(sp.id)}')">${iconSvg('play', 'ic ic-sm')} <span>${playLbl}</span></button>
-            <button type="button" class="lg" onclick="openMediaDetailModal('${escJs(sp.id)}')">Details</button>
-            <button type="button" class="lg" onclick="quickToggleWatchlist('${escJs(sp.id)}', ${!sp.in_watchlist})">${sp.in_watchlist ? '✓ Watchlist' : '+ Watchlist'}</button>
-          </div>
-        </div>`;
-      hero.classList.remove('hidden');
-    } else {
-      hero.classList.add('hidden');
-    }
+  const totalVideo = (d.movies?.length || 0) + (d.series?.length || 0) + (d.documentaries?.length || 0) + (d.anime?.length || 0) + (d.personal?.length || 0);
+  if (!totalVideo) {
+    hero.classList.add('hidden');
+    shelves.innerHTML = '';
+    empty.classList.remove('hidden');
+    return;
+  }
+  empty.classList.add('hidden');
 
-    const posterCard = (it, wide = false) => {
-      const pct = it.duration_s && it.position_s ? Math.min(100, Math.round((it.position_s / it.duration_s) * 100)) : 0;
-      const sub = it.kind === 'episode'
-        ? `S${it.season_num || 1}E${it.episode_num || 1} · ${it.title}`
-        : [it.year, it.duration_s ? fmtDuration(it.duration_s) : null].filter(Boolean).join(' · ');
-      return `<button type="button" class="poster-card ${wide ? 'wide' : ''}" onclick="openVideoPlayer('${escJs(it.id)}')">
-        <div class="poster-art">
-          ${it.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(it.id)}/poster" alt="${esc(it.title)}" />` : iconSvg('play', 'ic ic-lg')}
-          <span class="poster-play-hover"><span class="poster-play-circle">${iconSvg('play', 'ic ic-sm')}</span></span>
-          ${!it.direct_play_ok ? '<span class="poster-badge">HLS</span>' : (it.height >= 1080 ? '<span class="poster-badge">HD</span>' : '')}
-          ${pct > 1 ? `<div class="poster-progress"><span style="width:${pct}%"></span></div>` : ''}
+  if (d.spotlight && cinemaCategory === 'all') {
+    const sp = d.spotlight;
+    const pct = sp.duration_s ? Math.min(100, Math.round(((sp.position_s || 0) / sp.duration_s) * 100)) : 0;
+    const playLbl = pct > 2 && !sp.completed ? `Resume (${fmtDuration(sp.position_s)})` : 'Play';
+    const artUrl = sp.has_backdrop ? `/api/media/${encodeURIComponent(sp.id)}/backdrop` : (sp.has_poster ? `/api/media/${encodeURIComponent(sp.id)}/poster` : '');
+    const playMode = sp.direct_play_ok ? 'Direct Play' : (sp.remux_ok ? 'Remux Ready' : 'HLS');
+    const chips = [sp.year, sp.content_rating || null, sp.hdr_format || null, sp.duration_s ? fmtDuration(sp.duration_s) : null, sp.video_codec?.toUpperCase(), playMode].filter(Boolean);
+    hero.innerHTML = `
+      ${artUrl ? `<img class="media-hero-bg" src="${artUrl}" alt="" />` : ''}
+      <div class="media-hero-scrim"></div>
+      <div class="media-hero-body">
+        <div class="media-hero-eyebrow">${sp.kind === 'episode' ? 'Featured Series' : 'Featured in Cinema'}</div>
+        <div class="row" style="gap:6px;">${chips.map((c) => `<span class="badge ${c === 'HDR10' || c === 'HLG' ? 'hdr' : ''}">${esc(c)}</span>`).join('')}</div>
+        <h1 class="media-hero-title">${esc(sp.show_title ? `${sp.show_title} — S${sp.season_num || 1}E${sp.episode_num || 1}` : sp.title)}</h1>
+        ${sp.overview ? `<p class="media-hero-overview">${esc(sp.overview)}</p>` : ''}
+        <div class="row" style="margin-top:6px;">
+          <button type="button" class="primary lg" onclick="openVideoPlayer('${escJs(sp.id)}')">${iconSvg('play', 'ic ic-sm')} <span>${playLbl}</span></button>
+          ${sp.has_trailer ? `<button type="button" class="lg" onclick="openTrailerModal('${escJs(sp.id)}','${escJs(sp.title)}')">Trailer</button>` : ''}
+          <button type="button" class="lg" onclick="openMediaDetailModal('${escJs(sp.id)}')">Details</button>
+          <button type="button" class="lg" onclick="quickToggleWatchlist('${escJs(sp.id)}', ${!sp.in_watchlist})">${sp.in_watchlist ? '✓ Watchlist' : '+ Watchlist'}</button>
         </div>
-        <span class="poster-title">${esc(it.kind === 'episode' ? (it.show_title || it.title) : it.title)}</span>
-        <span class="poster-sub">${esc(sub || 'Video')}</span>
-      </button>`;
-    };
+      </div>`;
+    hero.classList.remove('hidden');
+  } else {
+    hero.classList.add('hidden');
+  }
 
-    const parts = [];
-    if (d.continue_watching?.length) {
-      parts.push(`<div class="media-shelf-hdr"><h3 class="media-shelf-title">Continue Watching</h3></div>
-        <div class="media-shelf">${d.continue_watching.map((x) => posterCard(x, true)).join('')}</div>`);
-    }
-    if (d.watchlist?.length) {
-      parts.push(`<div class="media-shelf-hdr"><h3 class="media-shelf-title">My Watchlist</h3></div>
-        <div class="media-shelf">${d.watchlist.map((x) => posterCard(x, false)).join('')}</div>`);
-    }
-    if (d.movies?.length) {
-      parts.push(`<div class="media-shelf-hdr"><h3 class="media-shelf-title">Movies</h3><span class="muted tnum" style="font-size:12px;">${d.movies.length}</span></div>
-        <div class="media-shelf">${d.movies.map((x) => posterCard(x, false)).join('')}</div>`);
-    }
-    if (d.series?.length) {
-      parts.push(`<div class="media-shelf-hdr"><h3 class="media-shelf-title">Series</h3><span class="muted tnum" style="font-size:12px;">${d.series.length}</span></div>
-        <div class="media-shelf">${d.series.map((s) => `
-          <button type="button" class="poster-card" onclick="openSeriesSheet('${escJs(s.show_title)}')">
-            <div class="poster-art">
-              ${s.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(s.rep_id)}/poster" alt="${esc(s.show_title)}" />` : iconSvg('video', 'ic ic-lg')}
-              <span class="poster-play-hover"><span class="poster-play-circle">${iconSvg('play', 'ic ic-sm')}</span></span>
-              <span class="poster-badge">${s.season_count}S · ${s.episode_count}E</span>
-            </div>
-            <span class="poster-title">${esc(s.show_title)}</span>
-            <span class="poster-sub">${s.episode_count} episode${s.episode_count === 1 ? '' : 's'}</span>
-          </button>`).join('')}</div>`);
-    }
-    shelves.innerHTML = parts.join('');
+  const posterCard = (it, wide = false) => {
+    const pct = it.duration_s && it.position_s ? Math.min(100, Math.round((it.position_s / it.duration_s) * 100)) : 0;
+    const sub = it.kind === 'episode'
+      ? `S${it.season_num || 1}E${it.episode_num || 1} · ${it.title}`
+      : [it.year, it.duration_s ? fmtDuration(it.duration_s) : null, it.user_rating ? `★ ${it.user_rating}` : null].filter(Boolean).join(' · ');
+    const badge = it.hdr_format ? it.hdr_format : (!it.direct_play_ok ? (it.remux_ok ? 'REMUX' : 'HLS') : (it.height >= 1080 ? 'HD' : ''));
+    return `<button type="button" class="poster-card ${wide ? 'wide' : ''}" onclick="openMediaDetailModal('${escJs(it.id)}')">
+      <div class="poster-art">
+        ${it.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(it.id)}/poster" alt="${esc(it.title)}" />` : iconSvg('play', 'ic ic-lg')}
+        <span class="poster-play-hover"><span class="poster-play-circle">${iconSvg('play', 'ic ic-sm')}</span></span>
+        ${badge ? `<span class="poster-badge">${esc(badge)}</span>` : ''}
+        ${pct > 1 ? `<div class="poster-progress"><span style="width:${pct}%"></span></div>` : ''}
+      </div>
+      <span class="poster-title">${esc(it.kind === 'episode' ? (it.show_title || it.title) : it.title)}</span>
+      <span class="poster-sub">${esc(sub || 'Video')}</span>
+    </button>`;
+  };
+
+  const shelf = (title, items, wide = false, showCount = true) => {
+    if (!items || !items.length) return '';
+    return `<div class="media-shelf-hdr"><h3 class="media-shelf-title">${esc(title)}</h3>${showCount ? `<span class="muted tnum" style="font-size:12px;">${items.length}</span>` : ''}</div>
+      <div class="media-shelf">${items.map((x) => posterCard(x, wide)).join('')}</div>`;
+  };
+
+  const seriesShelf = (list) => {
+    if (!list || !list.length) return '';
+    return `<div class="media-shelf-hdr"><h3 class="media-shelf-title">Series</h3><span class="muted tnum" style="font-size:12px;">${list.length}</span></div>
+      <div class="media-shelf">${list.map((s) => `
+        <button type="button" class="poster-card" onclick="openSeriesSheet('${escJs(s.show_title)}')">
+          <div class="poster-art">
+            ${s.has_poster ? `<img loading="lazy" src="/api/media/${encodeURIComponent(s.rep_id)}/poster" alt="${esc(s.show_title)}" />` : iconSvg('video', 'ic ic-lg')}
+            <span class="poster-play-hover"><span class="poster-play-circle">${iconSvg('play', 'ic ic-sm')}</span></span>
+            <span class="poster-badge">${s.season_count}S · ${s.episode_count}E</span>
+          </div>
+          <span class="poster-title">${esc(s.show_title)}</span>
+          <span class="poster-sub">${s.episode_count} episode${s.episode_count === 1 ? '' : 's'}</span>
+        </button>`).join('')}</div>`;
+  };
+
+  if (cinemaCategory === 'movie') { shelves.innerHTML = shelf('Movies', d.movies) || '<div class="card empty-state"><span>No movies indexed yet.</span></div>'; return; }
+  if (cinemaCategory === 'series') { shelves.innerHTML = seriesShelf(d.series) || '<div class="card empty-state"><span>No series indexed yet.</span></div>'; return; }
+  if (cinemaCategory === 'documentary') { shelves.innerHTML = shelf('Documentaries', d.documentaries) || '<div class="card empty-state"><span>No documentaries found. Place files in /Documentaries/ or set a title\'s category.</span></div>'; return; }
+  if (cinemaCategory === 'anime') { shelves.innerHTML = shelf('Anime', d.anime) || '<div class="card empty-state"><span>No anime found. Place files in /Anime/ or set a title\'s category.</span></div>'; return; }
+  if (cinemaCategory === 'personal') { shelves.innerHTML = shelf('Personal Videos', d.personal) || '<div class="card empty-state"><span>No personal videos found. Place files in /Personal/ or /Videos/.</span></div>'; return; }
+  if (cinemaCategory === 'watchlist') { shelves.innerHTML = shelf('My Watchlist', d.watchlist) || '<div class="card empty-state"><span>Your watchlist is empty.</span></div>'; return; }
+
+  const parts = [
+    shelf('Continue Watching', d.continue_watching, true, false),
+    shelf('Recommended For You', d.recommended, false, false),
+    shelf('Trending in Your Library', d.trending, false, false),
+    shelf('My Watchlist', d.watchlist, false, true),
+    shelf('Recently Added', d.recently_added, false, false),
+    shelf('Movies', d.movies),
+    seriesShelf(d.series),
+    shelf('Documentaries', d.documentaries),
+    shelf('Anime', d.anime),
+    shelf('Personal Videos', d.personal),
+  ].filter(Boolean);
+  shelves.innerHTML = parts.join('');
+}
+
+function openTrailerModal(mediaId, title) {
+  const url = `/api/media/${encodeURIComponent(mediaId)}/trailer`;
+  infoModal({
+    title: `Trailer — ${title}`,
+    html: `<div class="player-wrap"><video controls autoplay playsinline src="${url}" style="width:100%;height:100%;"></video></div>`,
+  });
+}
+
+async function setMediaRating(mediaId, stars) {
+  try {
+    await api(`/api/media/${encodeURIComponent(mediaId)}/rating`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rating: stars }),
+    });
+    toast(stars ? `Rated ${stars} / 5` : 'Rating cleared', 'ok', 1800);
+    await loadMediaHome();
+    openMediaDetailModal(mediaId);
   } catch (e) { toast(e.message, 'danger'); }
 }
 
 async function openMediaDetailModal(mediaId) {
   try {
     const d = await api(`/api/media/${encodeURIComponent(mediaId)}`);
-    const chips = [d.year, d.duration_s ? fmtDuration(d.duration_s) : null, d.width && d.height ? `${d.width}×${d.height}` : null, d.video_codec?.toUpperCase(), d.audio_codec?.toUpperCase(), d.direct_play_ok ? 'Direct Play' : 'HLS'].filter(Boolean);
+    const codecs = detectClientCodecs();
+    const playBadge = d.direct_play_ok ? 'Direct Play' : (d.remux_ok ? 'Remux Ready' : 'HLS Needed');
+    const chips = [d.year, d.content_rating || null, d.hdr_format || null, d.duration_s ? fmtDuration(d.duration_s) : null, d.width && d.height ? `${d.width}×${d.height}` : null, d.video_codec?.toUpperCase(), d.audio_codec?.toUpperCase(), playBadge].filter(Boolean);
     const pct = d.duration_s && d.position_s ? Math.min(100, Math.round((d.position_s / d.duration_s) * 100)) : 0;
+    const curRating = d.user_rating || 0;
+    const starsHtml = [1, 2, 3, 4, 5].map((n) => `<button type="button" class="star-btn ${n <= curRating ? 'lit' : ''}" onclick="setMediaRating('${escJs(d.id)}', ${n === curRating ? 0 : n})" aria-label="Rate ${n} stars">★</button>`).join('');
+    const audioList = (d.audio_tracks || []).map((a) => `${esc(a.label || a.lang)} (${esc(a.codec)}${a.surround ? ' · surround' : ''})`).join(', ');
+    const chaptersHtml = (d.chapters || []).length ? `<div style="margin-top:8px;"><div class="muted" style="font-size:11.5px;font-weight:600;margin-bottom:4px;">Chapters</div><div class="vp-chapters">${d.chapters.map((c) => `<button type="button" class="chip" onclick="closeGenericModal(); openVideoPlayer('${escJs(d.id)}', ${Number(c.start_s) || 0})">${esc(c.title)} · ${fmtDuration(c.start_s)}</button>`).join('')}</div></div>` : '';
+    const genresHtml = (d.genres || []).length ? `<div class="row" style="gap:5px;margin-top:4px;">${d.genres.map((g) => `<span class="badge brand">${esc(g)}</span>`).join('')}</div>` : '';
+    const compatNote = (d.container === 'mkv' || d.video_codec === 'hevc' && codecs.hevc === 'no')
+      ? `<div class="callout info" style="margin-top:8px;padding:8px 10px;font-size:12px;"><span>This browser reports limited native support for ${esc(d.container?.toUpperCase() || '')}/${esc(d.video_codec?.toUpperCase() || '')}. Use <strong>Remux HLS</strong> or <strong>HLS 720p</strong> inside the player if needed.</span></div>`
+      : '';
     infoModal({
-      title: d.title,
+      title: d.show_title ? `${d.show_title} — S${d.season_num || 1}E${d.episode_num || 1} · ${d.title}` : d.title,
       html: `<div class="media-detail-split">
         <div class="media-detail-poster">
           ${d.has_poster ? `<img src="/api/media/${encodeURIComponent(d.id)}/poster" alt="${esc(d.title)}" />` : `<div style="height:100%;display:grid;place-items:center;color:var(--muted);">${iconSvg('play', 'ic ic-xl')}</div>`}
         </div>
         <div class="stack-sm">
-          <div class="row" style="gap:6px;">${chips.map((c) => `<span class="badge">${esc(c)}</span>`).join('')}</div>
-          ${d.overview ? `<p style="margin:6px 0;font-size:13.5px;color:var(--text-sec);line-height:1.55;">${esc(d.overview)}</p>` : '<p class="muted" style="font-size:13px;">No overview available yet.</p>'}
+          <div class="row" style="gap:6px;">${chips.map((c) => `<span class="badge ${c === 'HDR10' || c === 'HLG' ? 'hdr' : ''}">${esc(c)}</span>`).join('')}</div>
+          ${genresHtml}
+          <div class="row" style="gap:6px;margin-top:4px;">
+            <span class="muted" style="font-size:12px;">Your rating:</span>
+            <span class="star-row">${starsHtml}</span>
+          </div>
+          ${d.overview ? `<p style="margin:4px 0;font-size:13.5px;color:var(--text-sec);line-height:1.55;">${esc(d.overview)}</p>` : '<p class="muted" style="font-size:13px;">No overview available yet.</p>'}
+          ${audioList ? `<div class="muted" style="font-size:12px;">Audio: ${audioList}</div>` : ''}
+          ${compatNote}
           <div class="row" style="margin-top:8px;">
             <button type="button" class="primary" onclick="closeGenericModal(); openVideoPlayer('${escJs(d.id)}')">${iconSvg('play', 'ic ic-sm')} <span>${pct > 2 && !d.completed ? 'Resume' : 'Play'}</span></button>
+            ${d.has_trailer ? `<button type="button" onclick="openTrailerModal('${escJs(d.id)}','${escJs(d.title)}')">Trailer</button>` : ''}
             <button type="button" onclick="quickToggleWatchlist('${escJs(d.id)}', ${!d.in_watchlist}); closeGenericModal();">${d.in_watchlist ? '✓ Watchlist' : '+ Watchlist'}</button>
+            <a class="btn sm" href="/api/media/${encodeURIComponent(d.id)}/stream?download=true" download>Download</a>
           </div>
+          ${chaptersHtml}
         </div>
       </div>`,
     });
@@ -4514,10 +4642,202 @@ async function openMediaDetailModal(mediaId) {
 }
 
 function vpFullscreen() {
+  const stage = document.getElementById('vpStage') || document.getElementById('vpVideo');
+  if (!stage) return;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else if (stage.requestFullscreen) stage.requestFullscreen().catch(() => {});
+}
+
+async function vpTogglePip() {
+  const v = document.getElementById('vpVideo');
+  if (!v || !document.pictureInPictureEnabled) return;
+  try {
+    if (document.pictureInPictureElement) await document.exitPictureInPicture();
+    else await v.requestPictureInPicture();
+  } catch (e) { toast(e.message || 'PiP unavailable', 'warn'); }
+}
+
+function vpDoubleTapSeek(delta) {
+  vpSeekRel(delta);
+  const pill = document.getElementById('vpSeekFeedback');
+  if (!pill) return;
+  pill.textContent = delta < 0 ? `${delta}s` : `+${delta}s`;
+  pill.className = `vp-seek-pill ${delta < 0 ? 'left' : 'right'}`;
+  clearTimeout(vpDoubleTapSeek._t);
+  vpDoubleTapSeek._t = setTimeout(() => pill.classList.add('hidden'), 650);
+}
+
+function vpCycleSubtitles() {
+  const sel = document.getElementById('vpSubSel');
+  if (!sel || sel.options.length <= 1) return;
+  sel.selectedIndex = (sel.selectedIndex + 1) % sel.options.length;
+  vpSelectSubtitle(sel.value);
+  toast(`Subtitles: ${sel.options[sel.selectedIndex].text}`, 'ok', 1500);
+}
+
+function vpSelectAudio(idxStr) {
+  const idx = Number(idxStr);
+  if (vpHlsInstance && vpHlsInstance.audioTracks && vpHlsInstance.audioTracks.length > idx) {
+    vpHlsInstance.audioTrack = idx;
+    toast('Switched audio track', 'ok', 1600);
+    return;
+  }
+  const v = document.getElementById('vpVideo');
+  if (v && v.audioTracks && v.audioTracks.length > idx) {
+    for (let i = 0; i < v.audioTracks.length; i++) v.audioTracks[i].enabled = (i === idx);
+    toast('Switched audio track', 'ok', 1600);
+  } else {
+    toast('Switching embedded audio tracks requires HLS or browser audioTracks support', 'warn', 2800);
+  }
+}
+
+function vpSkipMarker() {
+  const v = document.getElementById('vpVideo');
+  if (!vpCurrent || !v) return;
+  const t = v.currentTime;
+  if (vpCurrent.intro_start_s != null && vpCurrent.intro_end_s != null && t >= vpCurrent.intro_start_s && t < vpCurrent.intro_end_s) {
+    v.currentTime = vpCurrent.intro_end_s;
+    toast('Skipped intro', 'ok', 1400);
+  } else if (vpCurrent.credits_start_s != null && t >= vpCurrent.credits_start_s && vpCurrent.next_episode) {
+    openVideoPlayer(vpCurrent.next_episode.id);
+  }
+}
+
+function vpUpdateSkipOverlay() {
+  const btn = document.getElementById('vpSkipBtn');
+  const v = document.getElementById('vpVideo');
+  if (!btn || !vpCurrent || !v) return;
+  const t = v.currentTime;
+  if (vpCurrent.intro_start_s != null && vpCurrent.intro_end_s != null && t >= vpCurrent.intro_start_s && t < vpCurrent.intro_end_s) {
+    btn.textContent = 'Skip Intro';
+    btn.classList.remove('hidden');
+  } else if (vpCurrent.credits_start_s != null && t >= vpCurrent.credits_start_s && vpCurrent.next_episode) {
+    btn.textContent = 'Next Episode ›';
+    btn.classList.remove('hidden');
+  } else {
+    btn.classList.add('hidden');
+  }
+}
+
+function vpChangeQuality(mode) {
+  if (!vpCurrent) return;
+  if (mode === 'direct') {
+    vpLoadStreamSource(vpCurrent, false);
+    return;
+  }
+  if (vpCurrent.hls_ready && mode === 'remux') {
+    vpLoadStreamSource(vpCurrent, true);
+    return;
+  }
+  vpTriggerHls(mode);
+}
+
+function vpRetryStream() {
+  if (!vpCurrent) return;
+  document.getElementById('vpErrorBox')?.classList.add('hidden');
+  vpLoadStreamSource(vpCurrent, vpActiveMode === 'hls');
+}
+
+function vpLoadStreamSource(d, useHls) {
   const v = document.getElementById('vpVideo');
   if (!v) return;
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  else if (v.requestFullscreen) v.requestFullscreen().catch(() => {});
+  document.getElementById('vpErrorBox')?.classList.add('hidden');
+  if (vpHlsInstance) { try { vpHlsInstance.destroy(); } catch (_) {} vpHlsInstance = null; }
+  vpActiveMode = useHls ? 'hls' : 'direct';
+  const streamUrl = useHls
+    ? `/api/media/${encodeURIComponent(d.id)}/hls/master.m3u8`
+    : `/api/media/${encodeURIComponent(d.id)}/stream`;
+  if (useHls && !v.canPlayType('application/vnd.apple.mpegurl') && window.Hls && window.Hls.isSupported()) {
+    vpHlsInstance = new window.Hls({ lowLatencyMode: false, maxBufferLength: 30 });
+    vpHlsInstance.loadSource(streamUrl);
+    vpHlsInstance.attachMedia(v);
+    vpHlsInstance.on(window.Hls.Events.ERROR, (_ev, data) => {
+      if (data && data.fatal) {
+        const eb = document.getElementById('vpErrorBox');
+        const em = document.getElementById('vpErrorMsg');
+        if (em) em.textContent = `HLS stream error (${data.details || data.type}). Try Direct Play or retry.`;
+        if (eb) eb.classList.remove('hidden');
+      }
+    });
+  } else {
+    v.src = streamUrl;
+  }
+  v.play().catch(() => {});
+}
+
+async function vpToggleDiagnostics() {
+  const panel = document.getElementById('vpDiagPanel');
+  if (!panel || !vpCurrent) return;
+  const show = panel.classList.toggle('hidden') === false;
+  if (!show) { clearInterval(vpDiagTimer); return; }
+  const serverDiag = await api(`/api/media/${encodeURIComponent(vpCurrent.id)}/diagnostics`).catch(() => null);
+  const render = () => {
+    const v = document.getElementById('vpVideo');
+    if (!v || !vpCurrent) return;
+    const q = typeof v.getVideoPlaybackQuality === 'function' ? v.getVideoPlaybackQuality() : null;
+    let bufAhead = 0;
+    for (let i = 0; i < v.buffered.length; i++) {
+      if (v.buffered.start(i) <= v.currentTime + 0.5 && v.buffered.end(i) >= v.currentTime) {
+        bufAhead = Math.max(0, v.buffered.end(i) - v.currentTime);
+        break;
+      }
+    }
+    const client = detectClientCodecs();
+    const kvs = [
+      ['Mode', vpActiveMode === 'hls' ? 'HLS Adaptive' : 'Direct Play'],
+      ['Container / Codecs', `${vpCurrent.container || '--'} · ${vpCurrent.video_codec || '--'} / ${vpCurrent.audio_codec || '--'}`],
+      ['Actual Output', v.videoWidth ? `${v.videoWidth}×${v.videoHeight}` : 'loading…'],
+      ['HDR / Audio', `${vpCurrent.hdr_format || 'SDR'} · ${(vpCurrent.audio_tracks || []).length || 1} track(s)`],
+      ['Buffer Ahead', `${bufAhead.toFixed(1)}s`],
+      ['Dropped Frames', q ? `${q.droppedVideoFrames} / ${q.totalVideoFrames}` : 'n/a'],
+      ['Client HEVC / MKV', `${client.hevc} / ${client.mkv}`],
+      ['Server Thermal', serverDiag ? `${serverDiag.thermal_state} (${serverDiag.battery_temp_c ?? '--'}°C)` : '--'],
+      ['HW Accel', serverDiag?.ffmpeg?.h264_mediacodec ? 'MediaCodec (fallback libx264)' : 'CPU libx264'],
+      ['File Status', serverDiag ? (serverDiag.file_online ? 'Online' : 'DISCONNECTED') : '--'],
+    ];
+    panel.innerHTML = kvs.map(([k, val]) => `<div class="vp-diag-kv"><span>${esc(k)}</span><span>${esc(val)}</span></div>`).join('');
+  };
+  render();
+  clearInterval(vpDiagTimer);
+  vpDiagTimer = setInterval(render, 1200);
+}
+
+async function openMediaMarkersModal() {
+  if (!vpCurrent) return;
+  const r = await openFormModal({
+    title: 'Categories, Rating & Skip Markers',
+    note: 'Only markers you set here are used for Skip Intro / Next Episode.',
+    fields: [
+      { name: 'category', label: 'Category', type: 'select', value: vpCurrent.category || 'movie', options: [
+        { value: 'movie', label: 'Movie' }, { value: 'series', label: 'Series' },
+        { value: 'documentary', label: 'Documentary' }, { value: 'anime', label: 'Anime' },
+        { value: 'personal', label: 'Personal Video' },
+      ] },
+      { name: 'genres', label: 'Genres (comma-separated)', value: (vpCurrent.genres || []).join(', '), placeholder: 'Sci-Fi, Thriller' },
+      { name: 'content_rating', label: 'Content Rating', value: vpCurrent.content_rating || '', placeholder: 'PG-13, TV-14, R…' },
+      { name: 'intro_start', label: 'Intro start (seconds, optional)', type: 'number', value: vpCurrent.intro_start_s ?? '' },
+      { name: 'intro_end', label: 'Intro end (seconds, optional)', type: 'number', value: vpCurrent.intro_end_s ?? '' },
+      { name: 'credits_start', label: 'Credits start (seconds, optional)', type: 'number', value: vpCurrent.credits_start_s ?? '' },
+    ],
+    submitText: 'Save',
+  });
+  if (!r) return;
+  try {
+    await api(`/api/media/${encodeURIComponent(vpCurrent.id)}/markers`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        category: r.category,
+        genres: String(r.genres || '').split(',').map((s) => s.trim()).filter(Boolean),
+        content_rating: r.content_rating,
+        intro_start_s: r.intro_start !== '' ? Number(r.intro_start) : null,
+        intro_end_s: r.intro_end !== '' ? Number(r.intro_end) : null,
+        credits_start_s: r.credits_start !== '' ? Number(r.credits_start) : null,
+      }),
+    });
+    toast('Details & markers saved', 'ok');
+    openVideoPlayer(vpCurrent.id);
+  } catch (e) { toast(e.message, 'danger'); }
 }
 
 async function scanMediaLibrary() {
@@ -4600,12 +4920,12 @@ let vpHlsInstance = null;
 let musicShuffle = false;
 let musicRepeat = false;
 
-async function openVideoPlayer(mediaId) {
+async function openVideoPlayer(mediaId, startAt = null) {
   try {
     const d = await api(`/api/media/${encodeURIComponent(mediaId)}`);
     vpCurrent = d;
     document.getElementById('vpTitle').textContent = d.show_title ? `${d.show_title} — S${d.season_num || 1}E${d.episode_num || 1} · ${d.title}` : d.title;
-    document.getElementById('vpMeta').textContent = [d.year, d.width && d.height ? `${d.width}×${d.height}` : null, d.video_codec?.toUpperCase(), d.audio_codec?.toUpperCase(), d.direct_play_ok ? 'Direct Play' : 'May need HLS'].filter(Boolean).join(' · ');
+    document.getElementById('vpMeta').textContent = [d.year, d.content_rating || null, d.hdr_format || null, d.width && d.height ? `${d.width}×${d.height}` : null, d.video_codec?.toUpperCase(), d.audio_codec?.toUpperCase(), d.direct_play_ok ? 'Direct Play' : (d.remux_ok ? 'Remux Ready' : 'May need HLS')].filter(Boolean).join(' · ');
 
     const v = document.getElementById('vpVideo');
     if (vpHlsInstance) { try { vpHlsInstance.destroy(); } catch (_) {} vpHlsInstance = null; }
@@ -4623,18 +4943,45 @@ async function openVideoPlayer(mediaId) {
       subSel.innerHTML += `<option value="${idx}" ${s.is_default ? 'selected' : ''}>${esc(s.label)}</option>`;
     });
 
-    const streamUrl = d.hls_ready
-      ? `/api/media/${encodeURIComponent(mediaId)}/hls/master.m3u8`
-      : `/api/media/${encodeURIComponent(mediaId)}/stream`;
-    if (d.hls_ready && !v.canPlayType('application/vnd.apple.mpegurl') && window.Hls && window.Hls.isSupported()) {
-      vpHlsInstance = new window.Hls({ lowLatencyMode: false, maxBufferLength: 30 });
-      vpHlsInstance.loadSource(streamUrl);
-      vpHlsInstance.attachMedia(v);
-    } else {
-      v.src = streamUrl;
+    const audioSel = document.getElementById('vpAudioSel');
+    if (audioSel) {
+      const atracks = d.audio_tracks || [];
+      if (atracks.length > 1) {
+        audioSel.innerHTML = atracks.map((a, i) => `<option value="${i}">${esc(a.label || a.lang)} · ${esc(a.codec)}</option>`).join('');
+        audioSel.classList.remove('hidden');
+      } else {
+        audioSel.classList.add('hidden');
+      }
     }
+
+    const chapBar = document.getElementById('vpChaptersBar');
+    if (chapBar) {
+      const chs = d.chapters || [];
+      if (chs.length) {
+        chapBar.innerHTML = chs.map((c) => `<button type="button" class="chip" onclick="const v=document.getElementById('vpVideo'); if(v) v.currentTime=${Number(c.start_s) || 0};">${esc(c.title)} · ${fmtDuration(c.start_s)}</button>`).join('');
+        chapBar.classList.remove('hidden');
+      } else {
+        chapBar.classList.add('hidden');
+      }
+    }
+
+    const pipBtn = document.getElementById('vpPipBtn');
+    if (pipBtn) pipBtn.classList.toggle('hidden', !document.pictureInPictureEnabled);
+    const dlUrl = `/api/media/${encodeURIComponent(mediaId)}/stream?download=true`;
+    const dlBtn = document.getElementById('vpDlBtn');
+    const errDl = document.getElementById('vpErrDlLink');
+    if (dlBtn) dlBtn.href = dlUrl;
+    if (errDl) errDl.href = dlUrl;
+    document.getElementById('vpDiagPanel')?.classList.add('hidden');
+    document.getElementById('vpSkipBtn')?.classList.add('hidden');
+    clearInterval(vpDiagTimer);
+
+    const qSel = document.getElementById('vpQualitySel');
+    if (qSel) qSel.value = d.hls_ready ? 'remux' : 'direct';
+    vpLoadStreamSource(d, !!d.hls_ready);
+
     v.playbackRate = Number(document.getElementById('vpSpeedSel').value || 1);
-    document.getElementById('vpHlsBtn').textContent = d.hls_ready ? 'HLS Ready ✓' : 'Prepare HLS';
+    document.getElementById('vpHlsBtn').textContent = d.hls_ready ? 'HLS Ready ✓' : (d.remux_ok ? 'Remux HLS' : 'Prepare HLS');
     document.getElementById('vpTmdbBtn').classList.toggle('hidden', !(mediaHomeData?.tmdb_configured && d.kind !== 'track'));
     document.getElementById('vpWlBtn').textContent = d.in_watchlist ? '✓ In Watchlist' : '+ Watchlist';
 
@@ -4649,15 +4996,50 @@ async function openVideoPlayer(mediaId) {
 
     openModal('videoPlayerModal');
     v.onloadedmetadata = () => {
-      if (d.position_s > 5 && !d.completed && d.position_s < v.duration - 10) {
+      if (startAt != null && startAt >= 0 && startAt < v.duration) {
+        v.currentTime = startAt;
+      } else if (d.position_s > 5 && !d.completed && d.position_s < v.duration - 10) {
         v.currentTime = d.position_s;
       }
       v.play().catch(() => {});
     };
+    v.onerror = () => {
+      const eb = document.getElementById('vpErrorBox');
+      const em = document.getElementById('vpErrorMsg');
+      if (em) em.textContent = `Cannot direct-play ${d.container?.toUpperCase() || 'this'} (${d.video_codec || 'unknown'}/${d.audio_codec || 'unknown'}). Try Remux HLS, Transcode 720p, or Download.`;
+      if (eb) eb.classList.remove('hidden');
+    };
+    v.ontimeupdate = vpUpdateSkipOverlay;
+    v.onpause = saveVpProgress;
 
     if (vpProgressTimer) clearInterval(vpProgressTimer);
     vpProgressTimer = setInterval(saveVpProgress, 5000);
-    v.onpause = saveVpProgress;
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+function closeVideoPlayer() {
+  saveVpProgress();
+  if (vpProgressTimer) clearInterval(vpProgressTimer);
+  if (vpDiagTimer) clearInterval(vpDiagTimer);
+  if (vpHlsInstance) { try { vpHlsInstance.destroy(); } catch (_) {} vpHlsInstance = null; }
+  const v = document.getElementById('vpVideo');
+  v.onerror = null;
+  v.ontimeupdate = null;
+  v.pause();
+  v.removeAttribute('src');
+  v.load();
+  document.getElementById('vpErrorBox')?.classList.add('hidden');
+  document.getElementById('vpSkipBtn')?.classList.add('hidden');
+  closeModal('videoPlayerModal');
+  vpCurrent = null;
+  if (currentTab === 'media') loadMediaHome();
+}
+
+async function vpTriggerHls(quality = 'auto') {
+  if (!vpCurrent) return;
+  try {
+    await api(`/api/media/${encodeURIComponent(vpCurrent.id)}/hls/prepare?quality=${encodeURIComponent(quality)}`, { method: 'POST' });
+    toast(`Queued ${quality === 'remux' ? 'zero-loss Remux' : `HLS (${quality})`} — check System Health / Settings → Background Jobs`, 'sync', 3800);
   } catch (e) { toast(e.message, 'danger'); }
 }
 
@@ -4673,42 +5055,24 @@ async function saveVpProgress() {
   } catch (_) {}
 }
 
-function closeVideoPlayer() {
-  saveVpProgress();
-  if (vpProgressTimer) clearInterval(vpProgressTimer);
-  if (vpHlsInstance) { try { vpHlsInstance.destroy(); } catch (_) {} vpHlsInstance = null; }
-  const v = document.getElementById('vpVideo');
-  v.pause();
-  v.removeAttribute('src');
-  v.load();
-  closeModal('videoPlayerModal');
-  vpCurrent = null;
-  if (currentTab === 'media') loadMediaHome();
-}
-
 function vpSeekRel(delta) {
   const v = document.getElementById('vpVideo');
   if (v && v.duration) v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + delta));
 }
 
 function vpSetSpeed(rate) {
-  document.getElementById('vpVideo').playbackRate = Number(rate) || 1;
+  const v = document.getElementById('vpVideo');
+  if (v) v.playbackRate = Number(rate) || 1;
 }
 
 function vpSelectSubtitle(trackIdxStr) {
-  const tracks = document.getElementById('vpVideo').textTracks;
+  const v = document.getElementById('vpVideo');
+  if (!v) return;
+  const tracks = v.textTracks;
   const target = trackIdxStr === '' ? -1 : Number(trackIdxStr);
   for (let i = 0; i < tracks.length; i++) {
     tracks[i].mode = (i === target) ? 'showing' : 'disabled';
   }
-}
-
-async function vpTriggerHls() {
-  if (!vpCurrent) return;
-  try {
-    await api(`/api/media/${encodeURIComponent(vpCurrent.id)}/hls/prepare`, { method: 'POST' });
-    toast('HLS job queued (check Settings → Background Jobs)', 'sync', 3200);
-  } catch (e) { toast(e.message, 'danger'); }
 }
 
 async function vpEnrichTmdb() {

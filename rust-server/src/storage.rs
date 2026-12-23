@@ -99,9 +99,41 @@ fn disk_usage(path: &Path) -> Option<(i64, i64)> {
     Some((total, free))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn disk_usage(path: &Path) -> Option<(i64, i64)> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            available_to_caller: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let path = path.canonicalize().ok()?;
+    let mut directory: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let separator = u16::from(b'\\');
+    if directory.starts_with(&[separator, separator]) && directory.last() != Some(&separator) {
+        directory.push(separator);
+    }
+    directory.push(0);
+    let (mut total, mut free) = (0, 0);
+    // The directory is NUL terminated and both output pointers are live for the call.
+    let success = unsafe {
+        GetDiskFreeSpaceExW(directory.as_ptr(), &mut free, &mut total, std::ptr::null_mut())
+    };
+    if success == 0 {
+        return None;
+    }
+    Some((i64::try_from(total).ok()?, i64::try_from(free).ok()?))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn disk_usage(_path: &Path) -> Option<(i64, i64)> {
-    Some((100 * 1024 * 1024 * 1024, 50 * 1024 * 1024 * 1024))
+    None
 }
 
 fn probe_writable(dir: &Path) -> bool {
@@ -539,6 +571,7 @@ impl StorageManager {
         None
     }
 
+    #[cfg(test)]
     pub fn save_uploaded_stream(
         &self,
         virtual_dest_dir: &str,

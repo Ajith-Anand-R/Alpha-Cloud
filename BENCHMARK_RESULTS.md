@@ -31,3 +31,28 @@
 - `cargo test`: **`22/22 PASSED`**
 - `node --check`: `app.js`, `v6_ui.js`, `upload_engine.js`, `sw.js` all **OK**
 - Unescaped inline `onclick` `esc()` JS args: **`0`** remaining (CI enforced)
+
+## 4. Security and data-integrity build on the Redmi A3x
+
+The candidate ran as a separate ARM64 release process with a fresh database and a temporary internal-storage root. The deployed service continued serving its own data. Latency tests used sequential requests from the same Windows host over ADB forwarding, with five warm-ups followed by 30 measured requests per endpoint. The deployed and candidate services used different database contents, so the comparison is a smoke check for regressions under light load.
+
+| Metric | Deployed | Candidate | Budget for this fixture |
+| --- | ---: | ---: | ---: |
+| Health latency p50 | 15.68 ms | 15.64 ms | |
+| Health latency p95 | 22.18 ms | 24.36 ms | ≤30 ms |
+| Authorized 64 KiB range p95 | | 31.82 ms | ≤50 ms |
+| Launch through first healthy response | | 408.6 ms | ≤1 s |
+| Idle RSS after health sampling | | 17,812 KiB | ≤32 MiB |
+| Stripped ARM64 binary | | 14,680,696 bytes | |
+
+- The deployed JioFiber LAN endpoint separately measured 15.13 ms p50 and 24.00 ms p95 over 30 health requests.
+- The candidate successfully uploaded and read back fixtures, returned the exact bytes for a range, resumed a two-chunk upload after a forced process restart, wrote an encrypted snapshot, and rejected the session after logout.
+- Edge opened 13 primary views at 390×844, 768×1024, 1366×900, and 1920×1080. Those navigation checks found no page-width overflow or uncaught JavaScript exceptions. The shell service worker took control at each size, and the light theme applied successfully.
+- The companion debug APK built with Gradle 8.11.1 and cold-launched on the Redmi in 1,864 ms according to `am start -W`. The test installation was removed after launch. Companion background scheduling and on-device photo backup were outside this launch check.
+- These budgets cover the isolated smoke fixture. Thermal behavior, battery drain, sustained load, physical storage removal, reboot recovery, and Termux production rollout require separate validation.
+
+## Restore and rollback drill
+
+On the Redmi A3x, a separate Termux directory and loopback port hosted the candidate and a previous ARM64 binary. The drill created a private fixture file and an encrypted SQLite snapshot, restored the snapshot into a new database, and confirmed that a second restore refused to overwrite it. Both binaries opened the restored database and returned the fixture's exact bytes. An initial hard-link publication failed on Android, so the final build uses atomic no-replace rename on Android and Linux.
+
+Edge verified browser encryption and decryption with a wrong-passphrase rejection. HTTP checks verified the hosted-page sandbox policy. Production services and data were left in place.

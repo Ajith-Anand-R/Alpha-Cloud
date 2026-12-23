@@ -287,7 +287,7 @@ pub fn load_config(config_path: Option<PathBuf>) -> Result<AppConfig, String> {
             if p.is_file() { p } else { base_dir.join("configs").join("cloudhub.example.json") }
         });
 
-    let mut cfg: AppConfig = if chosen_cfg.is_file() {
+    let cfg: AppConfig = if chosen_cfg.is_file() {
         let raw = fs::read_to_string(&chosen_cfg)
             .map_err(|e| format!("Failed reading config {}: {e}", chosen_cfg.display()))?;
         serde_json::from_str(&raw)
@@ -305,6 +305,23 @@ pub fn load_config(config_path: Option<PathBuf>) -> Result<AppConfig, String> {
     let secrets_dir = std::env::var_os("CLOUDHUB_SECRETS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| base_dir.join("secrets"));
+    configure_paths(cfg, base_dir, chosen_cfg, data_dir, logs_dir, secrets_dir)
+}
+
+#[cfg(test)]
+pub fn test_config(base: &Path) -> AppConfig {
+    configure_paths(AppConfig::default(), base.to_path_buf(), base.join("cloudhub.json"),
+        base.join("data"), base.join("logs"), base.join("secrets")).unwrap()
+}
+
+fn configure_paths(
+    mut cfg: AppConfig,
+    base_dir: PathBuf,
+    chosen_cfg: PathBuf,
+    data_dir: PathBuf,
+    logs_dir: PathBuf,
+    secrets_dir: PathBuf,
+) -> Result<AppConfig, String> {
     let thumbs_dir = data_dir.join("thumbs");
     let subs_dir = data_dir.join("subs");
     let hls_dir = data_dir.join("hls");

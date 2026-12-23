@@ -23,7 +23,7 @@ $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$NdkBin\aarch64-linux-android2
 Write-Host "[1/2] Cross-compiling Alpha Cloud (aarch64-linux-android release)..."
 Push-Location $RustDir
 try {
-  cargo build --release --target aarch64-linux-android
+  cargo build --locked --release --target aarch64-linux-android
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location

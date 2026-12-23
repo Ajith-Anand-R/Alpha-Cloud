@@ -30,3 +30,20 @@
 3. **WhatsApp Vault trust model:** Current mode encrypts files server-side using the user's passphrase (never stored) and briefly handles plaintext during ingest/in-memory chat preview. It is **not** true zero-knowledge E2EE.
 4. **Tailscale (`tun0`):** Observed down on Redmi A3x during `2026-12-23` probe; ensure Tailscale app is signed in and running with Always-on VPN enabled.
 5. **Galaxy M01 Core (Android 10 EOL):** Keep strictly on private LAN (`192.168.29.0/24`) with no router port forwarding.
+
+## 3. Follow-up hardening
+
+- Sessions are checked against SQLite on each authenticated request and before live sync events and heartbeats. Logout and device revocation report database failures, and concurrent setup requests can create only one initial administrator.
+- Secure cookies and HSTS depend on the configured proxy allowlist. A trusted proxy must overwrite `X-Forwarded-Proto` with the actual connection protocol before forwarding requests. Local HTTP remains available for current installations.
+- File responses allow inline previews for selected formats and send other types as attachments. API and WebDAV responses disable browser caching. The PWA service worker caches only its public shell and assets.
+- Database snapshots and archive mirrors stage files on the destination filesystem and publish them after synchronizing the file. Snapshot listing and retention ignore legacy temporary `.tmp.db` files. Restore integrity is covered by the SQLite snapshot round-trip test.
+- The dependency audit cleared the seven reported vulnerabilities after upgrading bundled SQLite to `libsqlite3-sys` 0.39.1 and ZIP handling to `zip` 9.10.1. `chrono` still carries an unmaintained dependency warning. [SQLite advisory](https://rustsec.org/advisories/RUSTSEC-2026-0459), [ZIP advisory](https://rustsec.org/advisories/RUSTSEC-2026-0548), [Chrono advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543)
+- A deployment with an isolated origin for hosted applications, client-side E2EE for Vault backups, and a physical restore and rollback drill remain open.
+
+## Client backups and hosted applications
+
+The dashboard's Private encrypted backup form encrypts file contents and the original filename in the browser using AES-256-GCM and a PBKDF2-SHA256 passphrase-derived key. Each 1 MiB chunk authenticates its index and the format header. The server receives a randomly named ciphertext file. Download that file from Files and use the local decrypt form with the original passphrase. HTTPS or localhost is required for Web Crypto. Keep the passphrase separately because recovery requires it.
+
+Hosted application responses use a sandboxed, opaque browser origin. Scripts can run inside that sandbox, while network connections are disabled. Hosted pages require an administrator session. Applications requiring same-origin storage or network calls need a separately configured origin and deployment design.
+
+SQLite snapshots retain server-side encryption. The offline command `alpha-cloud restore-backup <encrypted-snapshot> <new-database-path>` uses the configured session key, authenticates the snapshot and runs SQLite integrity checking before publishing a new database. Restore into a new path and keep the existing database and key available for rollback.

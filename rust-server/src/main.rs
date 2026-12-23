@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod apps;
 mod backup;
 mod cache;
@@ -22,7 +24,7 @@ mod whatsapp;
 
 use apps::AppManager;
 use backup::BackupManager;
-use cache::{make_weak_etag, parse_byte_range, TtlCache};
+use cache::{parse_byte_range, TtlCache};
 use jobs::JobManager;
 use media::MediaManager;
 use upload::{InitUploadReq, PostProcessJob, UploadErr, UploadManager};
@@ -54,13 +56,14 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use storage::StorageManager;
 use sync::{SyncEvent, SyncHub};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
 use tower_http::compression::CompressionLayer;
@@ -92,7 +95,6 @@ struct AppState {
     login_limiter: Arc<SlidingRateLimiter>,
     share_limiter: Arc<SlidingRateLimiter>,
     totp_limiter: Arc<SlidingRateLimiter>,
-    session_cache: TtlCache<String, AuthUser>,
     overview_cache: TtlCache<String, Value>,
     zip_tokens: TtlCache<String, PathBuf>,
     http_client: reqwest::Client,
@@ -131,18 +133,12 @@ fn client_ip_trusted(headers: &HeaderMap, req_addr: Option<SocketAddr>, trusted_
     peer_ip.map(|i| i.to_string()).unwrap_or_else(|| "unknown".into())
 }
 
-fn is_https_req(headers: &HeaderMap) -> bool {
-    if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
-        if proto.trim().eq_ignore_ascii_case("https") {
-            return true;
-        }
-    }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if origin.starts_with("https://") {
-            return true;
-        }
-    }
-    false
+fn is_https_req(headers: &HeaderMap, peer: Option<SocketAddr>, trusted_proxies: &[String]) -> bool {
+    is_trusted_proxy(peer.map(|addr| addr.ip()), trusted_proxies)
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
 }
 
 fn parse_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -216,40 +212,27 @@ fn auth_user(
         return Err(api_err(StatusCode::UNAUTHORIZED, "Authentication required"));
     };
     let th = hash_token(&tok);
-    // Fast-path: bounded 30s session cache (sub-10µs hit, invalidated on logout/revoke/delete_user)
-    let auth_u = if let Some(cached) = state.session_cache.get(&th) {
-        cached
-    } else {
-        let now = now_ts();
-        let row: Option<(String, i64, i64, String, String, i64)> = state
-            .db
-            .lock()
-            .query_row(
-                "SELECT s.csrf_token, s.expires_at, u.id, u.username, u.role, u.disabled \
-                 FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
-                params![th],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .optional()
-            .unwrap_or(None);
-
-        let Some((csrf, exp, uid, username, role, disabled)) = row else {
-            return Err(api_err(StatusCode::UNAUTHORIZED, "Session expired or invalid"));
-        };
-        if exp < now || disabled != 0 {
-            let _ = state.db.lock().execute("DELETE FROM sessions WHERE token_hash = ?", params![th]);
-            return Err(api_err(StatusCode::UNAUTHORIZED, "Session expired or invalid"));
-        }
-        let u = AuthUser {
-            id: uid,
-            username,
-            role,
-            token_hash: th.clone(),
-            csrf_token: csrf,
-        };
-        state.session_cache.insert(th.clone(), u.clone());
-        u
+    let row: Option<(String, i64, i64, String, String, i64)> = state
+        .db
+        .read()
+        .query_row(
+            "SELECT s.csrf_token, s.expires_at, u.id, u.username, u.role, u.disabled
+             FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+            params![th],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()
+        .map_err(|err| {
+            tracing::error!(%err, "Session lookup failed");
+            api_err(StatusCode::SERVICE_UNAVAILABLE, "Unable to verify session")
+        })?;
+    let Some((csrf_token, exp, id, username, role, disabled)) = row else {
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Session expired or invalid"));
     };
+    if exp <= now_ts() || disabled != 0 {
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Session expired or invalid"));
+    }
+    let auth_u = AuthUser { id, username, role, token_hash: th, csrf_token };
     if using_cookie && matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
         let hdr_csrf = headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or("");
         if hdr_csrf.is_empty() || !constant_time_eq(hdr_csrf, &auth_u.csrf_token) {
@@ -299,13 +282,35 @@ fn req_i64(v: &Value, key: &str, min_v: i64, max_v: i64, default: Option<i64>) -
     Ok(val)
 }
 
-async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
-    let https = is_https_req(req.headers());
+async fn security_headers_mw(
+    State(cfg): State<Arc<AppConfig>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|info| info.0);
+    let https = is_https_req(req.headers(), peer, &cfg.server.trusted_proxies);
+    let path = req.uri().path();
+    let dav = path == "/dav" || path.starts_with("/dav/");
+    let hosted = path.starts_with("/hosted/");
+    let private = dav || path.starts_with("/api/") || path.starts_with("/hosted/");
+    let dav_download = dav && matches!(*req.method(), Method::GET | Method::HEAD);
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
     h.insert("X-Frame-Options", HeaderValue::from_static("SAMEORIGIN"));
-    h.insert("Referrer-Policy", HeaderValue::from_static("same-origin"));
+    h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    if private {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store, no-transform"));
+    }
+    if dav_download {
+        h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    }
+    if hosted {
+        // An opaque origin prevents hosted documents from accessing cloud credentials or DOM.
+        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
+            "sandbox allow-scripts allow-forms; default-src 'self' data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
+        ));
+    }
     h.insert(
         "Permissions-Policy",
         HeaderValue::from_static("geolocation=(), microphone=(self), camera=(), usb=()"),
@@ -348,12 +353,16 @@ async fn serve_static(AxPath(path): AxPath<String>) -> Response {
             } else {
                 "public, max-age=86400"
             };
-            (
+            let mut response = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cc.to_string())],
                 f.data.into_owned(),
             )
-                .into_response()
+                .into_response();
+            if clean == "sw.js" {
+                response.headers_mut().insert("Service-Worker-Allowed", HeaderValue::from_static("/"));
+            }
+            response
         }
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -383,11 +392,18 @@ async fn setup_admin(State(st): State<AppState>, headers: HeaderMap, body: Resul
     let username = match req_str(&b, "username", 2, 64) { Ok(s) => s, Err(r) => return r };
     let password = match req_str(&b, "password", 8, 256) { Ok(s) => s, Err(r) => return r };
     let pw_hash = match hash_password(password) { Ok(h) => h, Err(e) => return api_err(StatusCode::BAD_REQUEST, e) };
-    if let Err(e) = st.db.lock().execute(
-        "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, 'admin', ?)",
+    let created = st.db.lock().execute(
+        "INSERT INTO users (username, password_hash, role, created_at)
+         SELECT ?, ?, 'admin', ? WHERE NOT EXISTS (SELECT 1 FROM users)",
         params![username, pw_hash, now_ts()],
-    ) {
-        return api_err(StatusCode::BAD_REQUEST, e.to_string());
+    );
+    match created {
+        Ok(0) => return api_err(StatusCode::CONFLICT, "Initial setup already completed"),
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(%err, "Initial administrator creation failed");
+            return api_err(StatusCode::SERVICE_UNAVAILABLE, "Could not complete setup");
+        }
     }
     st.db.audit(username, "setup_admin", "ok", None, Some(&client_ip(&headers, None)), None);
     Json(json!({ "ok": true, "username": username })).into_response()
@@ -490,10 +506,13 @@ async fn login(
 
     {
         let conn = st.db.lock();
-        let _ = conn.execute(
+        if let Err(err) = conn.execute(
             "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?)",
             params![tok_hash, uid, csrf, exp, now, ip, ua_trim],
-        );
+        ) {
+            tracing::error!(%err, "Login could not create session");
+            return api_err(StatusCode::SERVICE_UNAVAILABLE, "Could not create session");
+        }
         let _ = conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", params![now, uid]);
     }
     st.login_limiter.reset(&format!("login:{ip}"));
@@ -502,7 +521,7 @@ async fn login(
     st.sync.publish("devices_updated", "devices", json!({"device_id": device["device_id"], "action": "login"}), &uname, Some(&did), None, true);
     st.db.audit(&uname, "login", "ok", None, Some(&ip), None);
 
-    let secure_attr = if is_https_req(&headers) { "; Secure" } else { "" };
+    let secure_attr = if is_https_req(&headers, Some(peer), &st.cfg.server.trusted_proxies) { "; Secure" } else { "" };
     let cookie = format!("{SESSION_COOKIE}={raw_token}; Max-Age={ttl}; HttpOnly; SameSite=Lax; Path=/{secure_attr}");
     let mut resp = Json(json!({
         "token": raw_token,
@@ -521,12 +540,17 @@ async fn login(
 
 async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
-    {
-        let conn = st.db.lock();
-        let _ = conn.execute("DELETE FROM sessions WHERE token_hash = ?", params![u.token_hash]);
-        let _ = conn.execute("DELETE FROM sync_devices WHERE session_token_hash = ?", params![u.token_hash]);
+    let revoke = || -> rusqlite::Result<()> {
+        let mut conn = st.db.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM sync_devices WHERE session_token_hash = ?", params![u.token_hash])?;
+        tx.execute("DELETE FROM sessions WHERE token_hash = ?", params![u.token_hash])?;
+        tx.commit()
+    };
+    if let Err(err) = revoke() {
+        tracing::error!(%err, "Logout could not revoke session");
+        return api_err(StatusCode::SERVICE_UNAVAILABLE, "Could not revoke session");
     }
-    st.session_cache.remove(&u.token_hash);
     st.sync.publish("devices_updated", "devices", json!({"action": "logout"}), &u.username, dev_id(&headers, None).as_deref(), None, true);
     st.db.audit(&u.username, "logout", "ok", None, Some(&client_ip(&headers, None)), None);
     let mut resp = Json(json!({ "ok": true })).into_response();
@@ -663,7 +687,6 @@ async fn sync_revoke_device(State(st): State<AppState>, headers: HeaderMap, AxPa
     let u = match auth_user(&st, &headers, &Method::DELETE, None, false) { Ok(u) => u, Err(r) => return r };
     match st.sync.revoke_device(&device_id, u.id, u.role == "admin") {
         Ok(true) => {
-            st.session_cache.clear();
             st.db.audit(&u.username, "device_revoke", "ok", Some(&device_id), Some(&client_ip(&headers, None)), None);
             Json(json!({ "ok": true, "device_id": device_id })).into_response()
         }
@@ -759,6 +782,9 @@ async fn sync_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Q
     let uid = u.id;
     let is_admin = u.role == "admin";
     let sync_clone = st.sync.clone();
+    let session_db = st.db.clone();
+    let session_hash = u.token_hash;
+    let role = u.role;
 
     let initial_stream = stream::iter(std::iter::once(hello).chain(missed)).map(|ev| {
         let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
@@ -767,9 +793,23 @@ async fn sync_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Q
 
     let live_stream = stream::unfold((rx, guard), move |(mut rx, guard)| {
         let sync_inner = sync_clone.clone();
+        let db = session_db.clone();
+        let session_hash = session_hash.clone();
+        let role = role.clone();
         async move {
             loop {
-                match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                let event = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await;
+                let session_valid = db.read().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
+                     WHERE s.token_hash = ? AND s.user_id = ? AND s.expires_at > ?
+                     AND u.disabled = 0 AND u.role = ?)",
+                    params![session_hash, uid, now_ts(), role],
+                    |row| row.get::<_, bool>(0),
+                ).unwrap_or(false);
+                if !session_valid {
+                    return None;
+                }
+                match event {
                     Ok(Ok(ev)) => {
                         if let Some(target) = ev.target_user_id {
                             if !is_admin && target != uid {
@@ -1464,105 +1504,104 @@ async fn upload_v2_abort(
     }
 }
 
+fn can_preview_inline(mime: &str) -> bool {
+    mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || matches!(mime,
+            "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif"
+            | "image/bmp" | "image/heic" | "image/heif" | "application/pdf"
+            | "text/plain" | "text/vtt" | "application/vnd.apple.mpegurl")
+}
+
 async fn serve_physical_file(phys: PathBuf, mime: &str, filename: &str, download: bool, headers: &HeaderMap) -> Response {
-    let Ok(meta) = fs::metadata(&phys) else { return api_err(StatusCode::NOT_FOUND, "File missing"); };
+    serve_physical_file_cached(phys, mime, filename, download, headers, "private, no-cache").await
+}
+
+async fn serve_physical_file_cached(phys: PathBuf, mime: &str, filename: &str, download: bool, headers: &HeaderMap, cache_control: &str) -> Response {
+    let Ok(mut file) = tokio::fs::File::open(&phys).await else {
+        return api_err(StatusCode::NOT_FOUND, "File missing");
+    };
+    let Ok(meta) = file.metadata().await else {
+        return api_err(StatusCode::SERVICE_UNAVAILABLE, "File metadata unavailable");
+    };
+    if !meta.is_file() {
+        return api_err(StatusCode::NOT_FOUND, "File missing");
+    }
     let size = meta.len();
-    let mtime_secs = meta
+    let mtime_s = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_secs())
         .unwrap_or(0);
-    let etag = make_weak_etag(&filename.replace(['"', '\\'], "_"), size, mtime_secs);
-    let disp = format!("{}; filename=\"{}\"", if download { "attachment" } else { "inline" }, filename.replace('"', "_"));
-    let cache_ctrl = if download { "private, no-cache" } else { "private, max-age=3600" };
+    let etag = format!("W/\"{size:x}-{mtime_s:x}\"");
 
-    // Fast 304 Not Modified path (zero disk read!)
-    if !download && headers.get(header::RANGE).is_none() {
+    // 304 Not Modified for cached artwork, subtitles, and immutable HLS segments
+    if !download && !headers.contains_key(header::RANGE) {
         if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-            if inm.trim() == etag {
+            if inm.split(',').any(|t| t.trim() == etag || t.trim() == "*") {
                 return (
                     StatusCode::NOT_MODIFIED,
-                    [(header::ETAG, etag), (header::CACHE_CONTROL, cache_ctrl.into())],
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some(parsed) = parse_byte_range(range_hdr, size) {
-            let Ok((start, end)) = parsed else {
-                return (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(header::CONTENT_RANGE, format!("bytes */{size}"))],
-                )
-                    .into_response();
-            };
-            let length = end - start + 1;
-            let mut f = match File::open(&phys) { Ok(f) => f, Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-            if f.seek(SeekFrom::Start(start)).is_err() {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-            if length <= 2 * 1024 * 1024 {
-                let mut buf = Vec::with_capacity(length as usize);
-                let _ = f.take(length).read_to_end(&mut buf);
-                return (
-                    StatusCode::PARTIAL_CONTENT,
                     [
-                        (header::CONTENT_TYPE, mime.to_string()),
-                        (header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}")),
-                        (header::ACCEPT_RANGES, "bytes".into()),
-                        (header::CONTENT_LENGTH, length.to_string()),
-                        (header::CONTENT_DISPOSITION, disp),
                         (header::ETAG, etag),
-                        (header::CACHE_CONTROL, cache_ctrl.into()),
+                        (header::CACHE_CONTROL, cache_control.to_string()),
                     ],
-                    buf,
                 )
                     .into_response();
             }
-            let tf = tokio::fs::File::from_std(f);
-            let limited = tokio::io::AsyncReadExt::take(tf, length);
-            let stream_buf = if mime.starts_with("video/") || mime.starts_with("audio/") { 512 * 1024 } else { 256 * 1024 };
-            let body = Body::from_stream(ReaderStream::with_capacity(limited, stream_buf));
-            return (
-                StatusCode::PARTIAL_CONTENT,
-                [
-                    (header::CONTENT_TYPE, mime.to_string()),
-                    (header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}")),
-                    (header::ACCEPT_RANGES, "bytes".into()),
-                    (header::CONTENT_LENGTH, length.to_string()),
-                    (header::CONTENT_DISPOSITION, disp),
-                    (header::ETAG, etag),
-                    (header::CACHE_CONTROL, cache_ctrl.into()),
-                ],
-                body,
-            )
-                .into_response();
         }
     }
 
-    match tokio::fs::File::open(&phys).await {
-        Ok(f) => {
-            let stream_buf = if mime.starts_with("video/") || mime.starts_with("audio/") { 512 * 1024 } else { 256 * 1024 };
-            let body = Body::from_stream(ReaderStream::with_capacity(f, stream_buf));
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, mime.to_string()),
-                    (header::ACCEPT_RANGES, "bytes".into()),
-                    (header::CONTENT_LENGTH, size.to_string()),
-                    (header::CONTENT_DISPOSITION, disp),
-                    (header::ETAG, etag),
-                    (header::CACHE_CONTROL, cache_ctrl.into()),
-                ],
-                body,
-            )
-                .into_response()
+    // Properly honor If-Range when the validator matches ETag (prevents restarting multi-GB videos on seek!)
+    let if_range_ok = headers
+        .get(header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ir| ir.trim() == etag || ir.trim() == etag.trim_start_matches("W/"))
+        .unwrap_or(true);
+
+    let range = if !if_range_ok {
+        None
+    } else {
+        headers.get(header::RANGE).and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_byte_range(value, size))
+    };
+    let (status, length, content_range) = match range {
+        Some(Ok((start, end))) => {
+            if file.seek(SeekFrom::Start(start)).await.is_err() {
+                return api_err(StatusCode::SERVICE_UNAVAILABLE, "File seek failed");
+            }
+            (StatusCode::PARTIAL_CONTENT, end - start + 1, Some(format!("bytes {start}-{end}/{size}")))
         }
-        Err(_) => api_err(StatusCode::NOT_FOUND, "Physical file missing"),
+        Some(Err(())) => {
+            return (StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{size}"))]).into_response();
+        }
+        None => (StatusCode::OK, size, None),
+    };
+
+    let disposition = if download || !can_preview_inline(mime) { "attachment" } else { "inline" };
+    let fallback: String = filename.chars().map(|ch| {
+        if ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | '%' | '/') || ch == ' ' { ch } else { '_' }
+    }).collect();
+    let encoded = urlencoding::encode(filename);
+    let disposition = format!("{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}");
+    let body = Body::from_stream(ReaderStream::with_capacity(file.take(length), 256 * 1024));
+    let mut response = (
+        status,
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::ACCEPT_RANGES, "bytes".into()),
+            (header::CONTENT_LENGTH, length.to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::CACHE_CONTROL, cache_control.to_string()),
+            (header::ETAG, etag),
+        ],
+        body,
+    ).into_response();
+    if let Some(value) = content_range {
+        response.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&value).expect("numeric range"));
     }
+    response
 }
 
 async fn download_or_preview(
@@ -2376,7 +2415,7 @@ async fn proxy_hosted_app(State(st): State<AppState>, method: Method, headers: H
 }
 
 async fn proxy_hosted_inner(st: AppState, method: Method, headers: HeaderMap, query: Option<String>, app_id: String, subpath: String, body: Bytes) -> Response {
-    let _u = match auth_user(&st, &headers, &method, None, false) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &method, None, true) { Ok(u) => u, Err(r) => return r };
     let Ok(app) = st.apps.get_app(&app_id) else { return api_err(StatusCode::NOT_FOUND, "App not found"); };
     let qs = query.map(|q| if q.is_empty() { String::new() } else { format!("?{q}") }).unwrap_or_default();
     let url = format!("http://127.0.0.1:{}/{}{}", app["port"].as_i64().unwrap_or(0), subpath.trim_start_matches('/'), qs);
@@ -2474,7 +2513,6 @@ async fn delete_user(State(st): State<AppState>, headers: HeaderMap, AxPath(targ
     if let Err(e) = st.db.lock().execute("DELETE FROM users WHERE id = ?", params![target_uid]) {
         return api_err(StatusCode::BAD_REQUEST, e.to_string());
     }
-    st.session_cache.clear();
     st.db.audit(&u.username, "delete_user", "ok", Some(&tname), Some(&client_ip(&headers, None)), None);
     st.sync.publish("admin_updated", "admin", json!({"action": "delete_user", "username": tname}), &u.username, dev_id(&headers, None).as_deref(), None, true);
     Json(json!({ "ok": true })).into_response()
@@ -2715,10 +2753,35 @@ async fn media_home(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
             let fid = it["file_id"].as_str().unwrap_or("");
             st.storage.can_access(fid, u.id, false, false)
         };
-        for key in ["continue_watching", "watchlist", "recently_added", "movies", "music"] {
+        for key in ["continue_watching", "watchlist", "recently_added", "trending", "recommended", "movies", "documentaries", "anime", "personal", "music"] {
             if let Some(arr) = payload.get_mut(key).and_then(|v| v.as_array_mut()) {
                 arr.retain(can);
             }
+        }
+        // Fix ACL leak: filter series episodes per non-admin user too
+        if let Some(series) = payload.get_mut("series").and_then(|v| v.as_array_mut()) {
+            series.retain_mut(|show| {
+                if let Some(seasons) = show.get_mut("seasons").and_then(|v| v.as_array_mut()) {
+                    let mut total = 0usize;
+                    seasons.retain_mut(|sea| {
+                        if let Some(eps) = sea.get_mut("episodes").and_then(|v| v.as_array_mut()) {
+                            eps.retain(can);
+                            total += eps.len();
+                            !eps.is_empty()
+                        } else {
+                            false
+                        }
+                    });
+                    let season_count = seasons.len();
+                    if let Some(obj) = show.as_object_mut() {
+                        obj.insert("season_count".into(), json!(season_count));
+                        obj.insert("episode_count".into(), json!(total));
+                    }
+                    total > 0
+                } else {
+                    false
+                }
+            });
         }
         if let Some(sp) = payload.get("spotlight").filter(|v| !v.is_null() && !can(v)) {
             let _ = sp;
@@ -2757,7 +2820,33 @@ async fn media_poster(State(st): State<AppState>, headers: HeaderMap, AxPath(med
         return api_err(StatusCode::FORBIDDEN, "Access denied");
     }
     match st.media.get_poster_path(&media_id) {
-        Some(p) => serve_physical_file(p, "image/jpeg", "poster.jpg", false, &headers).await,
+        Some(p) => serve_physical_file_cached(p, "image/jpeg", "poster.jpg", false, &headers, "private, max-age=86400").await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn media_backdrop(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
+    match st.media.get_backdrop_path(&media_id) {
+        Some(p) => serve_physical_file_cached(p, "image/jpeg", "backdrop.jpg", false, &headers, "private, max-age=86400").await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn media_trailer(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
+    match st.media.get_trailer_path(&media_id) {
+        Some(p) => {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+            let mime = media::media_mime_for_ext(ext, "video/mp4");
+            serve_physical_file_cached(p, &mime, "trailer.mp4", false, &headers, "private, max-age=3600").await
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -2776,9 +2865,12 @@ async fn media_stream(State(st): State<AppState>, headers: HeaderMap, AxPath(med
         Ok(p) => p,
         Err(e) => return api_err(StatusCode::SERVICE_UNAVAILABLE, e),
     };
-    let mime = detail["mime_type"].as_str().unwrap_or("video/mp4");
+    let ext = detail["container"].as_str().unwrap_or("");
+    let raw_mime = detail["mime_type"].as_str().unwrap_or("video/mp4");
+    let mime = media::media_mime_for_ext(ext, raw_mime);
     let fname = detail["filename"].as_str().unwrap_or("media.mp4");
-    serve_physical_file(phys, mime, fname, false, &headers).await
+    let dl = q.get("download").map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false);
+    serve_physical_file_cached(phys, &mime, fname, dl, &headers, "private, no-cache").await
 }
 
 async fn media_subtitle(State(st): State<AppState>, headers: HeaderMap, AxPath((media_id, sub_id)): AxPath<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -2799,6 +2891,9 @@ async fn media_subtitle(State(st): State<AppState>, headers: HeaderMap, AxPath((
 
 async fn media_progress(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
     let u = match auth_user(&st, &headers, &Method::PUT, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
     let pos = b.get("position_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let dur = b.get("duration_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -2809,18 +2904,89 @@ async fn media_progress(State(st): State<AppState>, headers: HeaderMap, AxPath(m
 
 async fn media_watchlist(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
     let add = q.get("add").map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(true);
     st.media.toggle_watchlist(u.id, &media_id, add);
     st.sync.publish("media_updated", "media", json!({"media_id": media_id, "in_watchlist": add, "action": "watchlist"}), &u.username, dev_id(&headers, None).as_deref(), Some(u.id), false);
     Json(json!({ "ok": true, "in_watchlist": add })).into_response()
 }
 
-async fn media_hls_prepare(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>) -> Response {
+async fn media_rating(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
         return api_err(StatusCode::FORBIDDEN, "Access denied");
     }
-    match st.media.queue_hls_job(media_id, st.jobs.clone()) {
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
+    let r = b.get("rating").and_then(|v| v.as_i64()).unwrap_or(0);
+    match st.media.set_rating(u.id, &media_id, r) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn media_update_markers(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::PUT, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", true) {
+        return api_err(StatusCode::FORBIDDEN, "Write access denied");
+    }
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
+    let cat = b.get("category").and_then(|v| v.as_str());
+    let genres = b.get("genres").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+    let cr = b.get("content_rating").and_then(|v| v.as_str());
+    let intro_s = b.get("intro_start_s").and_then(|v| v.as_f64());
+    let intro_e = b.get("intro_end_s").and_then(|v| v.as_f64());
+    let credits_s = b.get("credits_start_s").and_then(|v| v.as_f64());
+    match st.media.update_markers(&media_id, cat, genres, cr, intro_s, intro_e, credits_s) {
+        Ok(res) => {
+            st.sync.publish("media_updated", "media", json!({"media_id": media_id, "action": "markers"}), &u.username, dev_id(&headers, None).as_deref(), None, false);
+            Json(res).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn media_diagnostics(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
+    match st.media.get_diagnostics(&media_id, u.id, &st.jobs) {
+        Some(d) => Json(d).into_response(),
+        None => api_err(StatusCode::NOT_FOUND, "Media not found"),
+    }
+}
+
+async fn media_capabilities(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::GET, None, false) { Ok(u) => u, Err(r) => return r };
+    let (safe, thermal_state, temp_c) = st.jobs.thermal_check();
+    Json(json!({
+        "ffmpeg": media::probe_ffmpeg_capabilities(),
+        "allow_transcode": st.cfg.media.allow_transcode,
+        "thermal_safe": safe,
+        "thermal_state": thermal_state,
+        "battery_temp_c": temp_c,
+    })).into_response()
+}
+
+async fn auth_set_parental(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::PUT, None, false) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
+    let lim = b.get("max_content_rating").and_then(|v| v.as_str()).unwrap_or("");
+    match st.media.set_user_parental_limit(u.id, lim) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn media_hls_prepare(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if !user_can_access_media(&st, &media_id, u.id, u.role == "admin", false) {
+        return api_err(StatusCode::FORBIDDEN, "Access denied");
+    }
+    let quality = q.get("quality").cloned().unwrap_or_else(|| "auto".into());
+    match st.media.queue_hls_job(media_id, quality, st.jobs.clone()) {
         Ok(jid) => Json(json!({ "ok": true, "job_id": jid })).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
@@ -2834,8 +3000,10 @@ async fn media_hls_file(State(st): State<AppState>, headers: HeaderMap, AxPath((
     let Ok(p) = st.media.hls_file_path(&media_id, &filename) else {
         return api_err(StatusCode::BAD_REQUEST, "Invalid HLS path");
     };
-    let mime = if filename.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp2t" };
-    serve_physical_file(p, mime, &filename, false, &headers).await
+    let is_m3u8 = filename.ends_with(".m3u8");
+    let mime = if is_m3u8 { "application/vnd.apple.mpegurl" } else { "video/mp2t" };
+    let cc = if is_m3u8 { "private, max-age=60" } else { "private, max-age=86400, immutable" };
+    serve_physical_file_cached(p, mime, &filename, false, &headers, cc).await
 }
 
 async fn media_tmdb_enrich(State(st): State<AppState>, headers: HeaderMap, AxPath(media_id): AxPath<String>) -> Response {
@@ -3243,9 +3411,12 @@ async fn files_download_zip(
         for (mut zname, path) in entries {
             while used_names.contains(&zname) { zname = format!("copy_{zname}"); }
             used_names.insert(zname.clone());
-            zw.start_file(&zname, opts).map_err(|e| e.to_string())?;
-            if let Ok(mut src) = File::open(&path) {
-                let _ = std::io::copy(&mut src, &mut zw);
+            let mut src = File::open(&path).map_err(|e| format!("Cannot read {zname}: {e}"))?;
+            let size = src.metadata().map_err(|e| format!("Cannot inspect {zname}: {e}"))?.len();
+            zw.start_file(&zname, opts.large_file(size >= u64::from(u32::MAX))).map_err(|e| e.to_string())?;
+            let copied = std::io::copy(&mut src, &mut zw).map_err(|e| format!("Cannot archive {zname}: {e}"))?;
+            if copied != size {
+                return Err(format!("File size changed while archiving {zname}"));
             }
         }
         zw.finish().map_err(|e| e.to_string())?;
@@ -3435,15 +3606,16 @@ async fn auth_sessions_revoke(State(st): State<AppState>, headers: HeaderMap, Ax
     if prefix.len() < 8 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
         return api_err(StatusCode::BAD_REQUEST, "Invalid session id");
     }
-    let full_hashes: Vec<String> = st.db.read()
-        .prepare("SELECT token_hash FROM sessions WHERE user_id=? AND token_hash LIKE ?")
-        .and_then(|mut s| Ok(s.query_map(params![u.id, format!("{prefix}%")], |r| r.get(0))?.filter_map(Result::ok).collect()))
-        .unwrap_or_default();
-    for th in &full_hashes {
-        let _ = st.db.lock().execute("DELETE FROM sessions WHERE token_hash=?", params![th]);
-        st.session_cache.remove(th);
+    match st.db.lock().execute(
+        "DELETE FROM sessions WHERE user_id=? AND token_hash LIKE ?",
+        params![u.id, format!("{prefix}%")],
+    ) {
+        Ok(revoked) => Json(json!({ "ok": true, "revoked": revoked })).into_response(),
+        Err(err) => {
+            tracing::error!(%err, "Session revocation failed");
+            api_err(StatusCode::SERVICE_UNAVAILABLE, "Could not revoke session")
+        }
     }
-    Json(json!({ "ok": true, "revoked": full_hashes.len() })).into_response()
 }
 
 // ---- Per-device App Passwords (allows WebDAV while TOTP 2FA is active) ----
@@ -3765,6 +3937,21 @@ async fn main() {
         .compact()
         .try_init();
     let cfg = load_config(None).expect("Failed to load Alpha Cloud configuration");
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("restore-backup") {
+        if args.len() != 4 {
+            eprintln!("Usage: alpha-cloud restore-backup <encrypted-snapshot> <new-database-path>");
+            std::process::exit(2);
+        }
+        match backup::restore_snapshot(Path::new(&args[2]), Path::new(&args[3]), &cfg.paths.session_key) {
+            Ok(()) => println!("Restored and verified SQLite snapshot"),
+            Err(err) => {
+                eprintln!("Restore failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let cfg_arc = Arc::new(cfg.clone());
     if std::env::args().nth(1).as_deref() == Some("watchdog") {
         run_watchdog(cfg_arc).await;
@@ -3931,8 +4118,9 @@ async fn main() {
 
     let shared_http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .expect("Failed to initialize HTTP client");
 
     let db_shutdown = db.clone();
     let state = AppState {
@@ -3953,7 +4141,6 @@ async fn main() {
         login_limiter: limiter,
         share_limiter: Arc::new(SlidingRateLimiter::new(10, 60)),
         totp_limiter: Arc::new(SlidingRateLimiter::new(10, 60)),
-        session_cache: TtlCache::new(30, 256),
         overview_cache: TtlCache::new(3, 8),
         zip_tokens: TtlCache::new(300, 32),
         http_client: shared_http,
@@ -4057,18 +4244,25 @@ async fn main() {
         .route("/api/shares", post(create_share))
         .route("/api/share/:token", get(redeem_share))
         .route("/api/media/home", get(media_home))
+        .route("/api/media/capabilities", get(media_capabilities))
         .route("/api/media/scan", post(media_scan))
         .route("/api/media/cast-stream/:token", get(media_cast_stream))
         .route("/api/media/:media_id", get(media_detail))
         .route("/api/media/:media_id/poster", get(media_poster))
+        .route("/api/media/:media_id/backdrop", get(media_backdrop))
+        .route("/api/media/:media_id/trailer", get(media_trailer))
         .route("/api/media/:media_id/stream", get(media_stream))
         .route("/api/media/:media_id/subtitles/:sub_id", get(media_subtitle))
         .route("/api/media/:media_id/progress", put(media_progress))
         .route("/api/media/:media_id/watchlist", post(media_watchlist))
+        .route("/api/media/:media_id/rating", post(media_rating))
+        .route("/api/media/:media_id/markers", put(media_update_markers))
+        .route("/api/media/:media_id/diagnostics", get(media_diagnostics))
         .route("/api/media/:media_id/hls/prepare", post(media_hls_prepare))
         .route("/api/media/:media_id/hls/:filename", get(media_hls_file))
         .route("/api/media/:media_id/tmdb", post(media_tmdb_enrich))
         .route("/api/media/:media_id/cast-url", post(media_cast_url))
+        .route("/api/auth/parental", put(auth_set_parental))
         .route("/api/cast/devices", get(cast_list).post(cast_add))
         .route("/api/cast/discover", post(cast_discover))
         .route("/api/cast/devices/:id", delete(cast_delete))
@@ -4122,7 +4316,7 @@ async fn main() {
         .route("/api/admin/security-summary", get(security_summary))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CompressionLayer::new().compress_when(compress_pred))
-        .layer(middleware::from_fn(security_headers_mw))
+        .layer(middleware::from_fn_with_state(state.cfg.clone(), security_headers_mw))
         .with_state(state);
 
     tracing::info!(%addr, "Alpha Cloud (Rust v7.0) listening");
