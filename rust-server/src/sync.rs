@@ -607,6 +607,12 @@ impl SyncHub {
             let ip_s = ip.clone().unwrap_or_default();
             let online = online_ids.contains(&dev_id);
             let sc = *stream_counts.get(&dev_id).unwrap_or(&0);
+            let is_172_priv = ip_s.strip_prefix("172.")
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|o| o.parse::<u8>().ok())
+                .map(|o| (16..=31).contains(&o))
+                .unwrap_or(false);
+            let is_lan = ip_s.starts_with("192.168.") || ip_s.starts_with("10.") || is_172_priv || ip_s.starts_with("127.") || ip_s == "::1";
             Ok(json!({
                 "device_id": dev_id,
                 "user_id": r.get::<_, i64>(1)?,
@@ -623,7 +629,7 @@ impl SyncHub {
                 "role": r.get::<_, String>(12)?,
                 "session_active": r.get::<_, i64>(13)? == 1,
                 "online": online,
-                "is_lan": ip_s.starts_with("192.168.") || ip_s.starts_with("10.") || ip_s.starts_with("172.") || ip_s.starts_with("127.") || ip_s == "::1",
+                "is_lan": is_lan,
                 "is_tailscale": ip_s.starts_with("100."),
                 "stream_count": sc,
             }))
@@ -691,12 +697,13 @@ impl SyncHub {
             m.insert("online".into(), json!(online));
         }
         let actor = out["username"].as_str().unwrap_or("user").to_string();
-        self.publish("devices_updated", "devices", json!({"device_id": device_id, "device_name": clean}), &actor, Some(device_id), None, true);
+        let owner_uid = out["user_id"].as_i64();
+        self.publish("devices_updated", "devices", json!({"device_id": device_id, "device_name": clean}), &actor, Some(device_id), owner_uid, true);
         Ok(out)
     }
 
     pub fn revoke_device(&self, device_id: &str, actor_user_id: i64, is_admin: bool) -> Result<bool, (u16, String)> {
-        {
+        let owner_id = {
             let revoke_error = |err| {
                 tracing::error!(%err, "Device revocation failed");
                 (503, "Could not revoke device".into())
@@ -722,14 +729,15 @@ impl SyncHub {
             }
             tx.execute("DELETE FROM sync_devices WHERE device_id = ?", params![device_id]).map_err(revoke_error)?;
             tx.commit().map_err(revoke_error)?;
-        }
+            owner_id
+        };
         self.publish(
             "device_revoked",
             "devices",
             json!({"device_id": device_id}),
             if is_admin { "admin" } else { "user" },
             None,
-            None,
+            Some(owner_id),
             false,
         );
         Ok(true)

@@ -517,7 +517,8 @@ impl MediaManager {
                 "ja" => "Japanese",
                 other => other,
             };
-            let sub_id = format!("sc_{}_{}", media_id, hex::encode(&fname.as_bytes()[..fname.len().min(6)]));
+            let sub_hash = crate::security::hash_token(&fname);
+            let sub_id = format!("sc_{}_{}", media_id, &sub_hash[..12]);
             let _ = self.db.lock().execute(
                 "INSERT OR IGNORE INTO media_subtitles (id, media_id, lang, label, source, stream_index, file_path, format, is_default) \
                  VALUES (?, ?, ?, ?, 'sidecar', NULL, ?, ?, ?)",
@@ -1151,6 +1152,17 @@ impl MediaManager {
         credits_start_s: Option<f64>,
     ) -> Result<Value, String> {
         let conn = self.db.lock();
+        let exists: Option<(Option<f64>, Option<f64>, Option<f64>)> = conn
+            .query_row(
+                "SELECT intro_start_s, intro_end_s, credits_start_s FROM media_items WHERE id = ?",
+                params![media_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((cur_is, cur_ie, cur_cs)) = exists else {
+            return Err("Media item not found".into());
+        };
         if let Some(c) = category.map(str::trim).filter(|s| !s.is_empty()) {
             let valid = matches!(c, "movie" | "series" | "documentary" | "anime" | "personal" | "general");
             if !valid {
@@ -1164,12 +1176,16 @@ impl MediaManager {
             conn.execute("UPDATE media_items SET genres_json=? WHERE id=?", params![gj, media_id]).map_err(|e| e.to_string())?;
         }
         if let Some(cr) = content_rating {
-            conn.execute("UPDATE media_items SET content_rating=? WHERE id=?", params![cr.trim().to_ascii_uppercase(), media_id]).map_err(|e| e.to_string())?;
+            let norm = cr.trim().to_ascii_uppercase();
+            if !norm.is_empty() && !matches!(norm.as_str(), "G" | "PG" | "PG-13" | "R" | "NC-17" | "TV-Y" | "TV-G" | "TV-PG" | "TV-14" | "TV-MA" | "U" | "U/A" | "A" | "UNRATED") {
+                return Err("Invalid content rating".into());
+            }
+            conn.execute("UPDATE media_items SET content_rating=? WHERE id=?", params![norm, media_id]).map_err(|e| e.to_string())?;
         }
         if intro_start_s.is_some() || intro_end_s.is_some() || credits_start_s.is_some() {
             conn.execute(
                 "UPDATE media_items SET intro_start_s=?, intro_end_s=?, credits_start_s=? WHERE id=?",
-                params![intro_start_s, intro_end_s, credits_start_s, media_id],
+                params![intro_start_s.or(cur_is), intro_end_s.or(cur_ie), credits_start_s.or(cur_cs), media_id],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1326,16 +1342,36 @@ impl MediaManager {
             _ => 720,
         };
         let label = if try_remux { "Remux (zero-loss)".to_string() } else { format!("HLS {target_h}p") };
+        let existing_hls: i64 = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind='hls_transcode' AND target_id=? AND status IN ('queued','running','paused_thermal')",
+                params![media_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if existing_hls > 0 {
+            return Err("An HLS job is already queued or running for this video".into());
+        }
         let jid = jobs.create_job("hls_transcode", Some(&media_id), &format!("Queued {label} for {title}"), json!({"media_id": media_id, "quality": q_norm}));
         let jid_c = jid.clone();
         let hls_root = self.hls_dir.clone();
         let cache_cap_bytes = self.cfg.media.hls_cache_mb * 1024 * 1024;
         let use_hw = caps["h264_mediacodec"].as_bool().unwrap_or(false);
+        let db_check = self.db.clone();
 
         tokio::spawn(async move {
             let permit = jobs.ffmpeg_permit().acquire_owned().await;
             if permit.is_err() { return; }
             let _p = permit.unwrap();
+            let cur_status: String = db_check
+                .lock()
+                .query_row("SELECT status FROM jobs WHERE id = ?", params![jid_c], |r| r.get(0))
+                .unwrap_or_default();
+            if cur_status == "cancelled" {
+                return;
+            }
             jobs.update_job(&jid_c, "running", 12, &format!("Preparing {label} for {title}"));
             let _ = fs::remove_dir_all(&out_dir);
             let _ = fs::create_dir_all(&out_dir);

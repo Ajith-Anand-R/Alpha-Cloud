@@ -237,9 +237,7 @@ impl StorageManager {
             }
         }
 
-        let conn = self.db.lock();
-        let _ = conn.execute("UPDATE storage_volumes SET online = 0", []);
-
+        let mut probed: Vec<(StorageRootCfg, bool, bool, i64, i64, String, i64, String)> = Vec::with_capacity(configured.len());
         for root in &configured {
             let raw_path = Path::new(&root.path);
             let parent_exists = raw_path.parent().map(|p| p.exists()).unwrap_or(raw_path.exists());
@@ -269,7 +267,13 @@ impl StorageManager {
                 max_file = 0;
             }
             let label = if root.label.is_empty() { root.id.clone() } else { root.label.clone() };
+            probed.push((root.clone(), online, writable, total_b, free_b, fs_type, max_file, label));
+        }
 
+        let conn = self.db.lock();
+        let _ = conn.execute("UPDATE storage_volumes SET online = 0", []);
+
+        for (root, online, writable, total_b, free_b, fs_type, max_file, label) in probed {
             let _ = conn.execute(
                 "INSERT INTO storage_volumes (id, label, path, fs_type, role, priority, min_free_mb, max_file_size, enabled, online, writable, total_bytes, free_bytes, last_seen_at) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?) \
@@ -948,7 +952,10 @@ impl StorageManager {
             let _ = fs::create_dir_all(par);
         }
         let src_updated = rec["updated_at"].as_i64().unwrap_or(0);
-        let tmp_dst = dst_p.with_extension("ac_moving");
+        let tmp_dst = {
+            let fname = dst_p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+            dst_p.with_file_name(format!(".{fname}.{}.ac_moving", Uuid::new_v4().simple()))
+        };
         fs::copy(&src_p, &tmp_dst).map_err(|e| format!("Archive copy failed: {e}"))?;
         let copied_sz = fs::metadata(&tmp_dst).map(|m| m.len() as i64).unwrap_or(-1);
         if copied_sz != sz {
@@ -1125,7 +1132,11 @@ impl StorageManager {
         let vid = rec["volume_id"].as_str().unwrap_or("auto");
         let owner = rec["owner_id"].as_i64();
         let vis = rec["visibility"].as_str().unwrap_or("shared");
-        self.finalize_staged_file(parent, name, &tmp, vid, owner, vis, None, false)
+        let res = self.finalize_staged_file(parent, name, &tmp, vid, owner, vis, None, false);
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
     }
 
     pub fn delete_version(&self, file_id: &str, version_id: &str) -> Result<bool, String> {
@@ -1192,11 +1203,28 @@ impl StorageManager {
         };
         self.ensure_dir(&target_parent, "auto")?;
         let new_vpath = normalize_virtual_path(&format!("{}/{}", target_parent.trim_end_matches('/'), target_name))?;
+        let old_vpath = rec["virtual_path"].as_str().unwrap_or("");
+        if new_vpath == old_vpath {
+            return Ok(rec);
+        }
+        let exists_row: Option<String> = self
+            .db
+            .read()
+            .query_row("SELECT id FROM files WHERE virtual_path = ?", params![new_vpath], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        if exists_row.is_some() {
+            return Err("A file or folder already exists at the destination path".into());
+        }
         let new_rel = new_vpath.trim_start_matches('/');
+        let old_rel = rec["rel_path"].as_str().unwrap_or("");
 
         let vid = rec["volume_id"].as_str().unwrap_or("");
-        let old_phys = self.resolve_physical_path(vid, rec["rel_path"].as_str().unwrap_or(""))?;
+        let old_phys = self.resolve_physical_path(vid, old_rel)?;
         let new_phys = self.resolve_physical_path(vid, new_rel)?;
+        if new_phys.exists() {
+            return Err("Destination file already exists on storage".into());
+        }
         if let Some(p) = new_phys.parent() {
             let _ = fs::create_dir_all(p);
         }
@@ -1204,12 +1232,30 @@ impl StorageManager {
             fs::copy(&old_phys, &new_phys).map_err(|e| format!("move failed: {e}"))?;
             let _ = fs::remove_file(&old_phys);
         }
+        // Keep replica path aligned if present
+        if let Some(rep_vid) = rec["replicated_to"].as_str().filter(|s| !s.is_empty()) {
+            if let (Ok(old_rep), Ok(new_rep)) = (
+                self.resolve_physical_path(rep_vid, &format!("_replicas/{old_rel}")),
+                self.resolve_physical_path(rep_vid, &format!("_replicas/{new_rel}")),
+            ) {
+                if old_rep.is_file() {
+                    if let Some(p) = new_rep.parent() { let _ = fs::create_dir_all(p); }
+                    if fs::rename(&old_rep, &new_rep).is_err() {
+                        let _ = fs::copy(&old_rep, &new_rep).and_then(|_| fs::remove_file(&old_rep));
+                    }
+                }
+            }
+        }
         let mime = guess_mime(&target_name);
         let conn = self.db.lock();
-        let _ = conn.execute(
+        if let Err(e) = conn.execute(
             "UPDATE files SET virtual_path=?, parent_path=?, name=?, rel_path=?, mime_type=?, updated_at=? WHERE id=?",
             params![new_vpath, target_parent, target_name, new_rel, mime, now_ts(), file_id],
-        );
+        ) {
+            drop(conn);
+            let _ = fs::rename(&new_phys, &old_phys);
+            return Err(format!("Failed updating file record: {e}"));
+        }
         let _ = conn.execute("DELETE FROM search_fts WHERE entity_type='file' AND entity_id=?", params![file_id]);
         let _ = conn.execute("INSERT INTO search_fts (entity_type, entity_id, title, subtitle) VALUES ('file', ?, ?, ?)", params![file_id, target_name, new_vpath]);
         conn.query_row(
@@ -1309,6 +1355,32 @@ impl StorageManager {
             let thumb = self.cfg.paths.thumbs.join(format!("{file_id}.jpg"));
             if thumb.is_file() {
                 let _ = fs::remove_file(thumb);
+            }
+            // Clean up derived media artifacts (posters, backdrops, subtitles, HLS, FTS)
+            let media_ids: Vec<String> = self
+                .db
+                .read()
+                .prepare("SELECT id FROM media_items WHERE file_id = ?")
+                .and_then(|mut s| Ok(s.query_map(params![file_id], |r| r.get::<_, String>(0))?.filter_map(Result::ok).collect()))
+                .unwrap_or_default();
+            for mid in media_ids {
+                for suffix in ["", "_backdrop"] {
+                    let p = self.cfg.paths.posters.join(format!("{mid}{suffix}.jpg"));
+                    if p.is_file() { let _ = fs::remove_file(p); }
+                }
+                let hls_dir = self.cfg.paths.hls.join(&mid);
+                if hls_dir.is_dir() { let _ = fs::remove_dir_all(&hls_dir); }
+                let sub_ids: Vec<String> = self
+                    .db
+                    .read()
+                    .prepare("SELECT id FROM media_subtitles WHERE media_id = ?")
+                    .and_then(|mut s| Ok(s.query_map(params![mid], |r| r.get::<_, String>(0))?.filter_map(Result::ok).collect()))
+                    .unwrap_or_default();
+                for sid in sub_ids {
+                    let vp = self.cfg.paths.subs.join(format!("{sid}.vtt"));
+                    if vp.is_file() { let _ = fs::remove_file(vp); }
+                }
+                let _ = self.db.lock().execute("DELETE FROM search_fts WHERE entity_type='media' AND entity_id=?", params![mid]);
             }
         }
         let conn = self.db.lock();
@@ -1452,7 +1524,8 @@ impl StorageManager {
                 if let Some((eid, old_sz)) = existing {
                     if old_sz != sz {
                         let sha = compute_sha256(fpath).ok();
-                        let _ = self.db.lock().execute("UPDATE files SET size_bytes=?, sha256=?, updated_at=? WHERE id=?", params![sz, sha, mtime, eid]);
+                        let b3 = if sz <= 512 * 1024 * 1024 { compute_blake3(fpath).ok() } else { None };
+                        let _ = self.db.lock().execute("UPDATE files SET size_bytes=?, sha256=?, blake3=?, updated_at=? WHERE id=?", params![sz, sha, b3, mtime, eid]);
                         updated += 1;
                     }
                     continue;

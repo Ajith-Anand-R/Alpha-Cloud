@@ -122,16 +122,17 @@
 
   async function idbPut(store, val, key) {
     const db = await openIdb();
-    if (!db) return;
+    if (!db) return false;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(store, 'readwrite');
         const st = tx.objectStore(store);
         if (key !== undefined) st.put(val, key);
         else st.put(val);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (_) { resolve(); }
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch (_) { resolve(false); }
     });
   }
 
@@ -394,7 +395,7 @@
       u.bgTokenSaved = u.bgToken;
       saveItemMeta(u);
       bg.addEventListener('progress', () => {
-        const baseBytes = u.receivedSet.size * u.chunkSize;
+        const baseBytes = receivedBytesExact(u);
         u.uploadedBytes = Math.min(u.totalSize, baseBytes + (bg.uploaded || 0));
         u.pct = u.totalSize ? Math.min(99, Math.round((u.uploadedBytes / u.totalSize) * 100)) : 0;
         scheduleRender();
@@ -404,6 +405,16 @@
     } catch (_) {
       return false;
     }
+  }
+
+  function receivedBytesExact(u) {
+    let bytes = 0;
+    if (!u.receivedSet || !u.receivedSet.size) return 0;
+    for (const idx of u.receivedSet) {
+      const start = idx * u.chunkSize;
+      bytes += Math.max(0, Math.min(u.totalSize, start + u.chunkSize) - start);
+    }
+    return Math.min(u.totalSize, bytes);
   }
 
   async function runUpload(u) {
@@ -544,7 +555,7 @@
                   u.inFlightBytes.set(idx, chunkSent);
                   let sumInFlight = 0;
                   for (const v of u.inFlightBytes.values()) sumInFlight += v;
-                  const baseDone = Math.min(u.totalSize, u.receivedSet.size * u.chunkSize);
+                  const baseDone = receivedBytesExact(u);
                   u.uploadedBytes = Math.min(u.totalSize, baseDone + sumInFlight);
                   u.pct = u.totalSize ? Math.min(99, Math.round((u.uploadedBytes / u.totalSize) * 100)) : 50;
                   scheduleRender();
@@ -579,7 +590,7 @@
         clearInterval(speedTimer);
       }
 
-      if (u.status === 'paused' || u.status === 'cancelled') {
+      if (u.status === 'paused' || u.status === 'cancelled' || u.status === 'waiting_online') {
         u.speedBps = 0;
         saveItemMeta(u, true);
         scheduleRender(true);
@@ -631,6 +642,7 @@
       u.running = false;
       u.abortControllers = new Set();
       updateWakeLock();
+      pumpQueue();
     }
   }
 
@@ -683,8 +695,7 @@
       };
       // Cache blob in IndexedDB only when within browser storage quota and non-sensitive
       if (u.targetKind !== 'whatsapp' && (await canCacheBlob(file.size))) {
-        await idbPut(IDB_BLOBS, file, localId);
-        u.blobCached = true;
+        u.blobCached = await idbPut(IDB_BLOBS, file, localId);
       }
       saveItemMeta(u);
       items.push(u);
@@ -711,7 +722,7 @@
     if (!u) return;
     u.status = 'queued';
     scheduleRender();
-    runUpload(u);
+    pumpQueue();
   }
 
   function retry(localId) {
@@ -724,6 +735,11 @@
     const u = items[idx];
     u.status = 'cancelled';
     if (u.abortControllers) u.abortControllers.forEach((ac) => ac.abort());
+    if (u.bgId && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.ready.then((reg) => reg.backgroundFetch && reg.backgroundFetch.get(u.bgId))
+        .then((bg) => bg && bg.abort && bg.abort())
+        .catch(() => {});
+    }
     if (u.uploadId) {
       apiFn(`/api/v2/uploads/${encodeURIComponent(u.uploadId)}`, { method: 'DELETE' }).catch(() => {});
     }
@@ -807,7 +823,7 @@
     if (!file) return;
     if (repickedFile) {
       const fp = await computeFingerprint(repickedFile);
-      if (rec.fingerprint && fp !== rec.fingerprint && repickedFile.size !== rec.totalSize) {
+      if ((rec.fingerprint && fp !== rec.fingerprint) || repickedFile.size !== rec.totalSize) {
         toastFn('Selected file does not match the interrupted upload', 'warn');
         return;
       }
@@ -838,7 +854,7 @@
     };
     items.push(u);
     scheduleRender();
-    runUpload(u);
+    pumpQueue();
   }
 
   async function discardInterrupted(uploadId) {
@@ -861,6 +877,9 @@
         u.pct = 100;
         u.uploadedBytes = u.totalSize;
         removeItemPersistence(u);
+        if (typeof u.onComplete === 'function') {
+          try { u.onComplete({ file: { name: data.filename || u.filename } }); } catch (_) {}
+        }
         scheduleRender();
         checkAllDone();
       }
@@ -889,11 +908,13 @@
       for (const u of items) {
         if (u.status === 'waiting_online') {
           u.status = 'queued';
-          runUpload(u);
           resumed = true;
         }
       }
-      if (resumed) toastFn('Back online — resuming uploads', 'sync');
+      if (resumed) {
+        toastFn('Back online — resuming uploads', 'sync');
+        pumpQueue();
+      }
     });
 
     window.addEventListener('offline', () => {

@@ -21,8 +21,8 @@ pub fn sign_cast_token(secret: &str, file_id: &str, ttl_secs: i64) -> String {
 }
 
 pub fn verify_cast_token(secret: &str, token: &str) -> Option<String> {
-    let mut parts = token.splitn(3, '.');
-    let (Some(fid), Some(exp_s), Some(sig)) = (parts.next(), parts.next(), parts.next()) else {
+    let mut parts = token.rsplitn(3, '.');
+    let (Some(sig), Some(exp_s), Some(fid)) = (parts.next(), parts.next(), parts.next()) else {
         return None;
     };
     let exp: i64 = exp_s.parse().ok()?;

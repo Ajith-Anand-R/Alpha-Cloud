@@ -107,6 +107,7 @@
     };
     bind('clientBackupForm', async () => {
       const file = document.getElementById('clientBackupFile').files[0];
+      if (!file) throw new Error('Choose a file to encrypt first.');
       const pass = document.getElementById('clientBackupPass').value;
       const blob = await encrypt(file, pass);
       const filename = crypto.randomUUID() + '.acenc';
@@ -125,6 +126,7 @@
     });
     bind('clientRestoreForm', async () => {
       const file = document.getElementById('clientRestoreFile').files[0];
+      if (!file) throw new Error('Choose an encrypted backup file first.');
       const pass = document.getElementById('clientRestorePass').value;
       const result = await decrypt(file, pass);
       save(result.blob, result.name || 'restored-file');

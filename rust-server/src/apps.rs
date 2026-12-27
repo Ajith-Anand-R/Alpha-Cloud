@@ -288,12 +288,19 @@ impl AppManager {
     pub fn delete_app(&self, app_id: &str) -> Result<(), String> {
         let _ = self.stop_app(app_id);
         let _ = self.db.lock().execute("DELETE FROM apps WHERE id=?", params![app_id]);
+        for suffix in ["log", "log.1"] {
+            if let Ok(p) = safe_join_root(&self.logs_dir, &format!("{app_id}.{suffix}")) {
+                let _ = fs::remove_file(p);
+            }
+        }
         Ok(())
     }
 
     pub async fn check_health(&self, app_id: &str) -> Result<Value, String> {
         let app = self.get_app(app_id)?;
-        let url = format!("http://127.0.0.1:{}{}", app["port"].as_i64().unwrap_or(0), app["health_path"].as_str().unwrap_or("/"));
+        let raw_hp = app["health_path"].as_str().unwrap_or("/");
+        let hp = if raw_hp.starts_with('/') && !raw_hp.starts_with("//") { raw_hp } else { "/" };
+        let url = format!("http://127.0.0.1:{}{}", app["port"].as_i64().unwrap_or(0), hp);
         match self.http.get(&url).send().await {
             Ok(r) => Ok(json!({ "id": app_id, "healthy": r.status().as_u16() < 500, "http_status": r.status().as_u16() })),
             Err(e) => Ok(json!({ "id": app_id, "healthy": false, "error": e.to_string() })),

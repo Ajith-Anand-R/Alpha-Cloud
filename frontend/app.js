@@ -563,7 +563,11 @@ async function confirmModal({ title, message, confirmText = 'Confirm', danger = 
 
 function infoModal({ title, html }) {
   rememberFocus();
-  genericModalResolve = null;
+  if (genericModalResolve) {
+    const resolve = genericModalResolve;
+    genericModalResolve = null;
+    resolve(null);
+  }
   document.getElementById('genericModalTitle').textContent = title;
   document.getElementById('genericModalBody').innerHTML = `${html}<div class="row" style="justify-content:flex-end;margin-top:8px;"><button type="button" class="primary" onclick="closeGenericModal(null)">Done</button></div>`;
   document.getElementById('genericModal').classList.remove('hidden');
@@ -634,11 +638,9 @@ function applyTheme(mode) {
   const lbl = THEME_META[resolved].label;
 
   const btnLbl = document.getElementById('themeBtnLabel');
-  const authLbl = document.getElementById('authThemeLabel');
   const icon = document.getElementById('themeIcon');
   const sel = document.getElementById('prefThemeSel');
   if (btnLbl) btnLbl.textContent = lbl;
-  if (authLbl) authLbl.textContent = lbl;
   if (sel) sel.value = resolved;
   if (icon) {
     icon.innerHTML = resolved === 'light'
@@ -962,6 +964,7 @@ function handleSyncEvent(evt, isCatchup) {
     if (currentTab === 'apps') debounceRefresh('apps', loadApps, 200);
   } else if (scope === 'media') {
     if (currentTab === 'media' && !fromSelf) debounceRefresh('media', loadMediaHome, 350);
+    if (currentTab === 'music' && !fromSelf) debounceRefresh('music', () => loadMediaHome().then(() => renderMusicPage()), 350);
   } else if (scope === 'vault') {
     if (currentTab === 'whatsapp') debounceRefresh('vault', loadWhatsappVault, 250);
     debounceRefresh('overview', loadOverview, 400);
@@ -1138,10 +1141,11 @@ async function boot() {
     return;
   }
 
-  // Transient network/offline error: keep cached shell if user was logged in
-  if (hint && !navigator.onLine) {
+  // Transient network/server error: keep cached shell if user already has a session hint
+  if (hint) {
     updateOfflineBanner();
-    setSyncStatus('offline', 'Offline');
+    if (!navigator.onLine) setSyncStatus('offline', 'Offline');
+    else setSyncStatus('syncing', 'Reconnecting');
     return;
   }
 
@@ -1279,6 +1283,16 @@ async function logout(silent = false) {
   if (localTabChannel) localTabChannel.postMessage({ type: 'logout' });
   csrfToken = '';
   currentUser = null;
+  devicesList = [];
+  recentEvents = [];
+  currentDriveItems = [];
+  currentPhotoItems = [];
+  lastOverviewData = null;
+  musicQueue = [];
+  musicIdx = -1;
+  try { localStorage.removeItem(STORAGE_KEYS.overviewCache); } catch (_) {}
+  try { musicClose(); } catch (_) {}
+  if (window.V6UI && typeof window.V6UI.clearSelection === 'function') window.V6UI.clearSelection();
   overlayStack.length = 0;
   pendingCloseBack = false;
   historyReady = false;
@@ -1331,6 +1345,9 @@ function switchTab(tab, opts = {}) {
   if (prevTab === 'cctv' && tab !== 'cctv') {
     stopLiveCctv(false);
     clearInterval(cctvTimer);
+  }
+  if (prevTab === 'files' && tab !== 'files' && window.V6UI && typeof window.V6UI.clearSelection === 'function') {
+    window.V6UI.clearSelection();
   }
   currentTab = tab;
   hideFileContextMenu();
@@ -1933,6 +1950,7 @@ async function refreshCurrentDriveView(opts = {}) {
 async function browsePath(path, opts = {}) {
   const nextPath = path || '/';
   const changed = currentDriveMode !== 'browse' || currentPath !== nextPath;
+  if (changed && window.V6UI && typeof window.V6UI.clearSelection === 'function') window.V6UI.clearSelection();
   currentDriveMode = 'browse';
   currentPath = nextPath;
   if (!opts.fromHistory && changed && currentTab === 'files') pushNavHistory(false);
@@ -1951,6 +1969,7 @@ async function browsePath(path, opts = {}) {
 
 async function loadRecentFiles(opts = {}) {
   const changed = currentDriveMode !== 'recent';
+  if (changed && window.V6UI && typeof window.V6UI.clearSelection === 'function') window.V6UI.clearSelection();
   currentDriveMode = 'recent';
   if (!opts.fromHistory && changed && currentTab === 'files') pushNavHistory(false);
   setDriveChip('chipDriveRecent');
@@ -1964,6 +1983,7 @@ async function loadRecentFiles(opts = {}) {
 
 async function loadFavFiles(opts = {}) {
   const changed = currentDriveMode !== 'favorites';
+  if (changed && window.V6UI && typeof window.V6UI.clearSelection === 'function') window.V6UI.clearSelection();
   currentDriveMode = 'favorites';
   if (!opts.fromHistory && changed && currentTab === 'files') pushNavHistory(false);
   setDriveChip('chipDriveFav');
@@ -1977,6 +1997,7 @@ async function loadFavFiles(opts = {}) {
 
 async function loadTrashFiles(opts = {}) {
   const changed = currentDriveMode !== 'trash';
+  if (changed && window.V6UI && typeof window.V6UI.clearSelection === 'function') window.V6UI.clearSelection();
   currentDriveMode = 'trash';
   if (!opts.fromHistory && changed && currentTab === 'files') pushNavHistory(false);
   setDriveChip('chipDriveTrash');
@@ -2153,7 +2174,7 @@ function renderFiles(items, inTrash) {
     const isThumbImg = !f.is_dir && cat === 'image';
     const sel = !!(window.V6UI && window.V6UI.selectedIds.has(f.id));
     const previewHtml = isThumbImg
-      ? `<img loading="lazy" src="/api/photos/${encodeURIComponent(f.id)}/thumb" alt="${esc(f.name)}" onerror="this.src='/api/files/${encodeURIComponent(f.id)}/content';" />`
+      ? `<img loading="lazy" src="/api/photos/${encodeURIComponent(f.id)}/thumb" alt="${esc(f.name)}" onerror="this.onerror=null;this.src='/api/files/${encodeURIComponent(f.id)}/content';" />`
       : `<div style="width:46px;height:46px;border-radius:12px;background:${col.bg};color:${col.fg};display:grid;place-items:center;">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-lg')}</div>`;
     const openAction = f.is_dir
       ? `browsePath('${escJs(f.virtual_path)}')`
@@ -2258,6 +2279,7 @@ function initUploadEngineOnce() {
       if (currentTab === 'files') refreshCurrentDriveView({ fromHistory: true });
       if (currentTab === 'photos') { loadAlbums(); loadPhotos(); }
       if (currentTab === 'media') loadMediaHome();
+      if (currentTab === 'music') loadMediaHome().then(() => renderMusicPage());
       loadOverview();
     },
   });
@@ -2371,7 +2393,9 @@ function renderUploadDockSnapshot(snap) {
       </div>
     </div>`).join('');
 
-  const itemsHtml = list.slice(-8).reverse().map((u) => {
+  const statusRank = { uploading: 0, finalizing: 0, error: 1, waiting_online: 1, paused: 2, background: 2, queued: 3, done: 4 };
+  const sortedDock = list.slice().sort((a, b) => (statusRank[a.status] ?? 3) - (statusRank[b.status] ?? 3));
+  const itemsHtml = sortedDock.slice(0, 8).map((u) => {
     const labelMap = {
       queued: 'Queued',
       uploading: `${u.pct}%`,
@@ -2751,8 +2775,19 @@ async function renderLightboxItem() {
   } else if (mime.startsWith('text/') || mime.includes('json') || mime.includes('xml')) {
     box.innerHTML = `<pre>Loading preview…</pre>`;
     openModal('previewModal');
-    const txt = await fetch(url).then((r) => r.text()).catch(() => 'Unable to load preview');
-    box.innerHTML = `<pre>${esc(txt.slice(0, 80000))}</pre>`;
+    const targetId = item.id;
+    try {
+      const res = await fetch(url, { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const txt = await res.text();
+      if (document.getElementById('previewModal').classList.contains('hidden')) return;
+      if (lightboxSource[lightboxIndex] && lightboxSource[lightboxIndex].id !== targetId) return;
+      box.innerHTML = `<pre>${esc(txt.slice(0, 80000))}</pre>`;
+    } catch (e) {
+      if (!document.getElementById('previewModal').classList.contains('hidden')) {
+        box.innerHTML = `<pre>Unable to load preview (${esc(e.message || 'error')})</pre>`;
+      }
+    }
     return;
   } else {
     box.innerHTML = `<div class="empty-state">
@@ -2992,6 +3027,7 @@ async function backupPhotos(files) {
     }
     if (window.AlphaUpload) {
       initUploadEngineOnce();
+      const targetAlbum = currentSelectedAlbum;
       let done = 0;
       for (const item of pending) {
         const dt = new Date(item.file.lastModified || Date.now());
@@ -3003,8 +3039,8 @@ async function backupPhotos(files) {
           targetKind: 'drive',
           onComplete: async (res) => {
             const fid = res && res.file && res.file.id;
-            if (currentSelectedAlbum && fid) {
-              await api(`/api/photos/albums/${encodeURIComponent(currentSelectedAlbum)}/items`, {
+            if (targetAlbum && fid) {
+              await api(`/api/photos/albums/${encodeURIComponent(targetAlbum)}/items`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ file_id: fid }),
@@ -3732,6 +3768,7 @@ async function loadCamEvents() {
     lastCamEventsCache = d.events || [];
     renderCamEvents();
   } catch (e) {
+    if (typeof source !== 'undefined' && source !== currentCamId) return;
     box.innerHTML = `<div class="empty-state" style="padding:24px;grid-column:1/-1;"><span>${esc(e.message)}</span></div>`;
   }
 }
@@ -3739,8 +3776,8 @@ async function loadCamEvents() {
 async function loadRemoteCamRecordings() {
   const box = document.getElementById('camRemoteRecsBox');
   if (!box || !currentCamId) { if (box) box.innerHTML = ''; return; }
+  const source = currentCamId;
   try {
-    const source = currentCamId;
     const d = await api(`/api/cctv/${encodeURIComponent(source)}/remote-recordings`);
     if (source !== currentCamId) return;
     const recs = d.recordings || [];
@@ -3759,6 +3796,7 @@ async function loadRemoteCamRecordings() {
         </div>`;
     }).join('') || '<div class="empty-state" style="padding:24px;"><span>No recordings on phone.</span></div>';
   } catch (e) {
+    if (source !== currentCamId) return;
     box.innerHTML = `<div class="empty-state" style="padding:24px;"><span>${esc(e.message)}</span></div>`;
   }
 }
@@ -4338,9 +4376,10 @@ document.addEventListener('keydown', (e) => {
     hideFileContextMenu();
     if (!document.getElementById('cmdBackdrop').classList.contains('hidden')) closeCmdPalette();
     else if (!document.getElementById('syncDrawerBackdrop').classList.contains('hidden')) closeSyncDrawer();
+    else if (!document.getElementById('genericModal').classList.contains('hidden')) closeGenericModal(null);
     else if (!document.getElementById('previewModal').classList.contains('hidden')) closePreview();
     else if (!document.getElementById('registerAppModal').classList.contains('hidden')) closeModal('registerAppModal');
-    else if (!document.getElementById('genericModal').classList.contains('hidden')) closeGenericModal(null);
+    else if (!document.getElementById('videoPlayerModal').classList.contains('hidden')) closeVideoPlayer();
     else if (document.getElementById('sidebar').classList.contains('open')) closeSidebar();
     return;
   }
@@ -4363,18 +4402,18 @@ document.addEventListener('keydown', (e) => {
     }
     if (k === 'g') { gChordUntil = Date.now() + 900; return; }
   }
-  if (!document.getElementById('previewModal').classList.contains('hidden')) {
+  const modalClosed = document.getElementById('genericModal').classList.contains('hidden');
+  if (!typing && modalClosed && !document.getElementById('previewModal').classList.contains('hidden')) {
     if (e.key === 'ArrowRight') stepLightbox(1);
     else if (e.key === 'ArrowLeft') stepLightbox(-1);
   }
-  if (!document.getElementById('videoPlayerModal').classList.contains('hidden')) {
+  if (!typing && modalClosed && !document.getElementById('videoPlayerModal').classList.contains('hidden')) {
     const v = document.getElementById('vpVideo');
-    if (e.key === 'Escape') closeVideoPlayer();
-    else if (e.key === ' ' && !typing) { e.preventDefault(); v.paused ? v.play() : v.pause(); }
+    if (e.key === ' ') { e.preventDefault(); v.paused ? v.play() : v.pause(); }
     else if (e.key === 'ArrowRight') vpSeekRel(10);
     else if (e.key === 'ArrowLeft') vpSeekRel(-10);
-    else if (e.key === 'ArrowUp' && !typing) { e.preventDefault(); v.volume = Math.min(1, v.volume + 0.1); }
-    else if (e.key === 'ArrowDown' && !typing) { e.preventDefault(); v.volume = Math.max(0, v.volume - 0.1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); v.volume = Math.min(1, v.volume + 0.1); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); v.volume = Math.max(0, v.volume - 0.1); }
     else if (e.key.toLowerCase() === 'm') v.muted = !v.muted;
     else if (e.key.toLowerCase() === 'f') vpFullscreen();
     else if (e.key.toLowerCase() === 'p') vpTogglePip();
@@ -4454,7 +4493,7 @@ async function openPermissionsSheet(fileId, name) {
             <strong style="font-size:13px;">Visibility</strong>
             <div class="muted" style="font-size:12px;">Shared lets all Alpha Cloud users access this file</div>
           </div>
-          <select id="permVisSel" onchange="updateFileVis('${esc(fileId)}',this.value,'${esc(name)}')">
+          <select id="permVisSel" onchange="updateFileVis('${escJs(fileId)}',this.value,'${escJs(name)}')">
             <option value="shared" ${d.visibility === 'shared' ? 'selected' : ''}>Shared</option>
             <option value="private" ${d.visibility === 'private' ? 'selected' : ''}>Private</option>
           </select>
@@ -4875,7 +4914,7 @@ function vpLoadStreamSource(d, useHls) {
   const streamUrl = useHls
     ? `/api/media/${encodeURIComponent(d.id)}/hls/master.m3u8`
     : `/api/media/${encodeURIComponent(d.id)}/stream`;
-  if (useHls && !v.canPlayType('application/vnd.apple.mpegurl') && window.Hls && window.Hls.isSupported()) {
+  if (useHls && window.Hls && window.Hls.isSupported()) {
     vpHlsInstance = new window.Hls({ lowLatencyMode: false, maxBufferLength: 30 });
     vpHlsInstance.loadSource(streamUrl);
     vpHlsInstance.attachMedia(v);
@@ -5153,6 +5192,7 @@ function closeVideoPlayer() {
   const v = document.getElementById('vpVideo');
   v.onerror = null;
   v.ontimeupdate = null;
+  v.onpause = null;
   v.pause();
   v.removeAttribute('src');
   v.load();
@@ -5329,10 +5369,14 @@ function renderMusicPage() {
   }).join('');
 }
 
+function musicActiveList() {
+  return musicQueue.length ? musicQueue : musicTracks;
+}
+
 function musicPlayAll() {
   if (!musicTracks.length) return toast('No music tracks available', 'warn');
   musicQueue = musicTracks.slice();
-  playMusicTrack(musicShuffle ? Math.floor(Math.random() * musicTracks.length) : 0);
+  playMusicTrack(musicShuffle ? Math.floor(Math.random() * musicQueue.length) : 0, true);
 }
 
 function musicAddToQueue(idx) {
@@ -5343,10 +5387,11 @@ function musicAddToQueue(idx) {
 }
 
 function openMusicQueueModal() {
-  const list = musicQueue.length ? musicQueue : musicTracks;
+  const list = musicActiveList();
+  const useQueue = musicQueue.length > 0;
   const html = list.length
     ? `<div class="list-clean">${list.map((t, i) => `
-        <div class="list-item list-item-clickable ${i === musicIdx ? 'track-row playing' : ''}" onclick="closeGenericModal(); playMusicTrack(${i})">
+        <div class="list-item list-item-clickable ${i === musicIdx ? 'track-row playing' : ''}" onclick="closeGenericModal(); playMusicTrack(${i}, ${useQueue})">
           <span class="track-num">${i + 1}</span>
           <div class="grow">
             <div class="item-title truncate">${esc(t.title)}</div>
@@ -5374,10 +5419,13 @@ function updateMusicUiState(playing, track) {
   if (currentTab === 'music') renderMusicPage();
 }
 
-function playMusicTrack(idx) {
-  if (!musicTracks[idx]) return;
+function playMusicTrack(idx, fromQueue = false) {
+  const list = fromQueue ? musicActiveList() : musicTracks;
+  if (!list[idx]) return;
+  if (!fromQueue) musicQueue = musicTracks.slice();
+  const active = musicActiveList();
   musicIdx = idx;
-  const t = musicTracks[idx];
+  const t = active[idx] || list[idx];
   const a = document.getElementById('musicAudio');
   a.src = `/api/media/${encodeURIComponent(t.id)}/stream`;
   a.play().catch(() => {});
@@ -5393,29 +5441,34 @@ function playMusicTrack(idx) {
   a.onended = () => musicNext();
   if ('mediaSession' in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist || '', album: t.album || 'Alpha Cloud' });
+    navigator.mediaSession.setActionHandler('play', () => musicTogglePlay());
+    navigator.mediaSession.setActionHandler('pause', () => musicTogglePlay());
     navigator.mediaSession.setActionHandler('previoustrack', musicPrev);
     navigator.mediaSession.setActionHandler('nexttrack', musicNext);
   }
 }
 function musicTogglePlay() {
   const a = document.getElementById('musicAudio');
-  if (a.paused) { a.play().catch(() => {}); updateMusicUiState(true, musicTracks[musicIdx]); }
-  else { a.pause(); updateMusicUiState(false, musicTracks[musicIdx]); }
+  const cur = musicActiveList()[musicIdx];
+  if (a.paused) { a.play().catch(() => {}); updateMusicUiState(true, cur); }
+  else { a.pause(); updateMusicUiState(false, cur); }
 }
 function musicPrev() {
-  if (!musicTracks.length) return;
-  if (musicRepeat) return playMusicTrack(musicIdx);
-  playMusicTrack((musicIdx - 1 + musicTracks.length) % musicTracks.length);
+  const list = musicActiveList();
+  if (!list.length) return;
+  if (musicRepeat) return playMusicTrack(musicIdx, true);
+  playMusicTrack((musicIdx - 1 + list.length) % list.length, true);
 }
 function musicNext() {
-  if (!musicTracks.length) return;
-  if (musicRepeat) return playMusicTrack(musicIdx);
-  if (musicShuffle && musicTracks.length > 1) {
-    let next = Math.floor(Math.random() * musicTracks.length);
-    if (next === musicIdx) next = (musicIdx + 1) % musicTracks.length;
-    return playMusicTrack(next);
+  const list = musicActiveList();
+  if (!list.length) return;
+  if (musicRepeat) return playMusicTrack(musicIdx, true);
+  if (musicShuffle && list.length > 1) {
+    let next = Math.floor(Math.random() * list.length);
+    if (next === musicIdx) next = (musicIdx + 1) % list.length;
+    return playMusicTrack(next, true);
   }
-  playMusicTrack((musicIdx + 1) % musicTracks.length);
+  playMusicTrack((musicIdx + 1) % list.length, true);
 }
 function musicSeek(pct) { const a = document.getElementById('musicAudio'); if (a.duration) a.currentTime = (Number(pct) / 100) * a.duration; }
 function musicClose() {
@@ -5431,8 +5484,8 @@ window.AlphaMusic = {
     if (!Array.isArray(list) || !list.length) return;
     musicShuffle = !!shuffle;
     musicRepeat = !!repeat;
-    musicTracks = list.slice();
-    playMusicTrack(musicShuffle ? Math.floor(Math.random() * musicTracks.length) : 0);
+    musicQueue = list.slice();
+    playMusicTrack(musicShuffle ? Math.floor(Math.random() * musicQueue.length) : 0, true);
   },
   setShuffle(v) { musicShuffle = !!v; },
   setRepeat(v) { musicRepeat = !!v; },

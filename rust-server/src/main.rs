@@ -506,7 +506,22 @@ async fn login(
             )
                 .into_response();
         }
-        let _ = st.db.lock().execute("UPDATE users SET last_totp_step=? WHERE id=?", params![matched_step, uid]);
+        let updated = st
+            .db
+            .lock()
+            .execute(
+                "UPDATE users SET last_totp_step=? WHERE id=? AND (last_totp_step IS NULL OR last_totp_step < ?)",
+                params![matched_step, uid, matched_step],
+            )
+            .unwrap_or(0);
+        if updated == 0 {
+            st.db.audit(&uname, "login_2fa_replay", "failed", None, Some(&ip), None);
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "detail": "Code already used — wait for next 30s code", "totp_required": true })),
+            )
+                .into_response();
+        }
         st.totp_limiter.reset(&format!("totp:{uid}:{ip}"));
     }
 
@@ -597,11 +612,11 @@ async fn me(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<Hash
 // REAL-TIME CROSS-DEVICE SYNC (SSE + CATCH-UP + PREFS + DEVICES)
 // ============================================================================
 
-async fn sync_state(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn sync_state(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     if let Some(did) = dev_id(&headers, Some(&q)) {
         let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
-        st.sync.upsert_device(&did, u.id, Some(&u.token_hash), ua, &client_ip(&headers, None), None, None, None);
+        st.sync.upsert_device(&did, u.id, Some(&u.token_hash), ua, &client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies), None, None, None);
     }
     let prefs = st.sync.get_preferences(u.id);
     let is_admin = u.role == "admin";
@@ -733,7 +748,7 @@ impl Drop for StreamGuard {
     }
 }
 
-async fn sync_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn sync_stream(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     let did = dev_id(&headers, Some(&q)).unwrap_or_else(|| format!("sess-{}", &u.token_hash[..12]));
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -742,7 +757,7 @@ async fn sync_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Q
         u.id,
         Some(&u.token_hash),
         ua,
-        &client_ip(&headers, None),
+        &client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies),
         None,
         q.get("tab").map(|s| s.as_str()),
         None,
@@ -1063,7 +1078,16 @@ async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut mp: Mul
     let mut filename: Option<String> = None;
     let mut tmp_path: Option<PathBuf> = None;
 
-    while let Ok(Some(mut field)) = mp.next_field().await {
+    loop {
+        let field = match mp.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                if let Some(ref p) = tmp_path { let _ = fs::remove_file(p); }
+                return api_err(StatusCode::BAD_REQUEST, format!("Multipart error: {e}"));
+            }
+        };
+        let mut field = field;
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "dir_path" => { if let Ok(t) = field.text().await { dir_path = t; } }
@@ -1071,14 +1095,24 @@ async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut mp: Mul
             "visibility" => { if let Ok(t) = field.text().await { if t == "private" || t == "shared" { visibility = t; } } }
             "expected_sha256" => { if let Ok(t) = field.text().await { if !t.is_empty() { expected_sha = Some(t); } } }
             "file" => {
+                if let Some(ref old_p) = tmp_path { let _ = fs::remove_file(old_p); }
                 filename = Some(field.file_name().unwrap_or("upload.bin").to_string());
                 let Ok((p, mut w)) = UploadManager::buffered_create_tmp(&st.storage.uploads_tmp, "up") else {
                     return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Failed creating temp file");
                 };
-                while let Ok(Some(chunk)) = field.chunk().await {
-                    if w.write_all(&chunk).is_err() {
-                        let _ = fs::remove_file(&p);
-                        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Disk write error");
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if w.write_all(&chunk).is_err() {
+                                let _ = fs::remove_file(&p);
+                                return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Disk write error");
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = fs::remove_file(&p);
+                            return api_err(StatusCode::BAD_REQUEST, format!("Upload stream interrupted: {e}"));
+                        }
                     }
                 }
                 if w.flush().is_err() {
@@ -1120,18 +1154,22 @@ async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut mp: Mul
     let vid_c = volume_id.clone();
     let vis_c = visibility.clone();
     let uid_c = u.id;
+    let tp_cleanup = tp.clone();
     let res = tokio::task::spawn_blocking(move || {
         stor.finalize_staged_file(&dp_c, &fn_c, &tp, &vid_c, Some(uid_c), &vis_c, expected_sha.as_deref(), true)
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
+    if res.is_err() {
+        let _ = fs::remove_file(&tp_cleanup);
+    }
     match res {
         Ok(rec) => {
             let fid = rec["id"].as_str().unwrap_or("").to_string();
             let vpath = rec["virtual_path"].as_str().unwrap_or("").to_string();
             let rname = rec["name"].as_str().unwrap_or("").to_string();
             let media = is_media_name(&rname);
-            let _ = st.post_tx.try_send(PostProcessJob {
+            if let Err(err) = st.post_tx.try_send(PostProcessJob {
                 file_id: fid,
                 virtual_path: vpath.clone(),
                 filename: rname.clone(),
@@ -1141,7 +1179,9 @@ async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut mp: Mul
                     || vpath.to_ascii_lowercase().starts_with("/music/"),
                 move_to_volume_id: None,
                 actor_username: u.username.clone(),
-            });
+            }) {
+                tracing::warn!(%err, path = %vpath, "Post-process queue full; job skipped");
+            }
             st.overview_cache.clear();
             st.db.audit(&u.username, "upload", "ok", Some(&vpath), Some(&client_ip(&headers, None)), None);
             st.sync.publish(
@@ -1708,24 +1748,58 @@ async fn trash_file(
 
 async fn empty_trash(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let u = match auth_user(&st, &headers, &Method::DELETE, None, false) { Ok(u) => u, Err(r) => return r };
-    let res = if u.role == "admin" {
-        st.storage.empty_trash()
-    } else {
-        // Non-admins can only empty their own trashed items
-        let my_ids: Vec<String> = st
-            .db
-            .read()
-            .prepare("SELECT id FROM files WHERE is_trashed = 1 AND owner_id = ? ORDER BY is_dir ASC")
-            .and_then(|mut s| Ok(s.query_map(params![u.id], |r| r.get(0))?.filter_map(Result::ok).collect()))
-            .unwrap_or_default();
-        let mut cnt = 0usize;
-        for id in my_ids {
-            if st.storage.purge_file_opt(&id, true).is_ok() {
-                cnt += 1;
-            }
-        }
-        Ok(cnt)
+    let is_admin = u.role == "admin";
+    let trashed_ids: Vec<String> = {
+        let conn = st.db.read();
+        let sql = if is_admin {
+            "SELECT id FROM files WHERE is_trashed = 1 ORDER BY is_dir ASC"
+        } else {
+            "SELECT id FROM files WHERE is_trashed = 1 AND owner_id = ? ORDER BY is_dir ASC"
+        };
+        conn.prepare(sql)
+            .and_then(|mut s| {
+                let map_id = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
+                let rows = if is_admin {
+                    s.query_map([], map_id)
+                } else {
+                    s.query_map(params![u.id], map_id)
+                };
+                Ok(rows?.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default()
     };
+    let mut cnt = 0usize;
+    for id in trashed_ids {
+        // Never recursively purge non-trashed children or children owned by other users.
+        let safe_to_purge = if let Some(rec) = st.storage.get_file(&id) {
+            if rec["is_dir"].as_i64().unwrap_or(0) == 1 {
+                let vp = rec["virtual_path"].as_str().unwrap_or("");
+                let unsafe_children: i64 = if is_admin {
+                    st.db.read().query_row(
+                        "SELECT COUNT(*) FROM files WHERE parent_path = ? AND is_trashed = 0",
+                        params![vp],
+                        |r| r.get(0),
+                    )
+                } else {
+                    st.db.read().query_row(
+                        "SELECT COUNT(*) FROM files WHERE parent_path = ? AND (is_trashed = 0 OR owner_id != ?)",
+                        params![vp, u.id],
+                        |r| r.get(0),
+                    )
+                }
+                .unwrap_or(0);
+                unsafe_children == 0
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if safe_to_purge && st.storage.purge_file_opt(&id, false).is_ok() {
+            cnt += 1;
+        }
+    }
+    let res: Result<usize, String> = Ok(cnt);
     match res {
         Ok(deleted) => {
             st.overview_cache.clear();
@@ -1788,16 +1862,18 @@ async fn create_share(State(st): State<AppState>, headers: HeaderMap, body: Resu
     let tok = random_token_urlsafe(24);
     let now = now_ts();
     let exp = now + ttl_h * 3600;
-    let _ = st.db.lock().execute(
+    if let Err(e) = st.db.lock().execute(
         "INSERT INTO share_links (token, file_id, created_by, expires_at, max_downloads, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         params![tok, file_id, u.id, exp, max_dl, pw_hash, now],
-    );
+    ) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not create share link: {e}"));
+    }
     st.db.audit(&u.username, "create_share", "ok", rec["virtual_path"].as_str(), Some(&client_ip(&headers, None)), None);
     st.sync.publish("share_created", "files", json!({"file_id": file_id, "name": rec["name"]}), &u.username, dev_id(&headers, None).as_deref(), None, true);
     Json(json!({ "token": tok, "expires_at": exp, "url": format!("/api/share/{tok}") })).into_response()
 }
 
-async fn redeem_share(State(st): State<AppState>, headers: HeaderMap, AxPath(token): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn redeem_share(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, AxPath(token): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let row: Option<(String, i64, i64, i64, Option<String>)> = st
         .db
         .lock()
@@ -1814,7 +1890,7 @@ async fn redeem_share(State(st): State<AppState>, headers: HeaderMap, AxPath(tok
     if exp < now_ts() { return api_err(StatusCode::NOT_FOUND, "Share link expired or invalid"); }
     if max_dl > 0 && dl_cnt >= max_dl { return api_err(StatusCode::GONE, "Share download limit reached"); }
     if let Some(h) = pw_hash {
-        let ip = client_ip(&headers, None);
+        let ip = client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies);
         if !st.share_limiter.allow(&format!("share:{token}:{ip}")) {
             return api_err(StatusCode::TOO_MANY_REQUESTS, "Too many share password attempts; wait 60s");
         }
@@ -1822,17 +1898,36 @@ async fn redeem_share(State(st): State<AppState>, headers: HeaderMap, AxPath(tok
             .get("x-share-password")
             .and_then(|v| v.to_str().ok())
             .or_else(|| q.get("password").map(|s| s.as_str()))
-            .unwrap_or("");
-        if pw.is_empty() || !verify_password(pw, &h) {
+            .unwrap_or("")
+            .to_string();
+        if pw.is_empty() {
+            return api_err(StatusCode::UNAUTHORIZED, "Share password required");
+        }
+        let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &h))
+            .await
+            .unwrap_or(false);
+        if !ok {
             return api_err(StatusCode::UNAUTHORIZED, "Share password required");
         }
         st.share_limiter.reset(&format!("share:{token}:{ip}"));
     }
-    let _ = st.db.lock().execute("UPDATE share_links SET download_count = download_count + 1 WHERE token=?", params![token]);
     let Some(rec) = st.storage.get_file(&file_id) else { return api_err(StatusCode::NOT_FOUND, "Shared file removed"); };
+    if rec["is_trashed"].as_i64() == Some(1) || rec["is_dir"].as_i64() == Some(1) {
+        return api_err(StatusCode::NOT_FOUND, "Shared file is unavailable");
+    }
     let Ok(phys) = st.storage.resolve_physical_path(rec["volume_id"].as_str().unwrap_or(""), rec["rel_path"].as_str().unwrap_or("")) else {
         return api_err(StatusCode::SERVICE_UNAVAILABLE, "Volume offline");
     };
+    if !phys.is_file() {
+        return api_err(StatusCode::NOT_FOUND, "Shared file missing on storage");
+    }
+    let bumped = st.db.lock().execute(
+        "UPDATE share_links SET download_count = download_count + 1 WHERE token=? AND (max_downloads = 0 OR download_count < max_downloads)",
+        params![token],
+    ).unwrap_or(0);
+    if bumped == 0 {
+        return api_err(StatusCode::GONE, "Share download limit reached");
+    }
     serve_physical_file(phys, rec["mime_type"].as_str().unwrap_or("application/octet-stream"), rec["name"].as_str().unwrap_or("file"), true, &headers).await
 }
 
@@ -2333,7 +2428,7 @@ async fn delete_cam_recording(
 // ============================================================================
 
 async fn list_hosted_apps(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
     Json(json!({ "apps": st.apps.list_apps() })).into_response()
 }
 
@@ -2391,7 +2486,7 @@ async fn action_hosted_app(State(st): State<AppState>, headers: HeaderMap, AxPat
 }
 
 async fn health_hosted_app(State(st): State<AppState>, headers: HeaderMap, AxPath(app_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
     match st.apps.check_health(&app_id).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_err(StatusCode::NOT_FOUND, e),
@@ -2399,7 +2494,7 @@ async fn health_hosted_app(State(st): State<AppState>, headers: HeaderMap, AxPat
 }
 
 async fn logs_hosted_app(State(st): State<AppState>, headers: HeaderMap, AxPath(app_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
     Json(json!({ "logs": st.apps.get_logs(&app_id) })).into_response()
 }
 
@@ -2580,6 +2675,7 @@ async fn delete_user(State(st): State<AppState>, headers: HeaderMap, AxPath(targ
     if let Err(e) = st.db.lock().execute("DELETE FROM users WHERE id = ?", params![target_uid]) {
         return api_err(StatusCode::BAD_REQUEST, e.to_string());
     }
+    st.webdav.invalidate_auth_cache();
     st.db.audit(&u.username, "delete_user", "ok", Some(&tname), Some(&client_ip(&headers, None)), None);
     st.sync.publish("admin_updated", "admin", json!({"action": "delete_user", "username": tname}), &u.username, dev_id(&headers, None).as_deref(), None, true);
     Json(json!({ "ok": true })).into_response()
@@ -2638,7 +2734,7 @@ async fn security_summary(State(st): State<AppState>, headers: HeaderMap, Query(
     Json(json!({
         "engine": "Rust (ARMv8 Crypto)",
         "auth_enforced": true,
-        "password_hashing": "pbkdf2_sha256_260k",
+        "password_hashing": "argon2id",
         "csrf_protection": true,
         "path_traversal_jail": true,
         "rate_limit_login_per_min": st.cfg.server.rate_limit_login_per_min,
@@ -3108,6 +3204,9 @@ async fn media_cast_stream(State(st): State<AppState>, headers: HeaderMap, AxPat
         return api_err(StatusCode::UNAUTHORIZED, "Invalid or expired cast stream token");
     };
     let Some(rec) = st.storage.get_file(&fid) else { return api_err(StatusCode::NOT_FOUND, "File not found"); };
+    if rec["is_trashed"].as_i64() == Some(1) || rec["is_dir"].as_i64() == Some(1) {
+        return api_err(StatusCode::NOT_FOUND, "File unavailable");
+    }
     let phys = match st.storage.resolve_physical_path(rec["volume_id"].as_str().unwrap_or(""), rec["rel_path"].as_str().unwrap_or("")) {
         Ok(p) => p,
         Err(e) => return api_err(StatusCode::SERVICE_UNAVAILABLE, e),
@@ -3185,7 +3284,16 @@ async fn wa_upload(State(st): State<AppState>, headers: HeaderMap, mut mp: Multi
     let mut filename: Option<String> = None;
     let mut tmp_path: Option<PathBuf> = None;
 
-    while let Ok(Some(mut field)) = mp.next_field().await {
+    loop {
+        let field = match mp.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                if let Some(ref p) = tmp_path { let _ = fs::remove_file(p); }
+                return api_err(StatusCode::BAD_REQUEST, format!("Multipart error: {e}"));
+            }
+        };
+        let mut field = field;
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "kind" => { if let Ok(t) = field.text().await { kind = t; } }
@@ -3193,17 +3301,36 @@ async fn wa_upload(State(st): State<AppState>, headers: HeaderMap, mut mp: Multi
             "passphrase" => { if let Ok(t) = field.text().await { passphrase = t; } }
             "volume_id" => { if let Ok(t) = field.text().await { volume_id = t; } }
             "file" => {
+                if let Some(ref old_p) = tmp_path { let _ = fs::remove_file(old_p); }
                 filename = Some(field.file_name().unwrap_or("backup.bin").to_string());
                 let Ok((p, mut w)) = UploadManager::buffered_create_tmp(&st.cfg.paths.vault_tmp, "va") else {
                     return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Failed creating temp file");
                 };
-                while let Ok(Some(chunk)) = field.chunk().await {
-                    if w.write_all(&chunk).is_err() {
-                        let _ = fs::remove_file(&p);
-                        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Disk write error");
+                let mut written = 0i64;
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            written += chunk.len() as i64;
+                            if let Err(msg) = st.storage.check_user_quota(u.id, u.role == "admin", written) {
+                                let _ = fs::remove_file(&p);
+                                return api_err(StatusCode::INSUFFICIENT_STORAGE, msg);
+                            }
+                            if w.write_all(&chunk).is_err() {
+                                let _ = fs::remove_file(&p);
+                                return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Disk write error");
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = fs::remove_file(&p);
+                            return api_err(StatusCode::BAD_REQUEST, format!("Upload stream interrupted: {e}"));
+                        }
                     }
                 }
-                let _ = w.flush();
+                if w.flush().is_err() {
+                    let _ = fs::remove_file(&p);
+                    return api_err(StatusCode::INTERNAL_SERVER_ERROR, "Disk flush error");
+                }
                 tmp_path = Some(p);
             }
             _ => {}
@@ -3297,7 +3424,7 @@ async fn list_jobs(State(st): State<AppState>, headers: HeaderMap, Query(q): Que
 }
 
 async fn cancel_job(State(st): State<AppState>, headers: HeaderMap, AxPath(id): AxPath<String>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
     Json(json!({ "ok": st.jobs.cancel_job(&id) })).into_response()
 }
 
@@ -3444,9 +3571,10 @@ async fn files_download_zip(
             if let Some(rec) = stor.get_file(fid) {
                 if rec["is_dir"].as_i64() == Some(1) {
                     let prefix = rec["virtual_path"].as_str().unwrap_or("").trim_end_matches('/').to_string();
+                    let escaped = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
                     let sub_ids: Vec<String> = st.db.lock()
-                        .prepare("SELECT id FROM files WHERE is_dir=0 AND is_trashed=0 AND virtual_path LIKE ? LIMIT 500")
-                        .and_then(|mut s| Ok(s.query_map(params![format!("{prefix}/%")], |r| r.get(0))?.filter_map(Result::ok).collect()))
+                        .prepare("SELECT id FROM files WHERE is_dir=0 AND is_trashed=0 AND virtual_path LIKE ? ESCAPE '\\' LIMIT 500")
+                        .and_then(|mut s| Ok(s.query_map(params![format!("{escaped}/%")], |r| r.get(0))?.filter_map(Result::ok).collect()))
                         .unwrap_or_default();
                     let parent = Path::new(&prefix).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|| "/".into());
                     for sid in sub_ids { collect_file(&mut entries, &sid, &parent); }
@@ -3774,8 +3902,8 @@ async fn automations_create(State(st): State<AppState>, headers: HeaderMap, body
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
     let name = match req_str(&b, "name", 1, 80) { Ok(s) => s, Err(r) => return r };
     let kind = b.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-    if !matches!(kind, "integrity_scrub" | "backup_snapshot" | "low_space_check" | "upload_gc" | "photo_organize") {
-        return api_err(StatusCode::BAD_REQUEST, "Invalid automation kind");
+    if !matches!(kind, "backup_snapshot" | "low_space_check" | "upload_gc" | "photo_organize") {
+        return api_err(StatusCode::BAD_REQUEST, "Unsupported automation kind");
     }
     let interval_hours = b.get("interval_hours").and_then(|v| v.as_i64()).unwrap_or(24).clamp(1, 720);
     let id = Uuid::new_v4().simple().to_string()[..12].to_string();
@@ -3820,10 +3948,16 @@ async fn totp_setup(State(st): State<AppState>, headers: HeaderMap, body: Option
     };
     // Prevent silent 2FA downgrade if already enabled
     if already_enabled != 0 {
+        if !st.totp_limiter.allow(&format!("totp_setup:{}", u.id)) {
+            return api_err(StatusCode::TOO_MANY_REQUESTS, "Too many 2FA attempts; wait 60s");
+        }
         let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
-        let pass = b.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        let pass = b.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let code = b.get("code").and_then(|v| v.as_str()).unwrap_or("");
-        let ok_pw = !pass.is_empty() && verify_password(pass, &pw_hash);
+        let ok_pw = if !pass.is_empty() {
+            let ph = pw_hash.clone();
+            tokio::task::spawn_blocking(move || verify_password(&pass, &ph)).await.unwrap_or(false)
+        } else { false };
         let ok_code = if !code.is_empty() {
             cur_sec.as_deref()
                 .and_then(|s| decrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, s).ok())
@@ -3874,16 +4008,20 @@ async fn totp_disable(State(st): State<AppState>, headers: HeaderMap, body: Resu
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
     let code = b.get("code").and_then(|v| v.as_str()).unwrap_or("");
     let pass = b.get("password").and_then(|v| v.as_str()).unwrap_or("");
-    let row: Option<(String, Option<String>)> = st.db.read()
-        .query_row("SELECT password_hash, totp_secret FROM users WHERE id=?", params![u.id], |r| Ok((r.get(0)?, r.get(1)?)))
+    let row: Option<(String, Option<String>, Option<i64>)> = st.db.read()
+        .query_row("SELECT password_hash, totp_secret, last_totp_step FROM users WHERE id=?", params![u.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .unwrap_or(None);
-    let Some((pw_hash, sec)) = row else { return api_err(StatusCode::NOT_FOUND, "User not found"); };
-    let ok_pw = !pass.is_empty() && verify_password(pass, &pw_hash);
+    let Some((pw_hash, sec, last_step)) = row else { return api_err(StatusCode::NOT_FOUND, "User not found"); };
+    let pass_own = pass.to_string();
+    let ok_pw = if !pass_own.is_empty() {
+        tokio::task::spawn_blocking(move || verify_password(&pass_own, &pw_hash)).await.unwrap_or(false)
+    } else { false };
     let ok_code = if !code.is_empty() {
         sec.as_deref()
             .and_then(|s| decrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, s).ok())
-            .is_some_and(|(plain, _)| totp::verify_totp_step(&plain, code, now_ts()).is_some())
+            .and_then(|(plain, _)| totp::verify_totp_step(&plain, code, now_ts()))
+            .is_some_and(|step| !last_step.is_some_and(|prev| step <= prev))
     } else { false };
     if !ok_pw && !ok_code {
         return api_err(StatusCode::UNAUTHORIZED, "Valid password or 6-digit code required");
@@ -3919,9 +4057,15 @@ async fn admin_quotas_list(State(st): State<AppState>, headers: HeaderMap, Query
 async fn admin_set_quota(State(st): State<AppState>, headers: HeaderMap, AxPath(target_uid): AxPath<i64>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
     let u = match auth_user(&st, &headers, &Method::PUT, None, true) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON"); };
-    let quota_gb = b.get("quota_gb").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let quota_gb = b.get("quota_gb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if !quota_gb.is_finite() || quota_gb < 0.0 || quota_gb > 100_000.0 {
+        return api_err(StatusCode::BAD_REQUEST, "quota_gb must be a finite number between 0 and 100000");
+    }
     let quota_bytes = (quota_gb * 1_073_741_824.0) as i64;
-    let _ = st.db.lock().execute("UPDATE users SET quota_bytes=? WHERE id=?", params![quota_bytes, target_uid]);
+    let updated = st.db.lock().execute("UPDATE users SET quota_bytes=? WHERE id=?", params![quota_bytes, target_uid]).unwrap_or(0);
+    if updated == 0 {
+        return api_err(StatusCode::NOT_FOUND, "User not found");
+    }
     st.db.audit(&u.username, "set_quota", "ok", Some(&format!("uid={target_uid}:{quota_gb}GB")), Some(&client_ip(&headers, None)), None);
     Json(json!({ "ok": true, "user_id": target_uid, "quota_bytes": quota_bytes })).into_response()
 }
@@ -4430,32 +4574,51 @@ async fn main() {
     let _ = socket.set_nodelay(true);
     socket.bind(addr).expect("Failed to bind port");
     let listener = socket.listen(1024).expect("Failed to listen");
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal(db_shutdown))
-        .await
-        .expect("Server error");
-}
-
-async fn shutdown_signal(db: Database) {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut serve_shutdown = shutdown_rx.clone();
+    let db_shutdown = db_shutdown;
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = terminate => {},
         }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+        tracing::info!("Shutdown signal received — checkpointing SQLite WAL");
+        db_shutdown.checkpoint_wal();
+        let _ = shutdown_tx.send(true);
+    });
+
+    let serve_fut = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            let _ = serve_shutdown.changed().await;
+        });
+
     tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        res = serve_fut => {
+            if let Err(err) = res {
+                tracing::error!(%err, "Server error");
+            }
+        }
+        _ = async move {
+            let _ = shutdown_rx.changed().await;
+            // Force-exit after 3s so long-lived SSE streams can never leave a zombie process behind.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        } => {
+            tracing::warn!("Graceful shutdown timed out after 3s (active streams); exiting");
+        }
     }
-    tracing::info!("Shutdown signal received — checkpointing SQLite WAL");
-    db.checkpoint_wal();
 }
 
 #[cfg(test)]

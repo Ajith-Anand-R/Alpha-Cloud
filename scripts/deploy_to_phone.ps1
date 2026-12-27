@@ -40,8 +40,17 @@ chmod +x alpha-cloud.new scripts/*.sh
 if [ -f data/cloudhub.pid ]; then
   kill "$(cat data/cloudhub.pid)" 2>/dev/null || true
 fi
-pkill -f "alpha-cloud" 2>/dev/null || true
-sleep 1
+pkill -TERM -f "/cloudhub/alpha-cloud" 2>/dev/null || true
+for _ in 1 2 3 4 5; do
+  if ! pgrep -f "/cloudhub/alpha-cloud" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+if pgrep -f "/cloudhub/alpha-cloud" >/dev/null 2>&1; then
+  pkill -9 -f "/cloudhub/alpha-cloud" 2>/dev/null || true
+  sleep 1
+fi
 rm -f data/cloudhub.pid
 if [ -f data/cloudhub.db ]; then
   cp -f data/cloudhub.db data/cloudhub.db.bak_latest

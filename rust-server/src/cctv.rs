@@ -75,8 +75,7 @@ impl CctvManager {
                 "INSERT INTO cctv_cameras (id, name, base_url, rtsp_url, username, password_enc, retention_days, auto_delete_expired) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(id) DO UPDATE SET name=excluded.name, base_url=excluded.base_url, rtsp_url=excluded.rtsp_url, \
-                 username=excluded.username, password_enc=CASE WHEN excluded.password_enc != '' THEN excluded.password_enc ELSE cctv_cameras.password_enc END, \
-                 retention_days=excluded.retention_days",
+                 username=excluded.username, password_enc=CASE WHEN excluded.password_enc != '' THEN excluded.password_enc ELSE cctv_cameras.password_enc END",
                 params![
                     cam.id,
                     cam.name,
@@ -416,15 +415,39 @@ impl CctvManager {
         if cfg.backup_interval_seconds == 0 || cfg.cameras.is_empty() {
             return;
         }
-        let interval = Duration::from_secs(cfg.backup_interval_seconds.max(60));
+        let base_interval = Duration::from_secs(cfg.backup_interval_seconds.max(60));
         let sources: Vec<_> = cfg.cameras.iter().map(|source| source.id.clone()).collect();
         let manager = self.clone();
         tokio::spawn(async move {
+            let mut fail_streak: HashMap<String, u32> = HashMap::new();
+            let mut next_attempt: HashMap<String, tokio::time::Instant> = HashMap::new();
             loop {
-                tokio::time::sleep(interval).await;
+                tokio::time::sleep(base_interval).await;
+                let now = tokio::time::Instant::now();
                 for id in &sources {
-                    if let Err(error) = manager.sync_recordings(id).await {
-                        warn!(camera_id = %id, %error, "Alpha Cam backup deferred");
+                    if let Some(&due) = next_attempt.get(id) {
+                        if now < due {
+                            continue;
+                        }
+                    }
+                    match manager.sync_recordings(id).await {
+                        Ok(_) => {
+                            if fail_streak.remove(id).unwrap_or(0) > 0 {
+                                tracing::info!(camera_id = %id, "Alpha Cam backup recovered");
+                            }
+                            next_attempt.remove(id);
+                        }
+                        Err(error) => {
+                            let streak = fail_streak.entry(id.clone()).or_insert(0);
+                            *streak = streak.saturating_add(1);
+                            // Exponential backoff up to 15 min so offline cameras don't spam logs/battery.
+                            let mult = 1u64.checked_shl((*streak - 1).min(4)).unwrap_or(16);
+                            let wait = (base_interval.saturating_mul(mult as u32)).min(Duration::from_secs(900));
+                            next_attempt.insert(id.clone(), now + wait);
+                            if *streak == 1 || *streak % 6 == 0 {
+                                warn!(camera_id = %id, streak = *streak, next_retry_s = wait.as_secs(), %error, "Alpha Cam backup deferred");
+                            }
+                        }
                     }
                 }
             }
@@ -620,8 +643,13 @@ impl CctvManager {
                 })
                 .unwrap_or_default();
             for (rid, fid) in expired {
-                if let Some(f) = fid {
-                    let _ = self.storage.purge_file(&f);
+                let purge_ok = match fid {
+                    Some(ref f) => self.storage.purge_file(f).is_ok(),
+                    None => true,
+                };
+                if !purge_ok {
+                    warn!(camera_id = %cam_id, recording_id = %rid, "Skipping expired recording unlink because storage purge failed");
+                    continue;
                 }
                 let _ = self.db.lock().execute(
                     "UPDATE cctv_recordings SET local_file_id=NULL WHERE id=? AND camera_id=?",

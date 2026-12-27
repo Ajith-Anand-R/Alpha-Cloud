@@ -382,12 +382,14 @@ impl UploadManager {
                 .optional()
                 .unwrap_or(None);
             if let Some(eid) = existing_id {
-                if let Some(s) = self.load_session(&eid) {
+                if let Some(mut s) = self.load_session(&eid) {
                     if Path::new(&s.temp_path).is_file() {
+                        let new_exp = now + self.cfg.upload.session_ttl_hours.max(1) * 3600;
                         let _ = self.db.lock().execute(
                             "UPDATE upload_sessions SET updated_at = ?, expires_at = ? WHERE id = ?",
-                            params![now, now + self.cfg.upload.session_ttl_hours.max(1) * 3600, s.id],
+                            params![now, new_exp, s.id],
                         );
+                        s.expires_at = new_exp;
                         return Ok(self.session_to_json(&s, true));
                     }
                 }
@@ -578,8 +580,14 @@ impl UploadManager {
         if s.user_id != user_id && !is_admin {
             return Err(UploadErr::Forbidden("Access denied".into()));
         }
+        if s.state == "assembling" {
+            return Err(UploadErr::BadRequest("Upload is finalizing and cannot be aborted".into()));
+        }
         if s.state != "uploading" {
             return Err(UploadErr::BadRequest(format!("Upload is in state '{}'", s.state)));
+        }
+        if s.expires_at <= now_ts() {
+            return Err(UploadErr::BadRequest("Upload session has expired".into()));
         }
         if chunk_idx < 0 || chunk_idx >= s.total_chunks {
             return Err(UploadErr::BadRequest(format!(
@@ -752,8 +760,25 @@ impl UploadManager {
         if s.user_id != user_id && !is_admin {
             return Err(UploadErr::Forbidden("Access denied".into()));
         }
+        if s.state == "assembling" {
+            return Err(UploadErr::BadRequest("Upload is finalizing and cannot be aborted".into()));
+        }
         if s.state == "done" {
             return Err(UploadErr::BadRequest("Upload already finalized".into()));
+        }
+        if s.expires_at <= now_ts() {
+            return Err(UploadErr::BadRequest("Upload session has expired".into()));
+        }
+        let claimed = self
+            .db
+            .lock()
+            .execute(
+                "UPDATE upload_sessions SET state='assembling', updated_at=? WHERE id=? AND state='uploading' AND expires_at > ?",
+                params![now_ts(), s.id, now_ts()],
+            )
+            .unwrap_or(0);
+        if claimed == 0 {
+            return Err(UploadErr::BadRequest("Upload is already being finalized or expired".into()));
         }
 
         let rx_count: i64 = self
@@ -762,6 +787,7 @@ impl UploadManager {
             .query_row("SELECT COUNT(*) FROM upload_chunks WHERE upload_id = ?", params![s.id], |r| r.get(0))
             .unwrap_or(0);
         if rx_count < s.total_chunks {
+            let _ = self.db.lock().execute("UPDATE upload_sessions SET state='uploading' WHERE id=?", params![s.id]);
             return Err(UploadErr::BadRequest(format!(
                 "Incomplete upload: received {rx_count}/{} chunks",
                 s.total_chunks
@@ -771,6 +797,7 @@ impl UploadManager {
         let tp = PathBuf::from(&s.temp_path);
         let actual_sz = fs::metadata(&tp).map(|m| m.len() as i64).unwrap_or(-1);
         if actual_sz != s.total_size {
+            let _ = self.db.lock().execute("UPDATE upload_sessions SET state='uploading' WHERE id=?", params![s.id]);
             return Err(UploadErr::BadRequest(format!(
                 "Staged file size mismatch: got {actual_sz}, expected {}",
                 s.total_size
@@ -779,14 +806,17 @@ impl UploadManager {
 
         let removed_handle = self.fd_cache.lock().remove(&s.id);
         let sync_path = tp.clone();
-        tokio::task::spawn_blocking(move || match removed_handle {
+        if let Err(e) = tokio::task::spawn_blocking(move || match removed_handle {
             Some(handle) => handle.sync_data(),
             None => OpenOptions::new().write(true).open(sync_path)?.sync_data(),
         })
         .await
-        .map_err(|e| UploadErr::Internal(e.to_string()))?
-        .map_err(|e| UploadErr::Internal(format!("Could not sync staged upload: {e}")))?;
-        let _ = self.db.lock().execute("UPDATE upload_sessions SET state='assembling', updated_at=? WHERE id=?", params![now_ts(), s.id]);
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| format!("Could not sync staged upload: {e}")))
+        {
+            let _ = self.db.lock().execute("UPDATE upload_sessions SET state='uploading' WHERE id=?", params![s.id]);
+            return Err(UploadErr::Internal(e));
+        }
 
         if s.target_kind == "whatsapp" {
             let pass = wa_passphrase.unwrap_or_default();
@@ -830,6 +860,7 @@ impl UploadManager {
             .unwrap_or(None);
         if let Some(ref eid) = existing_id {
             if !self.storage.can_access(eid, user_id, is_admin, true) {
+                let _ = self.db.lock().execute("UPDATE upload_sessions SET state='uploading' WHERE id=?", params![s.id]);
                 return Err(UploadErr::Forbidden("Write permission denied on existing file".into()));
             }
         }
@@ -884,6 +915,9 @@ impl UploadManager {
         };
         if s.user_id != user_id && !is_admin {
             return Err(UploadErr::Forbidden("Access denied".into()));
+        }
+        if s.state == "assembling" {
+            return Err(UploadErr::BadRequest("Upload is finalizing and cannot be aborted".into()));
         }
         self.fd_cache.lock().remove(&s.id);
         let _ = fs::remove_file(&s.temp_path);

@@ -310,23 +310,29 @@ impl VaultManager {
         }
 
         let (salt_b64, nonce_b64, sha_plain, sha_enc, orig_sz, enc_sz) =
-            encrypt_file_streaming(src_tmp, &dst_phys, passphrase, &item_id, DEFAULT_CHUNK_SIZE)?;
-        let _ = fs::remove_file(src_tmp);
+            match encrypt_file_streaming(src_tmp, &dst_phys, passphrase, &item_id, DEFAULT_CHUNK_SIZE) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = fs::remove_file(&dst_phys);
+                    return Err(e);
+                }
+            };
 
         let now = now_ts();
         let clean_title = if title.trim().is_empty() { source_filename } else { title.trim() };
-        self.db
-            .lock()
-            .execute(
-                "INSERT INTO vault_items (id, user_id, kind, title, chat_name, source_filename, original_size, encrypted_size, salt_b64, nonce_prefix_b64, chunk_size, sha256_plain, sha256_enc, message_count, date_range, volume_id, rel_path, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    item_id, user_id, kind, clean_title, clean_title, source_filename,
-                    orig_sz, enc_sz, salt_b64, nonce_b64, DEFAULT_CHUNK_SIZE as i64,
-                    sha_plain, sha_enc, msg_count, date_range, vid, rel, now
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = self.db.lock().execute(
+            "INSERT INTO vault_items (id, user_id, kind, title, chat_name, source_filename, original_size, encrypted_size, salt_b64, nonce_prefix_b64, chunk_size, sha256_plain, sha256_enc, message_count, date_range, volume_id, rel_path, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                item_id, user_id, kind, clean_title, clean_title, source_filename,
+                orig_sz, enc_sz, salt_b64, nonce_b64, DEFAULT_CHUNK_SIZE as i64,
+                sha_plain, sha_enc, msg_count, date_range, vid, rel, now
+            ],
+        ) {
+            let _ = fs::remove_file(&dst_phys);
+            return Err(e.to_string());
+        }
+        let _ = fs::remove_file(src_tmp);
         Ok(json!({
             "id": item_id,
             "kind": kind,

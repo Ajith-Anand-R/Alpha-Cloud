@@ -439,6 +439,10 @@ impl WebDavHandler {
                 return (StatusCode::BAD_REQUEST, "Stream error").into_response();
             };
             total += bytes.len() as i64;
+            if let Err(msg) = self.storage.check_user_quota(uid, is_admin, total) {
+                let _ = fs::remove_file(&tmp_path);
+                return (StatusCode::INSUFFICIENT_STORAGE, msg).into_response();
+            }
             if writer.write_all(&bytes).is_err() {
                 let _ = fs::remove_file(&tmp_path);
                 return (StatusCode::INTERNAL_SERVER_ERROR, "Disk write error").into_response();
@@ -447,13 +451,14 @@ impl WebDavHandler {
         let _ = writer.flush();
         drop(writer);
 
-        if let Err(msg) = self.storage.check_user_quota(uid, is_admin, total) {
-            let _ = fs::remove_file(&tmp_path);
-            return (StatusCode::INSUFFICIENT_STORAGE, msg).into_response();
-        }
+        let vis = if let Some(ref eid) = existing_id {
+            self.storage.get_file(eid).and_then(|r| r["visibility"].as_str().map(|s| s.to_string())).unwrap_or_else(|| "shared".into())
+        } else {
+            "private".into()
+        };
         let stor = self.storage.clone();
         let res = tokio::task::spawn_blocking(move || {
-            stor.finalize_staged_file(&parent_clean, &fname, &tmp_path, "auto", Some(uid), "shared", None, true)
+            stor.finalize_staged_file(&parent_clean, &fname, &tmp_path, "auto", Some(uid), &vis, None, true)
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
@@ -516,6 +521,20 @@ impl WebDavHandler {
         if !self.storage.can_access(&fid, uid, is_admin, true) {
             return StatusCode::FORBIDDEN.into_response();
         }
+        let dest_existing: Option<String> = self
+            .db
+            .lock()
+            .query_row("SELECT id FROM files WHERE virtual_path = ?", params![dest_vp], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        if let Some(ref did) = dest_existing {
+            if did != &fid {
+                if !self.storage.can_access(did, uid, is_admin, true) {
+                    return (StatusCode::FORBIDDEN, "Write denied on destination").into_response();
+                }
+                return (StatusCode::CONFLICT, "Destination already exists").into_response();
+            }
+        }
         let dp = Path::new(&dest_vp);
         let new_parent = dp.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|| "/".into());
         let new_name = dp.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -548,6 +567,17 @@ impl WebDavHandler {
         if !self.storage.can_access(&fid, uid, is_admin, false) {
             return (StatusCode::FORBIDDEN, "Forbidden").into_response();
         }
+        let dest_existing: Option<String> = self
+            .db
+            .lock()
+            .query_row("SELECT id FROM files WHERE virtual_path = ?", params![dest_vp], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        if let Some(ref did) = dest_existing {
+            if !self.storage.can_access(did, uid, is_admin, true) {
+                return (StatusCode::FORBIDDEN, "Write denied on destination").into_response();
+            }
+        }
         let Some(rec) = self.storage.get_file(&fid) else { return StatusCode::NOT_FOUND.into_response() };
         let sz = rec["size_bytes"].as_i64().unwrap_or(0);
         if let Err(msg) = self.storage.check_user_quota(uid, is_admin, sz) {
@@ -560,11 +590,17 @@ impl WebDavHandler {
         let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let src = stor.resolve_physical_path(&vid, &rel)?;
             let tmp = stor.uploads_tmp.join(format!("davcp_{}.bin", uuid::Uuid::new_v4().simple()));
-            fs::copy(&src, &tmp).map_err(|e| e.to_string())?;
+            if let Err(e) = fs::copy(&src, &tmp) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
             let dp = Path::new(&dest_vp);
             let new_parent = dp.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|| "/".into());
             let new_name = dp.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            stor.finalize_staged_file(&new_parent, &new_name, &tmp, "auto", Some(uid), &vis, None, true)?;
+            if let Err(e) = stor.finalize_staged_file(&new_parent, &new_name, &tmp, "auto", Some(uid), &vis, None, true) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
             Ok(())
         })
         .await
