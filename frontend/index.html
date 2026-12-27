@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="amoled" data-boot="checking">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#070a10" />
+  <meta name="theme-color" content="#000000" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Alpha Cloud" />
@@ -11,61 +11,125 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="64x64" href="/static/assets/favicon-64.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/assets/apple-touch-icon.png" />
-  <link rel="manifest" href="/static/manifest.json?v=5" />
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="manifest" href="/static/manifest.json?v=6" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" />
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem('alpha_cloud_theme') || '';
+        if (!raw) {
+          var p = JSON.parse(localStorage.getItem('alpha_cloud_prefs') || '{}');
+          raw = p.theme || 'amoled';
+        }
+        var theme = raw === 'slate' ? 'slate' : (raw === 'light' ? 'light' : 'amoled');
+        var root = document.documentElement;
+        root.setAttribute('data-theme', theme);
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'light' ? '#f5f6fa' : (theme === 'slate' ? '#1c1e24' : '#000000'));
+        var hint = localStorage.getItem('alpha_cloud_session_hint');
+        if (hint) root.setAttribute('data-boot', 'app');
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
 
+  <!-- ================= INSTANT BOOT SPLASH (shown only while checking unknown session) ================= -->
+  <div id="bootSplash" class="boot-splash" aria-live="polite" aria-label="Loading Alpha Cloud">
+    <div class="boot-splash-inner">
+      <div class="boot-logo-wrap">
+        <span class="boot-pulse-ring" aria-hidden="true"></span>
+        <img src="/static/assets/alpha-cloud-logo.png" alt="Alpha Cloud" class="boot-logo" />
+      </div>
+      <div class="boot-title">Alpha Cloud</div>
+      <div class="boot-sub">Resuming your private cloud…</div>
+    </div>
+  </div>
+
   <!-- ================= AUTHENTICATION / FIRST-RUN SETUP ================= -->
-  <div id="authView" class="auth-shell">
+  <div id="authView" class="auth-shell hidden">
+    <div class="auth-ambient" aria-hidden="true">
+      <span class="auth-orb auth-orb-1"></span>
+      <span class="auth-orb auth-orb-2"></span>
+      <span class="auth-orb auth-orb-3"></span>
+    </div>
+
     <div class="auth-wrap">
       <div class="auth-topbar">
-        <button type="button" class="ghost sm" onclick="cycleTheme()" aria-label="Switch color theme">
-          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-          <span id="authThemeLabel">Dark</span>
-        </button>
+        <div class="auth-theme-seg" role="radiogroup" aria-label="Choose theme">
+          <button type="button" class="auth-theme-pill" data-theme-opt="amoled" onclick="savePrefs({theme:'amoled'})" title="AMOLED Black">
+            <span class="auth-theme-dot amoled"></span>
+            <span>Black</span>
+          </button>
+          <button type="button" class="auth-theme-pill" data-theme-opt="slate" onclick="savePrefs({theme:'slate'})" title="Slate Grey">
+            <span class="auth-theme-dot slate"></span>
+            <span>Slate</span>
+          </button>
+          <button type="button" class="auth-theme-pill" data-theme-opt="light" onclick="savePrefs({theme:'light'})" title="White">
+            <span class="auth-theme-dot light"></span>
+            <span>White</span>
+          </button>
+        </div>
       </div>
+
       <div class="auth-card">
-        <div class="auth-brand">
-          <img src="/static/assets/alpha-cloud-logo.png" alt="Alpha Cloud" class="brand-logo brand-logo-lg" />
-          <div>
+        <div class="auth-card-sheen" aria-hidden="true"></div>
+        <div class="auth-brand auth-stagger" style="--stagger:0;">
+          <div class="auth-logo-halo">
+            <img src="/static/assets/alpha-cloud-logo.png" alt="Alpha Cloud" class="brand-logo brand-logo-lg" />
+          </div>
+          <div class="auth-brand-copy">
             <h1>Alpha Cloud</h1>
             <p id="authSubtitle">Sign in to your private cloud</p>
           </div>
         </div>
 
-        <form class="stack" onsubmit="event.preventDefault(); submitAuth();" novalidate>
-          <div class="auth-field">
+        <form class="stack auth-form" onsubmit="event.preventDefault(); submitAuth();" novalidate>
+          <div class="auth-field auth-stagger" style="--stagger:1;">
             <label for="authUser">Username</label>
-            <input id="authUser" class="full" type="text" placeholder="Enter your username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+            <div class="auth-input-wrap">
+              <svg class="ic ic-sm auth-input-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+              <input id="authUser" class="full auth-input" type="text" placeholder="Enter your username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+            </div>
           </div>
-          <div class="auth-field">
+          <div class="auth-field auth-stagger" style="--stagger:2;">
             <label for="authPass">Password</label>
-            <div class="pw-wrap">
-              <input id="authPass" class="full" type="password" placeholder="Enter your password" autocomplete="current-password" required onkeyup="checkCapsLock(event)" onkeydown="checkCapsLock(event)" />
+            <div class="pw-wrap auth-input-wrap">
+              <svg class="ic ic-sm auth-input-ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              <input id="authPass" class="full auth-input" type="password" placeholder="Enter your password" autocomplete="current-password" required onkeyup="checkCapsLock(event)" onkeydown="checkCapsLock(event)" />
               <button type="button" class="pw-toggle" id="authPwToggle" onclick="toggleAuthPassword()" aria-label="Show password">
                 <svg class="ic ic-sm" id="authPwIcon" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
               </button>
             </div>
-            <div id="capsLockHint" class="auth-hint hidden" role="status">Caps Lock is on</div>
+            <div id="capsLockHint" class="auth-hint hidden" role="status">
+              <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M12 3l8 9h-5v5H9v-5H4l8-9Z"/><rect x="6" y="19" width="12" height="2" rx="1"/></svg>
+              Caps Lock is on
+            </div>
           </div>
           <div id="authTotpWrap" class="auth-field hidden">
             <label for="authTotp">Authenticator 6-digit code</label>
-            <input id="authTotp" class="full mono" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+            <div class="auth-input-wrap">
+              <svg class="ic ic-sm auth-input-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <input id="authTotp" class="full auth-input mono" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+            </div>
           </div>
           <div id="authErr" class="auth-err" role="alert"></div>
-          <button type="submit" class="primary lg full" id="authSubmitBtn" style="margin-top:4px;">
+          <button type="submit" class="primary lg full auth-submit auth-stagger" id="authSubmitBtn" style="--stagger:3;">
             <span>Sign In</span>
+            <svg class="ic ic-sm auth-submit-arrow" viewBox="0 0 24 24" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
           </button>
         </form>
 
-        <div class="auth-footer">
-          <span>
+        <div class="auth-footer auth-stagger" style="--stagger:4;">
+          <span class="auth-trust-pill">
             <svg class="ic ic-xs" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             Private host
           </span>
-          <span>
+          <span class="auth-trust-pill">
             <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
             Real-time sync
           </span>
@@ -75,7 +139,7 @@
   </div>
 
   <!-- ================= MAIN APP SHELL ================= -->
-  <div id="appView" class="app-shell hidden">
+  <div id="appView" class="app-shell">
     <div id="sidebarBackdrop" class="sidebar-backdrop hidden" onclick="closeSidebar()"></div>
 
     <!-- Adaptive Collapsible Sidebar (Desktop) -->
@@ -177,7 +241,7 @@
         <div class="sidebar-foot-actions">
           <button type="button" onclick="cycleTheme()" data-tooltip="Switch Theme" aria-label="Switch color theme" title="Switch Theme">
             <svg class="ic ic-sm" id="themeIcon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-            <span class="foot-btn-label" id="themeBtnLabel">Dark</span>
+            <span class="foot-btn-label" id="themeBtnLabel">AMOLED</span>
           </button>
           <button type="button" class="logout-btn" onclick="logout()" data-tooltip="Sign Out" aria-label="Sign out" title="Sign Out">
             <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
@@ -1264,17 +1328,20 @@
                   <div>
                     <div style="font-size:12.5px;font-weight:600;color:var(--text-sec);margin-bottom:8px;">Theme</div>
                     <div class="theme-cards" role="radiogroup" aria-label="Color theme">
-                      <button type="button" class="theme-card" data-theme-opt="dark" onclick="savePrefs({theme:'dark'})">
-                        <span class="theme-swatch dark"></span>
-                        <span style="font-size:12.5px;font-weight:600;">Dark</span>
+                      <button type="button" class="theme-card" data-theme-opt="amoled" onclick="savePrefs({theme:'amoled'})">
+                        <span class="theme-swatch amoled"></span>
+                        <span class="theme-card-name">AMOLED</span>
+                        <span class="theme-card-sub">Pure black</span>
+                      </button>
+                      <button type="button" class="theme-card" data-theme-opt="slate" onclick="savePrefs({theme:'slate'})">
+                        <span class="theme-swatch slate"></span>
+                        <span class="theme-card-name">Slate</span>
+                        <span class="theme-card-sub">Dark glass</span>
                       </button>
                       <button type="button" class="theme-card" data-theme-opt="light" onclick="savePrefs({theme:'light'})">
                         <span class="theme-swatch light"></span>
-                        <span style="font-size:12.5px;font-weight:600;">Light</span>
-                      </button>
-                      <button type="button" class="theme-card" data-theme-opt="system" onclick="savePrefs({theme:'system'})">
-                        <span class="theme-swatch system"></span>
-                        <span style="font-size:12.5px;font-weight:600;">System</span>
+                        <span class="theme-card-name">White</span>
+                        <span class="theme-card-sub">Clean light</span>
                       </button>
                     </div>
                   </div>
@@ -1352,7 +1419,7 @@
                 <div class="card-hdr"><h3>Account &amp; This Device</h3></div>
                 <div class="list-clean">
                   <div class="list-item">
-                    <div class="user-avatar" id="settingsAvatar" style="width:40px;height:40px;font-size:15px;">A</div>
+                    <div class="user-avatar avatar-ring" id="settingsAvatar" style="width:46px;height:46px;font-size:17px;">A</div>
                     <div class="grow">
                       <div class="item-title" id="settingsUserName">--</div>
                       <div class="item-meta" id="settingsUserRole">--</div>
@@ -1449,7 +1516,7 @@
                     <code id="webdavUrlVal" class="mono grow" style="overflow-wrap:anywhere;">/dav/</code>
                     <button type="button" class="xs primary" onclick="copyText(document.getElementById('webdavUrlVal').textContent,'WebDAV URL copied')">Copy</button>
                   </div>
-                  <code class="mono muted" style="font-size:11.5px;overflow-wrap:anywhere;">tailscale serve --bg 8090</code>
+                  <code class="mono muted" style="font-size:11.5px;overflow-wrap:anywhere;">https://alphainnovations.app (Cloudflare Named Tunnel)</code>
                 </div>
               </div>
 
@@ -1613,9 +1680,9 @@
             <div class="item-meta">Synced everywhere</div>
           </div>
           <select id="prefThemeSel" aria-label="Synced theme" onchange="savePrefs({theme:this.value})">
-            <option value="dark">Dark</option>
-            <option value="light">Light</option>
-            <option value="system">System</option>
+            <option value="amoled">AMOLED</option>
+            <option value="slate">Slate</option>
+            <option value="light">White</option>
           </select>
         </div>
       </div>
@@ -1865,9 +1932,9 @@
   <div id="toastStack" class="toast-stack" role="region" aria-label="Notifications" aria-live="polite"></div>
 
   <script src="/static/vendor/hls.min.js?v=1"></script>
-  <script src="/static/upload_engine.js?v=2"></script>
+  <script src="/static/upload_engine.js?v=3"></script>
   <script src="/static/v6_ui.js?v=2"></script>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=17"></script>
   <script src="/static/client_backup.js?v=1"></script>
 </body>
 </html>

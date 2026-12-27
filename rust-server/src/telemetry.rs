@@ -261,7 +261,7 @@ fn read_unix_ifaddrs() -> Vec<(String, String)> {
     out
 }
 
-fn read_network_ips() -> Value {
+fn read_network_ips(public_url: Option<&str>) -> Value {
     let mut ips: Vec<String> = Vec::new();
     let mut tailscale_ip: Option<String> = None;
     let mut lan_ip: Option<String> = None;
@@ -326,6 +326,7 @@ fn read_network_ips() -> Value {
         "interfaces": ips,
         "lan_ip": lan_ip,
         "tailscale_ip": tailscale_ip,
+        "public_url": public_url.map(str::trim).filter(|s| !s.is_empty()),
     })
 }
 
@@ -364,6 +365,6 @@ pub fn collect_telemetry(cfg: &AppConfig) -> Value {
         "memory": read_linux_mem(),
         "battery": battery,
         "thermal_state": thermal_state,
-        "network": read_network_ips(),
+        "network": read_network_ips(cfg.server.public_url.as_deref()),
     })
 }

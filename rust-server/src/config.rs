@@ -120,6 +120,8 @@ pub struct ServerConfig {
     pub trusted_proxies: Vec<String>,
     #[serde(default = "default_true")]
     pub encrypt_backups: bool,
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -131,6 +133,7 @@ impl Default for ServerConfig {
             rate_limit_login_per_min: default_rate_limit(),
             trusted_proxies: default_trusted_proxies(),
             encrypt_backups: true,
+            public_url: None,
         }
     }
 }

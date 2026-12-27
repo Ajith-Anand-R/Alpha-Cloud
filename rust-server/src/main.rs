@@ -121,6 +121,12 @@ fn client_ip(headers: &HeaderMap, req_addr: Option<SocketAddr>) -> String {
 fn client_ip_trusted(headers: &HeaderMap, req_addr: Option<SocketAddr>, trusted_proxies: &[String]) -> String {
     let peer_ip = req_addr.map(|a| a.ip());
     if is_trusted_proxy(peer_ip, trusted_proxies) {
+        if let Some(cf_ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+            let ip = cf_ip.trim();
+            if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_ok() {
+                return ip.to_string();
+            }
+        }
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(first) = xff.split(',').next() {
                 let ip = first.trim();
@@ -134,11 +140,20 @@ fn client_ip_trusted(headers: &HeaderMap, req_addr: Option<SocketAddr>, trusted_
 }
 
 fn is_https_req(headers: &HeaderMap, peer: Option<SocketAddr>, trusted_proxies: &[String]) -> bool {
-    is_trusted_proxy(peer.map(|addr| addr.ip()), trusted_proxies)
-        && headers
-            .get("x-forwarded-proto")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+    if !is_trusted_proxy(peer.map(|addr| addr.ip()), trusted_proxies) {
+        return false;
+    }
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    headers
+        .get("cf-visitor")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("\"scheme\":\"https\""))
 }
 
 fn parse_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -538,7 +553,7 @@ async fn login(
     resp
 }
 
-async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
+async fn logout(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let revoke = || -> rusqlite::Result<()> {
         let mut conn = st.db.lock();
@@ -551,13 +566,15 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
         tracing::error!(%err, "Logout could not revoke session");
         return api_err(StatusCode::SERVICE_UNAVAILABLE, "Could not revoke session");
     }
+    let ip = client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies);
     st.sync.publish("devices_updated", "devices", json!({"action": "logout"}), &u.username, dev_id(&headers, None).as_deref(), None, true);
-    st.db.audit(&u.username, "logout", "ok", None, Some(&client_ip(&headers, None)), None);
+    st.db.audit(&u.username, "logout", "ok", None, Some(&ip), None);
     let mut resp = Json(json!({ "ok": true })).into_response();
-    resp.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("cloudhub_session=; Max-Age=0; HttpOnly; SameSite=Lax; Path=/"),
-    );
+    let secure_attr = if is_https_req(&headers, Some(peer), &st.cfg.server.trusted_proxies) { "; Secure" } else { "" };
+    let cookie = format!("{SESSION_COOKIE}=; Max-Age=0; HttpOnly; SameSite=Lax; Path=/{secure_attr}");
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
     resp
 }
 
@@ -3963,14 +3980,28 @@ async fn run_watchdog(cfg: Arc<AppConfig>) {
                 let _ = std::process::Command::new("sshd").status();
             }
             if Path::new("/data/data/com.termux/files/usr/bin/cloudflared").is_file() && !pgrep_ok("cloudflared", true) {
-                eprintln!("[watchdog] cloudflared missing; restarting tunnel");
-                let cf_log = cfg.paths.logs.join("cloudflared.log");
-                if let Ok(lf) = OpenOptions::new().create(true).append(true).open(&cf_log) {
-                    let _ = std::process::Command::new("cloudflared")
-                        .args(["tunnel", "--url", &format!("http://127.0.0.1:{}", cfg.server.port), "--protocol", "http2", "--edge-ip-version", "4", "--no-autoupdate"])
-                        .stdout(lf.try_clone().unwrap_or_else(|_| File::open("/dev/null").unwrap()))
-                        .stderr(lf)
-                        .spawn();
+                let token_file = cfg.paths.secrets.join("cloudflared.token");
+                let named_cfg = std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".cloudflared").join("config.yml"))
+                    .unwrap_or_else(|| PathBuf::from("/data/data/com.termux/files/home/.cloudflared/config.yml"));
+                if token_file.is_file() || named_cfg.is_file() {
+                    eprintln!("[watchdog] cloudflared missing; restarting named tunnel");
+                    let cf_log = cfg.paths.logs.join("cloudflared.log");
+                    if let Ok(lf) = OpenOptions::new().create(true).append(true).open(&cf_log) {
+                        let mut cmd = std::process::Command::new("cloudflared");
+                        if token_file.is_file() {
+                            cmd.args(["tunnel", "--protocol", "http2", "--edge-ip-version", "4", "--no-autoupdate", "run", "--token-file"])
+                                .arg(&token_file);
+                        } else {
+                            cmd.args(["tunnel", "--config"])
+                                .arg(&named_cfg)
+                                .args(["--protocol", "http2", "--edge-ip-version", "4", "--no-autoupdate", "run"]);
+                        }
+                        let _ = cmd
+                            .stdout(lf.try_clone().unwrap_or_else(|_| File::open("/dev/null").unwrap()))
+                            .stderr(lf)
+                            .spawn();
+                    }
                 }
             }
         }
@@ -4407,4 +4438,31 @@ async fn shutdown_signal(db: Database) {
     }
     tracing::info!("Shutdown signal received — checkpointing SQLite WAL");
     db.checkpoint_wal();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_headers_honor_cloudflare_only_from_trusted_peer() {
+        let trusted = vec!["127.0.0.1".to_string(), "::1".to_string()];
+        let local_peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let remote_peer: SocketAddr = "203.0.113.10:50000".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.7"));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.5, 10.0.0.1"));
+        headers.insert("cf-visitor", HeaderValue::from_static(r#"{"scheme":"https"}"#));
+
+        assert_eq!(client_ip_trusted(&headers, Some(local_peer), &trusted), "198.51.100.7");
+        assert!(is_https_req(&headers, Some(local_peer), &trusted));
+
+        // Untrusted peers cannot spoof client IP or HTTPS scheme
+        assert_eq!(client_ip_trusted(&headers, Some(remote_peer), &trusted), "203.0.113.10");
+        assert!(!is_https_req(&headers, Some(remote_peer), &trusted));
+
+        // Invalid cf-connecting-ip falls back to x-forwarded-for
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(client_ip_trusted(&headers, Some(local_peer), &trusted), "192.0.2.5");
+    }
 }

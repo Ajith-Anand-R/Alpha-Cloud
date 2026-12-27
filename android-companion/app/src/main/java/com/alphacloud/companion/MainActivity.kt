@@ -52,8 +52,8 @@ class MainActivity : Activity() {
             setPadding(0, 8, 0, 24)
         }
         val urlIn = EditText(this).apply {
-            hint = "Server URL (e.g. http://100.81.7.38:8090)"
-            setText(prefs.getString("server_url", "http://100.81.7.38:8090"))
+            hint = "Server URL (e.g. https://alphainnovations.app)"
+            setText(prefs.getString("server_url", "https://alphainnovations.app"))
         }
         val tokIn = EditText(this).apply {
             hint = "Bearer session token"

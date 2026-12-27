@@ -4,7 +4,8 @@
     "port": 8090,
     "session_ttl_seconds": 86400,
     "max_upload_chunk_mb": 4,
-    "rate_limit_login_per_min": 10
+    "rate_limit_login_per_min": 10,
+    "public_url": ""
   },
   "storage": {
     "roots": [

@@ -11,10 +11,11 @@ const STORAGE_KEYS = {
   prefs: 'alpha_cloud_prefs',
   syncSeq: 'alpha_cloud_sync_seq',
   overviewCache: 'alpha_cloud_overview_cache',
+  sessionHint: 'alpha_cloud_session_hint',
 };
 
 const DEFAULT_PREFS = {
-  theme: 'dark',
+  theme: 'amoled',
   drive_view: 'grid',
   photo_density: 'comfortable',
   sidebar_collapsed: false,
@@ -595,34 +596,42 @@ async function api(url, opts = {}) {
   const res = await fetch(url, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
   if (res.status === 401 && !url.startsWith('/api/auth/')) {
     disconnectSyncStream();
+    clearSessionHint();
     showAuthView();
     throw new Error('Unauthorized');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.detail || data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
 // ============================================================================
-// THEME & SYNCED PREFERENCES
+// THEME & SYNCED PREFERENCES (3 themes: amoled | slate | light)
 // ============================================================================
 
-const systemDarkMq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-if (systemDarkMq) {
-  systemDarkMq.addEventListener('change', () => {
-    if (prefs.theme === 'system') applyTheme('system');
-  });
+const THEME_META = {
+  amoled: { label: 'AMOLED', color: '#000000' },
+  slate: { label: 'Slate', color: '#1c1e24' },
+  light: { label: 'White', color: '#f5f6fa' },
+};
+
+function normalizeTheme(mode) {
+  if (mode === 'slate') return 'slate';
+  if (mode === 'light') return 'light';
+  return 'amoled';
 }
 
 function applyTheme(mode) {
-  const resolved = mode === 'system'
-    ? (systemDarkMq && systemDarkMq.matches ? 'dark' : 'light')
-    : (mode === 'light' ? 'light' : 'dark');
+  const resolved = normalizeTheme(mode);
   document.documentElement.setAttribute('data-theme', resolved);
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#070a10' : '#f4f6fa');
-  localStorage.setItem(STORAGE_KEYS.theme, mode);
-  const lbl = mode.charAt(0).toUpperCase() + mode.slice(1);
+  if (meta) meta.setAttribute('content', THEME_META[resolved].color);
+  localStorage.setItem(STORAGE_KEYS.theme, resolved);
+  const lbl = THEME_META[resolved].label;
 
   const btnLbl = document.getElementById('themeBtnLabel');
   const authLbl = document.getElementById('authThemeLabel');
@@ -630,14 +639,16 @@ function applyTheme(mode) {
   const sel = document.getElementById('prefThemeSel');
   if (btnLbl) btnLbl.textContent = lbl;
   if (authLbl) authLbl.textContent = lbl;
-  if (sel) sel.value = mode;
+  if (sel) sel.value = resolved;
   if (icon) {
     icon.innerHTML = resolved === 'light'
       ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-14.07 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2m-15.66 6.36 1.41-1.41m11.32-11.32 1.41-1.41"/>'
-      : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+      : (resolved === 'slate'
+        ? '<circle cx="12" cy="12" r="9"/><path d="M12 3v18"/>'
+        : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>');
   }
   document.querySelectorAll('[data-theme-opt]').forEach((b) => {
-    const active = b.dataset.themeOpt === mode;
+    const active = b.dataset.themeOpt === resolved;
     b.classList.toggle('active', active);
     b.setAttribute('aria-checked', String(active));
   });
@@ -711,8 +722,9 @@ async function savePrefs(partial) {
 }
 
 function cycleTheme() {
-  const order = ['dark', 'light', 'system'];
-  const next = order[(order.indexOf(prefs.theme) + 1) % order.length];
+  const order = ['amoled', 'slate', 'light'];
+  const cur = normalizeTheme(prefs.theme);
+  const next = order[(order.indexOf(cur) + 1) % order.length];
   savePrefs({ theme: next });
 }
 
@@ -734,9 +746,10 @@ function toggleSidebarCollapse() {
     const savedPrefs = JSON.parse(localStorage.getItem(STORAGE_KEYS.prefs) || '{}');
     const savedTheme = localStorage.getItem(STORAGE_KEYS.theme);
     if (savedTheme && !savedPrefs.theme) savedPrefs.theme = savedTheme;
+    savedPrefs.theme = normalizeTheme(savedPrefs.theme);
     applyPrefs(savedPrefs, false);
   } catch (_) {
-    applyTheme('dark');
+    applyTheme('amoled');
   }
   updateOfflineBanner();
 })();
@@ -965,6 +978,7 @@ if (localTabChannel) {
     if (msg.type === 'prefs' && msg.prefs) applyPrefs(msg.prefs, false);
     if (msg.type === 'logout') {
       disconnectSyncStream();
+      clearSessionHint();
       currentUser = null;
       showAuthView();
     }
@@ -1011,13 +1025,63 @@ function checkCapsLock(e) {
   }
 }
 
+function saveSessionHint(user) {
+  try {
+    if (!user || !user.username) return;
+    localStorage.setItem(STORAGE_KEYS.sessionHint, JSON.stringify({
+      username: user.username,
+      role: user.role || 'member',
+      ts: Date.now(),
+    }));
+  } catch (_) {}
+}
+
+function readSessionHint() {
+  try {
+    const h = JSON.parse(localStorage.getItem(STORAGE_KEYS.sessionHint) || 'null');
+    return (h && h.username) ? h : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function clearSessionHint() {
+  try {
+    localStorage.removeItem(STORAGE_KEYS.sessionHint);
+  } catch (_) {}
+}
+
+function hydrateUserChrome(user) {
+  const initial = (user.username || 'A').charAt(0).toUpperCase();
+  document.getElementById('userBadge').textContent = user.username;
+  document.getElementById('userRole').textContent = user.role || 'member';
+  document.getElementById('userAvatar').textContent = initial;
+  document.getElementById('settingsAvatar').textContent = initial;
+  document.getElementById('settingsUserName').textContent = user.username;
+  document.getElementById('settingsUserRole').textContent = `${user.role || 'member'} account`;
+  document.getElementById('settingsDevIdBtn').textContent = deviceId;
+  document.getElementById('heroGreeting').textContent = `Welcome back, ${user.username}`;
+}
+
 function showAuthView() {
   clearInterval(overviewTimer);
   clearInterval(cctvTimer);
   stopLiveCctv(false);
   disconnectSyncStream();
+  document.documentElement.setAttribute('data-boot', 'auth');
   document.getElementById('appView').classList.add('hidden');
-  document.getElementById('authView').classList.remove('hidden');
+  const authView = document.getElementById('authView');
+  authView.classList.remove('hidden');
+  const card = authView.querySelector('.auth-card');
+  if (card) card.classList.remove('leaving', 'shake');
+}
+
+function shakeAuthCard() {
+  const card = document.querySelector('#authView .auth-card');
+  if (!card) return;
+  card.classList.remove('shake');
+  void card.offsetWidth;
+  card.classList.add('shake');
 }
 
 async function boot() {
@@ -1026,23 +1090,60 @@ async function boot() {
     if (cached) lastOverviewData = cached;
   } catch (_) {}
 
-  try {
-    const h = await fetch('/api/health').then((r) => r.json());
-    needsSetup = !!h.needs_setup;
+  // Optimistic instant shell entry when a session hint exists — ZERO login flash!
+  const hint = readSessionHint();
+  if (hint) {
+    document.documentElement.setAttribute('data-boot', 'app');
+    document.getElementById('authView').classList.add('hidden');
+    document.getElementById('appView').classList.remove('hidden');
+    hydrateUserChrome(hint);
+    if (lastOverviewData) renderOverview(lastOverviewData);
+  }
+
+  // Run /api/health and /api/auth/me in PARALLEL instead of sequentially!
+  const [healthRes, meRes] = await Promise.allSettled([
+    fetch('/api/health', { credentials: 'same-origin' }).then((r) => r.json()),
+    api('/api/auth/me'),
+  ]);
+
+  if (healthRes.status === 'fulfilled' && healthRes.value) {
+    needsSetup = !!healthRes.value.needs_setup;
     if (needsSetup) {
       document.getElementById('authSubtitle').textContent = 'First-run setup — create your admin account';
       document.getElementById('authSubmitBtn').innerHTML = '<span>Create Admin Account</span>';
       document.getElementById('authPass').placeholder = 'Minimum 8 characters';
       document.getElementById('authPass').autocomplete = 'new-password';
     }
-    const me = await api('/api/auth/me');
+  }
+
+  if (meRes.status === 'fulfilled' && meRes.value) {
+    const me = meRes.value;
     csrfToken = me.csrf_token || '';
+    saveSessionHint(me);
     if (me.preferences) applyPrefs(me.preferences, true);
     if (me.sync_seq) recordSeq(me.sync_seq);
     enterDashboard(me);
-  } catch (_) {
-    showAuthView();
+    return;
   }
+
+  // Explicitly unauthorized (session actually expired / logged out) → show login screen
+  const err = meRes.status === 'rejected' ? meRes.reason : null;
+  if (err && (err.status === 401 || err.status === 403)) {
+    clearSessionHint();
+    showAuthView();
+    return;
+  }
+
+  // Transient network/offline error: keep cached shell if user was logged in
+  if (hint && !navigator.onLine) {
+    updateOfflineBanner();
+    setSyncStatus('offline', 'Offline');
+    return;
+  }
+
+  // Otherwise (e.g. cold boot with no session hint), reveal login cleanly
+  clearSessionHint();
+  showAuthView();
 }
 
 async function submitAuth() {
@@ -1052,16 +1153,19 @@ async function submitAuth() {
   const btn = document.getElementById('authSubmitBtn');
   if (!u || !p) {
     errEl.textContent = 'Please enter both username and password.';
+    shakeAuthCard();
     return;
   }
   if (needsSetup && p.length < 8) {
     errEl.textContent = 'Password must be at least 8 characters.';
+    shakeAuthCard();
     return;
   }
   errEl.textContent = '';
   btn.disabled = true;
   const origHtml = btn.innerHTML;
   btn.innerHTML = `${iconSvg('sync', 'ic ic-sm spin')}<span>${needsSetup ? 'Creating…' : 'Signing in…'}</span>`;
+  let succeeded = false;
   try {
     if (needsSetup) {
       await api('/api/auth/setup', {
@@ -1082,7 +1186,12 @@ async function submitAuth() {
     if (tw) tw.classList.add('hidden');
     if (document.getElementById('authTotp')) document.getElementById('authTotp').value = '';
     csrfToken = res.csrf_token || '';
+    saveSessionHint(res.user);
     if (res.sync_seq) recordSeq(res.sync_seq);
+    succeeded = true;
+    const card = document.querySelector('#authView .auth-card');
+    if (card) card.classList.add('leaving');
+    await new Promise((r) => setTimeout(r, 170));
     enterDashboard(res.user);
   } catch (e) {
     if (e.message && /two-factor|authenticator|6-digit/i.test(e.message)) {
@@ -1090,26 +1199,25 @@ async function submitAuth() {
       if (tw) { tw.classList.remove('hidden'); document.getElementById('authTotp')?.focus(); }
     }
     errEl.textContent = e.message;
+    shakeAuthCard();
   } finally {
     btn.disabled = false;
     btn.innerHTML = origHtml;
+    if (succeeded) {
+      const card = document.querySelector('#authView .auth-card');
+      if (card) card.classList.remove('leaving');
+    }
   }
 }
 
 async function enterDashboard(user) {
   currentUser = user;
+  saveSessionHint(user);
+  document.documentElement.setAttribute('data-boot', 'app');
   document.getElementById('authView').classList.add('hidden');
   document.getElementById('appView').classList.remove('hidden');
 
-  const initial = (user.username || 'A').charAt(0).toUpperCase();
-  document.getElementById('userBadge').textContent = user.username;
-  document.getElementById('userRole').textContent = user.role;
-  document.getElementById('userAvatar').textContent = initial;
-  document.getElementById('settingsAvatar').textContent = initial;
-  document.getElementById('settingsUserName').textContent = user.username;
-  document.getElementById('settingsUserRole').textContent = `${user.role} account`;
-  document.getElementById('settingsDevIdBtn').textContent = deviceId;
-  document.getElementById('heroGreeting').textContent = `Welcome back, ${user.username}`;
+  hydrateUserChrome(user);
 
   if (lastOverviewData) {
     renderOverview(lastOverviewData);
@@ -1163,6 +1271,7 @@ async function logout(silent = false) {
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
   }
   disconnectSyncStream();
+  clearSessionHint();
   if (localTabChannel) localTabChannel.postMessage({ type: 'logout' });
   csrfToken = '';
   currentUser = null;
@@ -1647,10 +1756,20 @@ function renderOverview(d) {
     </div>
   `;
 
-  // Network Access hairline list with human-friendly labels
+  // Network Access hairline list with permanent domain & human-friendly labels
   const ifaces = net.interfaces || [];
-  document.getElementById('ovNet').innerHTML = ifaces.length
-    ? ifaces.map((i) => {
+  const publicUrl = (net.public_url || '').replace(/\/+$/, '');
+  const publicRow = publicUrl
+    ? `<div class="list-item">
+        <div class="item-icon ok">${iconSvg('server', 'ic ic-sm')}</div>
+        <div class="grow">
+          <div class="item-title">Permanent Domain (HTTPS)</div>
+          <div class="item-meta mono truncate">${esc(publicUrl)}</div>
+        </div>
+        <button type="button" class="sm ghost" onclick="copyText('${escJs(publicUrl)}','URL copied')" aria-label="Copy permanent URL">${iconSvg('copy', 'ic ic-sm')}</button>
+      </div>`
+    : '';
+  document.getElementById('ovNet').innerHTML = (publicRow + ifaces.map((i) => {
         const label = friendlyInterfaceName(i);
         const isTs = label === 'Tailscale VPN';
         const ipMatch = i.match(/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
@@ -1663,12 +1782,17 @@ function renderOverview(d) {
           </div>
           ${ipUrl ? `<button type="button" class="sm ghost" onclick="copyText('${escJs(ipUrl)}','URL copied')" aria-label="Copy ${esc(label)} URL">${iconSvg('copy', 'ic ic-sm')}</button>` : ''}
         </div>`;
-      }).join('')
-    : '<div class="empty-state" style="padding:20px;"><span>No active network interfaces reported.</span></div>';
+      }).join(''))
+    || '<div class="empty-state" style="padding:20px;"><span>No active network interfaces reported.</span></div>';
 }
 
 function copyPrimaryAddress() {
   const net = lastOverviewData?.telemetry?.network || {};
+  const publicUrl = (net.public_url || '').replace(/\/+$/, '');
+  if (publicUrl) {
+    copyText(publicUrl, 'Server URL copied');
+    return;
+  }
   const host = net.tailscale_ip || net.lan_ip || location.hostname;
   const port = location.port ? `:${location.port}` : '';
   copyText(`${location.protocol}//${host}${port}`, 'Server URL copied');
@@ -4125,7 +4249,7 @@ const CMD_ACTIONS = [
   { label: 'New Photo Album', hint: 'Photos', icon: 'image', run: () => { switchTab('photos'); openNewAlbumModal(); } },
   { label: 'New Music Playlist', hint: 'Music', icon: 'audio', run: () => { switchTab('music'); if (window.V6UI) window.V6UI.createPlaylistPrompt(); } },
   { label: 'Scan & Index Storage', hint: 'Index', icon: 'sync', run: () => scanStorage() },
-  { label: 'Switch Theme (Dark / Light / System)', hint: 'Theme', icon: 'moon', run: () => cycleTheme() },
+  { label: 'Switch Theme (AMOLED / Slate / White)', hint: 'Theme', icon: 'moon', run: () => cycleTheme() },
   { label: 'Keyboard Shortcuts', hint: '?', icon: 'settings', run: () => openShortcutsModal() },
   { label: 'Copy Server URL', hint: 'Share', icon: 'copy', run: () => copyPrimaryAddress() },
 ];

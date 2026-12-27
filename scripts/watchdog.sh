@@ -11,6 +11,8 @@ APP_LOG="$APP_DIR/logs/cloudhub.log"
 CF_LOG="$APP_DIR/logs/cloudflared.log"
 CF_PID="$DATA_DIR/cloudflared.pid"
 CF_URL="$DATA_DIR/cloudflare_url.txt"
+CF_TOKEN="$APP_DIR/secrets/cloudflared.token"
+CF_CONFIG="$HOME/.cloudflared/config.yml"
 LOCK_FILE="$DATA_DIR/watchdog.pid"
 
 mkdir -p "$APP_DIR/logs" "$DATA_DIR"
@@ -48,14 +50,11 @@ while true; do
   fi
 
   if command -v cloudflared >/dev/null 2>&1; then
-    if ! pgrep -x cloudflared >/dev/null 2>&1; then
-      echo "$(date -Iseconds) [WARN] cloudflared down; restarting" >> "$LOG_FILE"
-      rm -f "$CF_PID"
-      bash "$APP_DIR/scripts/start_cloudhub.sh" >> "$LOG_FILE" 2>&1 || true
-    elif [ -f "$CF_LOG" ]; then
-      URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)
-      if [ -n "$URL" ]; then
-        echo "$URL" > "$CF_URL"
+    if [ -f "$CF_TOKEN" ] || [ -f "$CF_CONFIG" ]; then
+      if ! pgrep -x cloudflared >/dev/null 2>&1; then
+        echo "$(date -Iseconds) [WARN] cloudflared named tunnel down; restarting" >> "$LOG_FILE"
+        rm -f "$CF_PID"
+        bash "$APP_DIR/scripts/start_cloudhub.sh" >> "$LOG_FILE" 2>&1 || true
       fi
     fi
   fi

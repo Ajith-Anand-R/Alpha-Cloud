@@ -28,7 +28,12 @@
 
   function isTunnelHost() {
     const h = window.location.hostname || '';
-    return h.endsWith('.trycloudflare.com') || h.endsWith('.cfargotunnel.com');
+    return (
+      h === 'alphainnovations.app' ||
+      h.endsWith('.alphainnovations.app') ||
+      h.endsWith('.cfargotunnel.com') ||
+      h.endsWith('.trycloudflare.com')
+    );
   }
 
   function defaultProfile() {

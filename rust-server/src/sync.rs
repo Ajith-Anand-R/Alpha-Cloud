@@ -90,7 +90,7 @@ pub fn parse_user_agent(ua: &str) -> ParsedUa {
 
 pub fn default_prefs() -> Value {
     json!({
-        "theme": "dark",
+        "theme": "amoled",
         "drive_view": "grid",
         "photo_density": "comfortable",
         "sidebar_collapsed": false,
@@ -106,8 +106,13 @@ pub fn sanitize_prefs(raw: &Value) -> serde_json::Map<String, Value> {
         match k.as_str() {
             "theme" => {
                 if let Some(s) = v.as_str() {
-                    if matches!(s, "dark" | "light" | "system") {
-                        out.insert(k.clone(), json!(s));
+                    let mapped = match s {
+                        "amoled" | "slate" | "light" => Some(s),
+                        "dark" | "system" => Some("amoled"),
+                        _ => None,
+                    };
+                    if let Some(theme) = mapped {
+                        out.insert(k.clone(), json!(theme));
                     }
                 }
             }
@@ -706,16 +711,19 @@ mod tests {
     #[test]
     fn sanitize_prefs_filters_invalid() {
         let out = sanitize_prefs(&json!({
-            "theme": "light",
+            "theme": "slate",
             "drive_view": "invalid",
             "photo_density": "spacious",
             "auto_sync_toasts": false,
             "evil_key": 123
         }));
-        assert_eq!(out.get("theme"), Some(&json!("light")));
+        assert_eq!(out.get("theme"), Some(&json!("slate")));
         assert!(out.get("drive_view").is_none());
         assert_eq!(out.get("photo_density"), Some(&json!("spacious")));
         assert_eq!(out.get("auto_sync_toasts"), Some(&json!(false)));
         assert!(out.get("evil_key").is_none());
+
+        let legacy = sanitize_prefs(&json!({ "theme": "dark" }));
+        assert_eq!(legacy.get("theme"), Some(&json!("amoled")));
     }
 }
