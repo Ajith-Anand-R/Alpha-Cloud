@@ -2438,6 +2438,55 @@ async fn proxy_hosted_inner(st: AppState, method: Method, headers: HeaderMap, qu
     }
 }
 
+// Finance has its own authorization and never receives Cloud credentials.
+// Keep the generic hosted-app proxy administrator-only.
+async fn proxy_finance(
+    State(st): State<AppState>, method: Method, headers: HeaderMap,
+    AxPath(path): AxPath<String>, body: Bytes,
+) -> Response {
+    let user = match auth_user(&st, &headers, &method, None, false) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    if user.role != "admin" && user.username != "Ajith" {
+        return api_err(StatusCode::FORBIDDEN, "Finance access is not enabled for this Cloud account");
+    }
+    let allowed = match method {
+        Method::GET => path == "health",
+        Method::POST => matches!(path.as_str(),
+            "auth/register" | "auth/login" | "auth/claim" | "auth/recover" |
+            "auth/logout" | "auth/delete" | "sync" | "invites" |
+            "invites/accept" | "invites/revoke" | "documents"),
+        _ => false,
+    };
+    if !allowed || body.len() > 16 * 1024 * 1024 {
+        return api_err(StatusCode::BAD_REQUEST, "Invalid Finance request");
+    }
+    let app = match st.apps.get_app("cb0f064f0e") {
+        Ok(app) if app["name"] == "Alpha Finance" && app["port"] == 9102 => app,
+        _ => return api_err(StatusCode::SERVICE_UNAVAILABLE, "Finance service unavailable"),
+    };
+    let url = format!("http://127.0.0.1:{}/api/alpha-finance/v1/{}",
+        app["port"].as_i64().unwrap_or(0), path);
+    let upstream_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(method) => method,
+        Err(_) => return api_err(StatusCode::BAD_REQUEST, "Invalid method"),
+    };
+    let mut request = st.http_client.request(upstream_method, url).timeout(Duration::from_secs(45));
+    if !body.is_empty() {
+        request = request.header(header::CONTENT_TYPE.as_str(), "application/json").body(body);
+    }
+    match request.send().await {
+        Ok(response) => {
+            let status = StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let content_type = response.headers().get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_owned();
+            (status, [(header::CONTENT_TYPE, content_type)], Body::from_stream(response.bytes_stream())).into_response()
+        }
+        Err(_) => api_err(StatusCode::BAD_GATEWAY, "Finance service unavailable"),
+    }
+}
+
 // ============================================================================
 // ADMIN
 // ============================================================================
@@ -3970,6 +4019,7 @@ async fn main() {
     let cctv = CctvManager::new(db.clone(), storage.clone(), &cfg);
     cctv.start_scheduled_backups(&cfg.cctv);
     let apps = AppManager::new(db.clone(), &cfg);
+    apps.restore_autostart();
     let sync = SyncHub::new(db.clone());
     let jobs_mgr = JobManager::new(db.clone(), cfg_arc.clone(), sync.clone());
     let limiter = Arc::new(SlidingRateLimiter::new(cfg.server.rate_limit_login_per_min.max(1), 60));
@@ -4308,6 +4358,8 @@ async fn main() {
         .route("/api/apps/:app_id/env", put(env_hosted_app))
         .route("/api/apps/:app_id", delete(delete_hosted_app))
         .route("/api/apps/:app_id/:action", post(action_hosted_app))
+        .route("/api/finance/v1/*path", get(proxy_finance).post(proxy_finance)
+            .layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route("/hosted/:app_id/", get(proxy_hosted_app_root).post(proxy_hosted_app_root).put(proxy_hosted_app_root).delete(proxy_hosted_app_root))
         .route("/hosted/:app_id/*subpath", get(proxy_hosted_app).post(proxy_hosted_app).put(proxy_hosted_app).delete(proxy_hosted_app))
         .route("/api/admin/users", get(list_users).post(create_user))

@@ -200,6 +200,15 @@ impl AppManager {
                 return Ok(json!({ "id": app_id, "status": "running", "pid": ch.id() }));
             }
         }
+        #[cfg(unix)]
+        if let Some(pid) = app["pid"].as_i64().filter(|pid| *pid > 0) {
+            let expected = PathBuf::from(app["cwd"].as_str().unwrap_or("."));
+            if is_pid_alive(pid as u32) &&
+                std::fs::read_link(format!("/proc/{pid}/cwd")).ok().zip(expected.canonicalize().ok())
+                    .is_some_and(|(actual, expected)| actual == expected) {
+                return Ok(json!({"id":app_id,"status":"running","pid":pid}));
+            }
+        }
         let cwd = PathBuf::from(app["cwd"].as_str().unwrap_or("."));
         let _ = fs::create_dir_all(&cwd);
         let log_file = self.logs_dir.join(format!("{app_id}.log"));
@@ -242,15 +251,31 @@ impl AppManager {
         if let Some(mut ch) = procs.remove(app_id) {
             let _ = ch.kill();
             let _ = ch.wait();
-        } else if let Some(pid) = app["pid"].as_i64() {
+        } else if let Some(pid) = app["pid"].as_i64().filter(|pid| *pid > 0) {
             #[cfg(unix)]
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
+            {
+                let expected = PathBuf::from(app["cwd"].as_str().unwrap_or("."));
+                if std::fs::read_link(format!("/proc/{pid}/cwd")).ok().zip(expected.canonicalize().ok())
+                    .is_some_and(|(actual, expected)| actual == expected) {
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                }
             }
             let _ = pid;
         }
         let _ = self.db.lock().execute("UPDATE apps SET status='stopped', pid=NULL WHERE id=?", params![app_id]);
         Ok(json!({ "id": app_id, "status": "stopped" }))
+    }
+
+    pub fn restore_autostart(&self) {
+        for app in self.list_apps() {
+            if app["autostart"].as_i64() == Some(1) {
+                if let Some(id) = app["id"].as_str() {
+                    if let Err(error) = self.start_app(id) {
+                        tracing::warn!(app_id=id, %error, "Hosted app autostart failed");
+                    }
+                }
+            }
+        }
     }
 
     pub fn restart_app(&self, app_id: &str) -> Result<Value, String> {
