@@ -145,6 +145,7 @@ struct SyncInner {
     history: VecDeque<SyncEvent>,
     device_streams: HashMap<String, usize>,
     last_seq: i64,
+    last_prune_at: i64,
 }
 
 #[derive(Clone)]
@@ -191,15 +192,60 @@ impl SyncHub {
             (last, items)
         };
 
-        Self {
+        let hub = Self {
             db,
             tx,
             inner: Arc::new(Mutex::new(SyncInner {
                 history,
                 device_streams: HashMap::new(),
                 last_seq,
+                last_prune_at: 0,
             })),
+        };
+        let (pruned_devs, pruned_sess) = hub.prune_stale_devices(true);
+        if pruned_devs > 0 || pruned_sess > 0 {
+            tracing::info!(pruned_devs, pruned_sess, "Pruned expired sessions and stale sync devices on startup");
         }
+        hub
+    }
+
+    /// Removes expired sessions and orphaned/expired `sync_devices` rows that have no active SSE stream.
+    /// Throttled to once every 60s unless `force` is true.
+    pub fn prune_stale_devices(&self, force: bool) -> (usize, usize) {
+        let now = now_ts();
+        {
+            let mut inner = self.inner.lock();
+            if !force && now - inner.last_prune_at < 60 {
+                return (0, 0);
+            }
+            inner.last_prune_at = now;
+        }
+        let online_ids = self.online_device_ids();
+        let conn = self.db.lock();
+        let pruned_sess = conn
+            .execute("DELETE FROM sessions WHERE expires_at <= ?", params![now])
+            .unwrap_or(0);
+        let stale_ids: Vec<String> = conn
+            .prepare(
+                "SELECT d.device_id FROM sync_devices d \
+                 LEFT JOIN sessions s ON s.token_hash = d.session_token_hash \
+                 WHERE s.token_hash IS NULL OR s.expires_at <= ?",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![now], |r| r.get::<_, String>(0))
+                    .map(|it| it.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        let mut pruned_devs = 0usize;
+        for id in stale_ids {
+            if online_ids.contains(&id) {
+                continue;
+            }
+            if conn.execute("DELETE FROM sync_devices WHERE device_id = ?", params![id]).unwrap_or(0) > 0 {
+                pruned_devs += 1;
+            }
+        }
+        (pruned_devs, pruned_sess)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SyncEvent> {
@@ -533,6 +579,7 @@ impl SyncHub {
     }
 
     pub fn list_devices(&self, user_id: i64, is_admin: bool) -> Vec<Value> {
+        let _ = self.prune_stale_devices(false);
         let now = now_ts();
         let online_ids = self.online_device_ids();
         let stream_counts = self.inner.lock().device_streams.clone();
@@ -541,12 +588,14 @@ impl SyncHub {
             "SELECT d.device_id, d.user_id, d.device_name, d.device_type, d.browser, d.os_name, d.ip, d.last_tab, d.sync_cursor, d.last_seen_at, d.created_at, u.username, u.role, \
              CASE WHEN s.token_hash IS NOT NULL AND s.expires_at > ? THEN 1 ELSE 0 END AS session_active \
              FROM sync_devices d JOIN users u ON u.id = d.user_id LEFT JOIN sessions s ON s.token_hash = d.session_token_hash \
+             WHERE s.token_hash IS NOT NULL AND s.expires_at > ? \
              ORDER BY d.last_seen_at DESC LIMIT 40"
         } else {
             "SELECT d.device_id, d.user_id, d.device_name, d.device_type, d.browser, d.os_name, d.ip, d.last_tab, d.sync_cursor, d.last_seen_at, d.created_at, u.username, u.role, \
              CASE WHEN s.token_hash IS NOT NULL AND s.expires_at > ? THEN 1 ELSE 0 END AS session_active \
              FROM sync_devices d JOIN users u ON u.id = d.user_id LEFT JOIN sessions s ON s.token_hash = d.session_token_hash \
-             WHERE d.user_id = ? ORDER BY d.last_seen_at DESC LIMIT 40"
+             WHERE d.user_id = ? AND s.token_hash IS NOT NULL AND s.expires_at > ? \
+             ORDER BY d.last_seen_at DESC LIMIT 40"
         };
         let mut stmt = match conn.prepare(sql) {
             Ok(s) => s,
@@ -580,9 +629,9 @@ impl SyncHub {
             }))
         };
         let mut out: Vec<Value> = if is_admin {
-            stmt.query_map(params![now], mapper)
+            stmt.query_map(params![now, now], mapper)
         } else {
-            stmt.query_map(params![now, user_id], mapper)
+            stmt.query_map(params![now, user_id, now], mapper)
         }
         .map(|it| it.filter_map(Result::ok).collect())
         .unwrap_or_default();

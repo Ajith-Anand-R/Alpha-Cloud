@@ -531,6 +531,7 @@ async fn login(
         let _ = conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", params![now, uid]);
     }
     st.login_limiter.reset(&format!("login:{ip}"));
+    let _ = st.sync.prune_stale_devices(true);
     let did = dev_id(&headers, None).unwrap_or_else(|| format!("sess-{}", &tok_hash[..12]));
     let device = st.sync.upsert_device(&did, uid, Some(&tok_hash), ua, &ip, None, None, None);
     st.sync.publish("devices_updated", "devices", json!({"device_id": device["device_id"], "action": "login"}), &uname, Some(&did), None, true);
@@ -3672,11 +3673,28 @@ async fn auth_sessions_revoke(State(st): State<AppState>, headers: HeaderMap, Ax
     if prefix.len() < 8 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
         return api_err(StatusCode::BAD_REQUEST, "Invalid session id");
     }
-    match st.db.lock().execute(
-        "DELETE FROM sessions WHERE user_id=? AND token_hash LIKE ?",
-        params![u.id, format!("{prefix}%")],
-    ) {
-        Ok(revoked) => Json(json!({ "ok": true, "revoked": revoked })).into_response(),
+    let res = (|| -> rusqlite::Result<usize> {
+        let mut conn = st.db.lock();
+        let tx = conn.transaction()?;
+        let like = format!("{prefix}%");
+        let _ = tx.execute(
+            "DELETE FROM sync_devices WHERE user_id=? AND session_token_hash LIKE ?",
+            params![u.id, like],
+        )?;
+        let revoked = tx.execute(
+            "DELETE FROM sessions WHERE user_id=? AND token_hash LIKE ?",
+            params![u.id, like],
+        )?;
+        tx.commit()?;
+        Ok(revoked)
+    })();
+    match res {
+        Ok(revoked) => {
+            if revoked > 0 {
+                st.sync.publish("devices_updated", "devices", json!({"action": "revoke"}), &u.username, None, None, false);
+            }
+            Json(json!({ "ok": true, "revoked": revoked })).into_response()
+        }
         Err(err) => {
             tracing::error!(%err, "Session revocation failed");
             api_err(StatusCode::SERVICE_UNAVAILABLE, "Could not revoke session")

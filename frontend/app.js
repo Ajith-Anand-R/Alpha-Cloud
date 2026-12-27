@@ -769,6 +769,10 @@ function setSyncStatus(state, text) {
   if (txt) txt.textContent = text;
   if (sub) sub.textContent = state === 'live' ? `Live · ${onlineCnt} online` : (state === 'offline' ? 'Offline' : 'Syncing…');
   if (devState) devState.textContent = state === 'live' ? 'Connected live' : (state === 'offline' ? 'Offline mode' : 'Reconnecting…');
+  const drawerMeta = document.getElementById('drawerStreamMeta');
+  const stSeq = document.getElementById('settingsSyncMeta');
+  if (drawerMeta) drawerMeta.textContent = `SSE ${state.toUpperCase()} · seq #${syncSeq}`;
+  if (stSeq) stSeq.textContent = `${state.toUpperCase()} · seq #${syncSeq}`;
   updateOfflineBanner();
 }
 
