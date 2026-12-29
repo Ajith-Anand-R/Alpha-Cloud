@@ -3113,7 +3113,10 @@ async function loadCameras(refresh = true) {
   const ctrlCard = document.getElementById('camControlsCard');
   const evCard = document.getElementById('camEventsCard');
   const remoteCard = document.getElementById('camRemoteRecsCard');
-  if (currentUser?.role !== 'admin') {
+  const isAdmin = currentUser?.role === 'admin';
+  actions?.classList.toggle('hidden', !isAdmin);
+  ctrlCard?.classList.toggle('hidden', !isAdmin);
+  if (!currentUser) {
     actions?.classList.add('hidden');
     mainPanel?.classList.add('hidden');
     telemCard?.classList.add('hidden');
@@ -3122,9 +3125,9 @@ async function loadCameras(refresh = true) {
     remoteCard?.classList.add('hidden');
     hint?.classList.add('hidden');
     document.getElementById('camRecsBox').replaceChildren();
-    document.getElementById('camOnlineBadge').textContent = 'ADMIN';
+    document.getElementById('camOnlineBadge').textContent = 'AUTH';
     document.getElementById('camOnlineBadge').className = 'badge warn';
-    if (status) status.textContent = 'Live camera access and controls are available to administrators.';
+    if (status) status.textContent = 'Sign in to view Alpha Cam live feed and recordings.';
     return;
   }
   try {
@@ -3988,8 +3991,14 @@ async function loadCamRecordings() {
     const source = currentCamId;
     const d = await api(`/api/cctv/${encodeURIComponent(source)}/recordings`);
     if (source !== currentCamId) return;
-    const recs = d.recordings || [];
-    box.innerHTML = recs.map((r) => {
+    const allRecs = d.recordings || [];
+    const showBroken = !!document.getElementById('camShowBrokenChk')?.checked;
+    const brokenCount = allRecs.filter((r) => r.valid_video === false).length;
+    const recs = showBroken ? allRecs : allRecs.filter((r) => r.valid_video !== false);
+    const note = (!showBroken && brokenCount > 0)
+      ? `<div class="muted" style="padding:8px 14px;font-size:11.5px;border-top:1px solid var(--divider);">${brokenCount} broken legacy clip${brokenCount === 1 ? '' : 's'} hidden (pre-fix missing SPS/PPS). Check "Show legacy broken" to inspect or delete.</div>`
+      : '';
+    box.innerHTML = (recs.map((r) => {
       const contentUrl = r.local_file_id ? `/api/files/${encodeURIComponent(r.local_file_id)}/content` : '';
       const srcBadge = r.source_kind ? ` · ${r.source_kind}` : '';
       const warnBadge = r.valid_video === false ? ' <span class="badge danger" style="font-size:10px;padding:1px 6px;">BROKEN</span>' : '';
@@ -4003,10 +4012,10 @@ async function loadCamRecordings() {
         <div class="row-nowrap shrink-0" style="gap:6px;">
           ${contentUrl ? `<button type="button" class="btn sm primary" onclick="playCamClip('${escJs(contentUrl)}','${escJs(r.remote_filename)}','${escJs(meta)}')">Play</button>` : ''}
           ${contentUrl ? `<a class="btn sm ghost" href="${esc(contentUrl)}?download=true">DL</a>` : ''}
-          <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteCamRecording('${escJs(r.id)}','${escJs(r.remote_filename)}')" aria-label="Delete recording" title="Delete recording">${iconSvg('trash', 'ic ic-sm')}</button>
+          ${currentUser?.role === 'admin' ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteCamRecording('${escJs(r.id)}','${escJs(r.remote_filename)}')" aria-label="Delete recording" title="Delete recording">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
         </div>
       </div>`;
-    }).join('') || '<div class="empty-state" style="padding:24px;"><span>No archived recordings yet.</span></div>';
+    }).join('') || '<div class="empty-state" style="padding:24px;"><span>No playable archived recordings yet. Click ● Record to capture one.</span></div>') + note;
   } catch (_) {}
 }
 

@@ -886,8 +886,9 @@ impl CctvManager {
         let cinfo = codec_info.clone();
 
         let (rec_id, file_id) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+            // Store camera recordings as "shared" so all authenticated Alpha Cloud users can play them.
             let stored = storage.finalize_staged_file(
-                &directory, &fname, &use_path, "auto", None, "private", None, false,
+                &directory, &fname, &use_path, "auto", None, "shared", None, false,
             )?;
             let fid = stored["id"]
                 .as_str()
@@ -935,6 +936,11 @@ impl CctvManager {
     }
 
     pub fn start_scheduled_backups(&self, cfg: &CctvConfig) {
+        // One-shot background audit to flag legacy broken MP4s missing SPS/PPS headers
+        let audit_mgr = self.clone();
+        tokio::task::spawn_blocking(move || {
+            audit_mgr.audit_untagged_recordings();
+        });
         if cfg.backup_interval_seconds == 0 {
             return;
         }
@@ -1202,6 +1208,48 @@ impl CctvManager {
             )
             .map_err(|e| e.to_string())?;
         Ok(true)
+    }
+
+    /// Checks legacy `cctv_recordings` rows lacking `codec_info` and flags broken empty-`avcC` MP4s.
+    pub fn audit_untagged_recordings(&self) {
+        let rows: Vec<(String, String, String)> = self
+            .db
+            .lock()
+            .prepare(
+                "SELECT cr.id, f.volume_id, f.rel_path FROM cctv_recordings cr \
+                 JOIN files f ON f.id = cr.local_file_id \
+                 WHERE cr.local_file_id IS NOT NULL AND cr.codec_info IS NULL LIMIT 500",
+            )
+            .and_then(|mut st| {
+                let rs = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                Ok(rs.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        let mut flagged = 0usize;
+        for (rid, vid, rel) in rows {
+            let Ok(phys) = self.storage.resolve_physical_path(&vid, &rel) else {
+                continue;
+            };
+            match check_file_avcc(&phys) {
+                Some(false) => {
+                    let _ = self.db.lock().execute(
+                        "UPDATE cctv_recordings SET valid_video=0, codec_info='Broken legacy MP4 (missing SPS/PPS)' WHERE id=?",
+                        params![rid],
+                    );
+                    flagged += 1;
+                }
+                Some(true) => {
+                    let _ = self.db.lock().execute(
+                        "UPDATE cctv_recordings SET valid_video=1, codec_info='h264 (avcC ok)' WHERE id=?",
+                        params![rid],
+                    );
+                }
+                None => {}
+            }
+        }
+        if flagged > 0 {
+            warn!(flagged, "Flagged broken legacy Alpha Cam recordings missing SPS/PPS");
+        }
     }
 
     pub fn list_archived_recordings(&self, cam_id: &str) -> Vec<Value> {
@@ -1544,7 +1592,8 @@ mod tests {
             std::fs::read(volume.join(copy.trim_start_matches('/'))).unwrap(),
             CLIP
         );
-        assert!(!storage.can_access(
+        // All authenticated household users can view shared camera recordings
+        assert!(storage.can_access(
             records[0]["local_file_id"].as_str().unwrap(),
             42,
             false,

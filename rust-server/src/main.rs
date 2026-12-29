@@ -2059,7 +2059,7 @@ async fn delete_album(
 // ============================================================================
 
 async fn list_cameras(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     let mut cams = st.cctv.list_cameras();
     if q.get("refresh").map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false) {
         for c in &cams {
@@ -2200,7 +2200,7 @@ async fn cam_ingest_recording(
 }
 
 async fn cam_record_start(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
-    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let b = match body { Ok(Json(v)) => v, Err(_) => json!({}) };
     let requested = b.get("delivery").and_then(|v| v.as_str()).unwrap_or("save_and_upload");
     let mut delivery = if requested == "live_stream" { "live_stream" } else { "save_and_upload" };
@@ -2249,7 +2249,7 @@ async fn cam_record_start(State(st): State<AppState>, headers: HeaderMap, AxPath
 }
 
 async fn cam_record_stop(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>) -> Response {
-    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     // Stop live FFmpeg recording if active
     if st.cctv.live_record_info(&cam_id).await.is_some() {
         match st.cctv.stop_live_recording(&cam_id).await {
@@ -2315,7 +2315,7 @@ async fn set_cam_retention(State(st): State<AppState>, headers: HeaderMap, AxPat
 }
 
 async fn cam_status(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     Json(st.cctv.poll_status(&cam_id).await).into_response()
 }
 
@@ -2339,7 +2339,7 @@ async fn control_cam(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_
 }
 
 async fn cam_snapshot(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     match st.cctv.request_camera(&cam_id, "/snapshot.jpg", reqwest::Method::GET, None, None, Some(std::time::Duration::from_secs(6))).await {
         Ok(resp) if resp.status().is_success() => match resp.bytes().await {
             Ok(bytes) => (
@@ -2358,7 +2358,7 @@ async fn cam_snapshot(State(st): State<AppState>, headers: HeaderMap, AxPath(cam
 }
 
 async fn cam_stream(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     // timeout=None disables total-body cutoff so live MJPEG streams stay open
     match st.cctv.request_camera(&cam_id, "/stream/mjpeg", reqwest::Method::GET, None, None, None).await {
         Ok(resp) if resp.status().is_success() => {
@@ -2384,7 +2384,7 @@ async fn cam_stream(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_i
 }
 
 async fn cam_webrtc_offer(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
     match st.cctv.request_camera_json(&cam_id, "/api/webrtc/offer", reqwest::Method::POST, Some(b), std::time::Duration::from_secs(12)).await {
         Ok(v) => Json(v).into_response(),
@@ -2393,7 +2393,7 @@ async fn cam_webrtc_offer(State(st): State<AppState>, headers: HeaderMap, AxPath
 }
 
 async fn cam_webrtc_ice(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
     match st.cctv.request_camera_json(&cam_id, "/api/webrtc/ice", reqwest::Method::POST, Some(b), std::time::Duration::from_secs(6)).await {
         Ok(v) => Json(v).into_response(),
@@ -2402,7 +2402,7 @@ async fn cam_webrtc_ice(State(st): State<AppState>, headers: HeaderMap, AxPath(c
 }
 
 async fn cam_webrtc_close(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::DELETE, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::DELETE, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     let sid = q.get("id").map(|s| s.as_str()).unwrap_or("");
     if sid.is_empty() || sid.len() > 128 {
         return api_err(StatusCode::BAD_REQUEST, "Invalid session ID");
@@ -2518,7 +2518,7 @@ async fn cam_pair_create(State(st): State<AppState>, headers: HeaderMap, AxPath(
 }
 
 async fn cam_events(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     match st.cctv.request_camera_json(&cam_id, "/api/events", reqwest::Method::GET, None, std::time::Duration::from_secs(6)).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
@@ -2526,7 +2526,7 @@ async fn cam_events(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_i
 }
 
 async fn cam_event_snapshot(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     let name = q.get("name").map(|s| s.as_str()).unwrap_or("");
     if !CctvManager::is_valid_snapshot_name(name) {
         return api_err(StatusCode::BAD_REQUEST, "Invalid snapshot filename");
@@ -2550,7 +2550,7 @@ async fn cam_event_snapshot(State(st): State<AppState>, headers: HeaderMap, AxPa
 }
 
 async fn cam_remote_recordings(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     match st.cctv.request_camera_json(&cam_id, "/api/recordings", reqwest::Method::GET, None, std::time::Duration::from_secs(8)).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
@@ -2558,7 +2558,7 @@ async fn cam_remote_recordings(State(st): State<AppState>, headers: HeaderMap, A
 }
 
 async fn cam_remote_recording_download(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     let file = q.get("file").map(|s| s.as_str()).unwrap_or("");
     if !CctvManager::is_valid_recording_path(file) {
         return api_err(StatusCode::BAD_REQUEST, "Invalid recording path");
@@ -2603,7 +2603,7 @@ async fn cam_remote_recording_delete(State(st): State<AppState>, headers: Header
 }
 
 async fn sync_cam_recordings(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>) -> Response {
-    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
     match st.cctv.sync_recordings(&cam_id).await {
         Ok(res) => {
             st.db.audit(&u.username, "cctv_backup", "ok", Some(&cam_id), Some(&client_ip(&headers, None)), None);
@@ -2615,7 +2615,7 @@ async fn sync_cam_recordings(State(st): State<AppState>, headers: HeaderMap, AxP
 }
 
 async fn list_cam_recordings(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     Json(json!({ "recordings": st.cctv.list_archived_recordings(&cam_id) })).into_response()
 }
 
