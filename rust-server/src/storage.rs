@@ -73,11 +73,9 @@ fn detect_fs_type(path: &Path) -> String {
         let mut it = line.split_whitespace();
         let (Some(_), Some(mnt), Some(fstype)) = (it.next(), it.next(), it.next()) else { continue };
         let prefix = if mnt == "/" { "/".to_string() } else { format!("{}/", mnt.trim_end_matches('/')) };
-        if target_s.as_ref() == mnt || target_s.starts_with(&prefix) {
-            if mnt.len() > best_mnt.len() {
-                best_mnt = mnt;
-                best_fs = fstype;
-            }
+        if (target_s.as_ref() == mnt || target_s.starts_with(&prefix)) && mnt.len() > best_mnt.len() {
+            best_mnt = mnt;
+            best_fs = fstype;
         }
     }
     best_fs.to_string()
@@ -237,7 +235,8 @@ impl StorageManager {
             }
         }
 
-        let mut probed: Vec<(StorageRootCfg, bool, bool, i64, i64, String, i64, String)> = Vec::with_capacity(configured.len());
+        type ProbedVolume = (StorageRootCfg, bool, bool, i64, i64, String, i64, String);
+        let mut probed: Vec<ProbedVolume> = Vec::with_capacity(configured.len());
         for root in &configured {
             let raw_path = Path::new(&root.path);
             let parent_exists = raw_path.parent().map(|p| p.exists()).unwrap_or(raw_path.exists());
@@ -649,7 +648,8 @@ impl StorageManager {
         let now = now_ts();
         // Look up existing record & archive its physical file BEFORE overwriting `phys`
         // (CRITICAL: never hold self.db.lock() during fs::copy or zstd compression!)
-        let existing: Option<(String, String, String, i64, Option<String>, i64, String)> = self
+        type ExistingFileRow = (String, String, String, i64, Option<String>, i64, String);
+        let existing: Option<ExistingFileRow> = self
             .db
             .lock()
             .query_row(
@@ -668,7 +668,8 @@ impl StorageManager {
             _ => false,
         };
 
-        let mut archived_ver: Option<(String, i64, String, String, i64, Option<String>, i64)> = None;
+        type ArchivedVersionRow = (String, i64, String, String, i64, Option<String>, i64);
+        let mut archived_ver: Option<ArchivedVersionRow> = None;
         if let Some((ref id, ref old_vid, ref old_rel, old_size, ref old_sha, old_ver, _)) = existing {
             if should_archive {
                 let old_vol_opt: Option<String> = self
@@ -1020,10 +1021,7 @@ impl StorageManager {
         if let Some(lvl) = explicit {
             return if need_write { matches!(lvl.as_str(), "write" | "admin") } else { true };
         }
-        if visibility == "shared" {
-            return true;
-        }
-        false
+        visibility == "shared"
     }
 
     pub fn set_owner_and_visibility(&self, file_id: &str, owner_id: Option<i64>, visibility: &str) -> Result<(), String> {
@@ -1390,6 +1388,7 @@ impl StorageManager {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn empty_trash(&self) -> Result<usize, String> {
         let ids: Vec<String> = self
             .db

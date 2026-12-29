@@ -203,6 +203,7 @@ impl CctvManager {
         Ok(source)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_camera(
         &self,
         cam_id: &str,
@@ -366,7 +367,7 @@ impl CctvManager {
         let Some((folder, filename)) = file.rsplit_once('/') else {
             return false;
         };
-        if folder.is_empty()
+        !(folder.is_empty()
             || filename.is_empty()
             || folder.contains(['.', '\\', '/'])
             || filename.contains(['\\', '/'])
@@ -377,11 +378,7 @@ impl CctvManager {
             || !filename
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-            || !filename.ends_with(".mp4")
-        {
-            return false;
-        }
-        true
+            || !filename.ends_with(".mp4"))
     }
 
     pub fn is_valid_recording_filename(filename: &str) -> bool {
@@ -1018,7 +1015,7 @@ impl CctvManager {
                             let mult = 1u64.checked_shl((*streak - 1).min(4)).unwrap_or(16);
                             let wait = (base_interval.saturating_mul(mult as u32)).min(Duration::from_secs(900));
                             next_attempt.insert(id.clone(), now + wait);
-                            if *streak == 1 || *streak % 6 == 0 {
+                            if *streak == 1 || (*streak).is_multiple_of(6) {
                                 warn!(camera_id = %id, streak = *streak, next_retry_s = wait.as_secs(), %error, "Alpha Cam backup deferred");
                             }
                         }

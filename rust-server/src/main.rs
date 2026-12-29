@@ -439,7 +439,8 @@ async fn login(
     let username = match req_str(&b, "username", 1, 64) { Ok(s) => s, Err(r) => return r };
     let password = match req_str(&b, "password", 1, 256) { Ok(s) => s, Err(r) => return r };
 
-    let user_row: Option<(i64, String, String, String, i64, Option<String>, i64, Option<i64>)> = st
+    type LoginUserRow = (i64, String, String, String, i64, Option<String>, i64, Option<i64>);
+    let user_row: Option<LoginUserRow> = st
         .db
         .read()
         .query_row(
@@ -1268,14 +1269,14 @@ async fn upload_chunk(
     if offset != rx {
         return api_err(StatusCode::CONFLICT, format!("Offset mismatch: expected {rx}"));
     }
-    let max_chunk = (st.cfg.upload.max_chunk_mb.max(4) * 1024 * 1024) as usize;
+    let max_chunk = st.cfg.upload.max_chunk_mb.max(4) * 1024 * 1024;
     if body.len() > max_chunk || offset + (body.len() as i64) > total_size {
         return api_err(StatusCode::PAYLOAD_TOO_LARGE, "Chunk exceeds allowed size or declared total_size");
     }
     let tp_w = temp_path.clone();
     let body_w = body.clone();
     let write_res = tokio::task::spawn_blocking(move || {
-        let mut f = OpenOptions::new().create(true).read(true).write(true).open(&tp_w).map_err(|e| e.to_string())?;
+        let mut f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&tp_w).map_err(|e| e.to_string())?;
         f.seek(SeekFrom::Start(offset as u64)).map_err(|_| "Chunk seek failed".to_string())?;
         f.write_all(&body_w).map_err(|_| "Chunk write failed".to_string())?;
         Ok::<(), String>(())

@@ -399,6 +399,7 @@ impl VaultManager {
         Ok(json!({ "ok": ok, "actual_sha256": actual, "expected_sha256": exp_sha, "detail": detail }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn decrypt_chat_preview(
         &self,
         item_id: &str,

@@ -301,6 +301,7 @@ impl SyncHub {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn publish(
         &self,
         event_type: &str,

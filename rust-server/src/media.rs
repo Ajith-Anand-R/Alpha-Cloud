@@ -910,7 +910,7 @@ impl MediaManager {
             })
             .filter(|(s, _)| *s > 0)
             .collect();
-        rec_scored.sort_by(|a, b| b.0.cmp(&a.0));
+        rec_scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         let recommended: Vec<Value> = rec_scored.into_iter().take(12).map(|(_, v)| v).collect();
 
         // Group episodes into series cards
@@ -1141,6 +1141,7 @@ impl MediaManager {
         Ok(json!({ "ok": true, "rating": rating }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_markers(
         &self,
         media_id: &str,

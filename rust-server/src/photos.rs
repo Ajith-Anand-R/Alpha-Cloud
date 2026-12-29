@@ -68,7 +68,9 @@ fn parse_gps_coord(field: &exif::Field, ref_str: Option<&str>) -> Option<f64> {
     None
 }
 
-fn read_exif_meta(phys: &Path) -> (Option<String>, Option<String>, Option<i64>, u32, Option<f64>, Option<f64>) {
+type ExifMeta = (Option<String>, Option<String>, Option<i64>, u32, Option<f64>, Option<f64>);
+
+fn read_exif_meta(phys: &Path) -> ExifMeta {
     let Ok(file) = File::open(phys) else { return (None, None, None, 1, None, None) };
     let mut reader = BufReader::new(file);
     let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
@@ -213,7 +215,7 @@ impl PhotoManager {
                     }
                     // Fast header-only dimensions read first (zero pixel allocation!)
                     if let Ok(dims) = ImageReader::open(&phys).and_then(|r| r.with_guessed_format()).map_err(|_| ()).and_then(|r| r.into_dimensions().map_err(|_| ())) {
-                        if matches!(orientation, 5 | 6 | 7 | 8) {
+                        if matches!(orientation, 5..=8) {
                             width = Some(dims.1 as i64);
                             height = Some(dims.0 as i64);
                         } else {
