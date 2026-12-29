@@ -671,4 +671,39 @@ fn run_migrations(conn: &Connection) {
         "UPDATE cctv_cameras SET auto_delete_days = 180 WHERE auto_delete_days IS NULL OR auto_delete_days <= 0",
         [],
     );
+
+    // Persistent device name aliases — survives session expiry and device pruning
+    let _ = conn.execute(
+        "CREATE TABLE IF NOT EXISTS device_aliases (
+            device_id TEXT PRIMARY KEY,
+            custom_name TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        [],
+    );
+    // Preserve any existing custom names that aren't generic "Browser on OS" defaults
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO device_aliases (device_id, custom_name, updated_at)
+         SELECT device_id, device_name, last_seen_at FROM sync_devices
+         WHERE device_name NOT LIKE '% on %' AND TRIM(device_name) != ''",
+        [],
+    );
+    // Clean up any existing generic "Browser on OS" rows immediately
+    let _ = conn.execute(
+        "UPDATE sync_devices SET device_name = COALESCE(
+            (SELECT custom_name FROM device_aliases WHERE device_aliases.device_id = sync_devices.device_id),
+            CASE
+                WHEN os_name = 'Windows' THEN 'Windows PC'
+                WHEN os_name = 'macOS' THEN 'Mac'
+                WHEN os_name = 'Linux' THEN 'Linux PC'
+                WHEN os_name = 'ChromeOS' THEN 'Chromebook'
+                WHEN os_name = 'iPhone' THEN 'iPhone'
+                WHEN os_name = 'iPad' THEN 'iPad'
+                WHEN os_name LIKE 'Android%' THEN os_name || ' Phone'
+                ELSE 'Device'
+            END
+        )
+        WHERE device_name LIKE '% on %'",
+        [],
+    );
 }

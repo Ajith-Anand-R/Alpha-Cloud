@@ -726,6 +726,7 @@
               <button type="button" class="sm" id="cctvTalkBtn" onclick="toggleCctvTalk()">Talk</button>
               <button type="button" class="sm" onclick="snapCctv()">Snapshot</button>
               <button type="button" class="sm" id="cctvFlipBtn" onclick="camControl('switch_camera')">Flip</button>
+              <button type="button" class="sm" id="cctvRotateBtn" onclick="cycleCamRotation()" title="Rotate live view &amp; playback">↻ Rotate 0°</button>
               <button type="button" class="sm" id="cctvTorchBtn" onclick="camControl('toggle_torch')">Torch</button>
               <button type="button" class="sm" id="cctvNightBtn" onclick="camControl('set_night_mode')">Night</button>
               <button type="button" class="sm" onclick="camControl('request_keyframe')">Keyframe</button>
@@ -768,7 +769,15 @@
                   <button type="button" class="chip" data-evf="tamper" onclick="setCamEventFilter('tamper')">Tamper</button>
                 </div>
               </div>
-              <button type="button" class="ghost sm" onclick="loadCamEvents()">Refresh</button>
+              <div class="row" style="gap:6px;">
+                <label id="camEventsSelAllWrap" class="muted" style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;">
+                  <input type="checkbox" id="camEventsSelectAll" onchange="toggleSelectAllCamEvents(this.checked)" />
+                  All
+                </label>
+                <button type="button" class="sm danger hidden" id="camEventsBatchDelBtn" onclick="batchDeleteCamEvents()">Delete (0)</button>
+                <button type="button" class="sm hidden" id="camEventsClearAllBtn" style="color:var(--danger-text);" onclick="clearAllCamEvents()">Clear All</button>
+                <button type="button" class="ghost sm" onclick="loadCamEvents()">Refresh</button>
+              </div>
             </div>
             <div id="camEventsBox" class="cctv-events-grid"></div>
           </div>
@@ -2016,7 +2025,7 @@
   <script src="/static/vendor/hls.min.js?v=1"></script>
   <script src="/static/upload_engine.js?v=4"></script>
   <script src="/static/v6_ui.js?v=2"></script>
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/app.js?v=22"></script>
   <script src="/static/client_backup.js?v=2"></script>
 </body>
 </html>

@@ -7,6 +7,7 @@
 
 const STORAGE_KEYS = {
   deviceId: 'alpha_cloud_device_id',
+  deviceName: 'alpha_cloud_device_name',
   theme: 'alpha_cloud_theme',
   prefs: 'alpha_cloud_prefs',
   syncSeq: 'alpha_cloud_sync_seq',
@@ -1373,10 +1374,16 @@ function switchTab(tab, opts = {}) {
   }
 
   if (currentUser) {
+    const savedDevName = localStorage.getItem(STORAGE_KEYS.deviceName) || '';
     api('/api/sync/devices/ping', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_id: deviceId, active_tab: tab, sync_cursor: syncSeq }),
+      body: JSON.stringify({
+        device_id: deviceId,
+        active_tab: tab,
+        sync_cursor: syncSeq,
+        ...(savedDevName && !savedDevName.includes(' on ') ? { device_name: savedDevName } : {}),
+      }),
     }).catch(() => {});
   }
 
@@ -1434,7 +1441,10 @@ function renderDevices() {
   const onlineCnt = devicesList.filter((d) => d.online).length;
   const totalCnt = devicesList.length;
   const me = devicesList.find((d) => d.device_id === deviceId);
-  const myName = me ? me.device_name : 'This Device';
+  const myName = me ? me.device_name : (localStorage.getItem(STORAGE_KEYS.deviceName) || 'This Device');
+  if (me && me.device_name && !me.device_name.includes(' on ')) {
+    localStorage.setItem(STORAGE_KEYS.deviceName, me.device_name);
+  }
 
   const devLabel = document.getElementById('thisDeviceLabel');
   const stDevName = document.getElementById('settingsDeviceName');
@@ -1555,11 +1565,13 @@ async function renameDevice(id, oldName) {
   });
   if (!res || !res.name.trim()) return;
   try {
+    const trimmed = res.name.trim();
     await api(`/api/sync/devices/${encodeURIComponent(id)}/rename`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_name: res.name.trim() }),
+      body: JSON.stringify({ device_name: trimmed }),
     });
+    if (id === deviceId) localStorage.setItem(STORAGE_KEYS.deviceName, trimmed);
     toast('Device renamed', 'ok');
     loadDevices();
   } catch (e) {
@@ -3254,11 +3266,16 @@ function renderCameraState(cam) {
       : (!cam.configured ? 'Source disabled in config' : !cam.has_credentials ? 'Save camera credentials to connect' : 'Camera offline');
   }
 
-  const rot = `rotate(${st.rotationDegrees || 0}deg)`;
+  const deg = Number(st.rotationDegrees || 0);
+  const rot = `rotate(${deg}deg)`;
   const img = document.getElementById('cctvImg');
   const vid = document.getElementById('cctvRtcVideo');
+  const ply = document.getElementById('camPlayerVideo');
   if (img) img.style.transform = rot;
   if (vid) vid.style.transform = rot;
+  if (ply) ply.style.transform = rot;
+  const rotBtn = document.getElementById('cctvRotateBtn');
+  if (rotBtn) rotBtn.textContent = `↻ Rotate ${deg}°`;
 
   const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   setText('camKpiFps', isOnline ? `${st.liveFps || 0} fps / ${st.liveBitrateKbps || 0} kbps (drop ${st.droppedFrames || 0})` : '--');
@@ -3872,24 +3889,120 @@ function setCamEventFilter(mode) {
   renderCamEvents();
 }
 
-function renderCamEvents() {
-  const box = document.getElementById('camEventsBox');
-  if (!box || !currentCamId) { if (box) box.innerHTML = ''; return; }
-  const source = currentCamId;
-  const evs = (lastCamEventsCache || []).filter((ev) => {
+let camEventsSelected = new Set();
+
+function getFilteredCamEvents() {
+  return (lastCamEventsCache || []).filter((ev) => {
     const t = String(ev.type || '').toLowerCase();
     if (camEventFilter === 'all') return true;
     if (camEventFilter === 'motion') return t.includes('motion');
     if (camEventFilter === 'tamper') return t.includes('tamper');
     if (camEventFilter === 'ai') return !t.includes('motion') && !t.includes('tamper');
     return true;
-  }).slice(0, 16);
+  }).slice(0, 24);
+}
+
+function updateCamEventsBatchUi() {
+  const isAdmin = currentUser?.role === 'admin';
+  const hasAny = (lastCamEventsCache || []).length > 0;
+  document.getElementById('camEventsSelAllWrap')?.classList.toggle('hidden', !isAdmin || !hasAny);
+  document.getElementById('camEventsClearAllBtn')?.classList.toggle('hidden', !isAdmin || !hasAny);
+  const delBtn = document.getElementById('camEventsBatchDelBtn');
+  if (delBtn) {
+    const n = camEventsSelected.size;
+    delBtn.classList.toggle('hidden', !isAdmin || n === 0);
+    delBtn.textContent = `Delete (${n})`;
+  }
+}
+
+function toggleCamEventSelect(id, checked) {
+  const num = Number(id);
+  if (checked) camEventsSelected.add(num);
+  else camEventsSelected.delete(num);
+  updateCamEventsBatchUi();
+}
+
+function toggleSelectAllCamEvents(checked) {
+  const visible = getFilteredCamEvents();
+  if (checked) visible.forEach((ev) => camEventsSelected.add(Number(ev.id)));
+  else visible.forEach((ev) => camEventsSelected.delete(Number(ev.id)));
+  renderCamEvents();
+}
+
+async function batchDeleteCamEvents() {
+  if (!currentCamId || !camEventsSelected.size) return;
+  const ids = Array.from(camEventsSelected);
+  const ok = await confirmModal({
+    title: `Delete ${ids.length} Event${ids.length === 1 ? '' : 's'}?`,
+    message: `Permanently delete ${ids.length} selected motion/AI event${ids.length === 1 ? '' : 's'} and snapshot image${ids.length === 1 ? '' : 's'} from Alpha Cam?`,
+    confirmText: 'Delete Selected',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/events/batch-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    });
+    toast(`Deleted ${res.deleted || 0} event(s)`, 'ok');
+    loadCamEvents();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function clearAllCamEvents() {
+  if (!currentCamId) return;
+  const ok = await confirmModal({
+    title: 'Clear All Events & Images?',
+    message: 'Permanently delete all motion & AI events and snapshot images stored on Alpha Cam?',
+    confirmText: 'Clear All',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/events?all=true`, { method: 'DELETE' });
+    toast(`Cleared ${res.deleted || 0} event(s)`, 'ok');
+    loadCamEvents();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+function cycleCamRotation() {
+  if (!currentCamId) return;
+  const cur = Number(lastCamStatus?.rotationDegrees || 0);
+  const next = (cur + 90) % 360;
+  if (lastCamStatus) lastCamStatus.rotationDegrees = next;
+  const src = cameraBackupSources.find((c) => c.id === currentCamId);
+  if (src?.status) src.status.rotationDegrees = next;
+  const rot = `rotate(${next}deg)`;
+  ['cctvImg', 'cctvRtcVideo', 'camPlayerVideo'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.style.transform = rot;
+  });
+  const btn = document.getElementById('cctvRotateBtn');
+  if (btn) btn.textContent = `↻ Rotate ${next}°`;
+  const sel = document.getElementById('camRotSel');
+  if (sel) sel.value = String(next);
+  camControl('set_params', { rotationDegrees: next });
+  toast(`Camera rotated to ${next}°`, 'ok');
+}
+
+function renderCamEvents() {
+  const box = document.getElementById('camEventsBox');
+  if (!box || !currentCamId) { if (box) box.innerHTML = ''; updateCamEventsBatchUi(); return; }
+  const source = currentCamId;
+  const isAdmin = currentUser?.role === 'admin';
+  const evs = getFilteredCamEvents();
   box.innerHTML = evs.map((ev) => {
     const snapUrl = ev.snapshotFile
       ? `/api/cctv/${encodeURIComponent(source)}/events/snapshot?name=${encodeURIComponent(ev.snapshotFile)}`
       : '';
+    const eid = Number(ev.id);
+    const chk = isAdmin
+      ? `<label style="position:absolute;top:6px;left:6px;z-index:2;background:rgba(0,0,0,0.62);border-radius:6px;padding:3px 5px;display:flex;align-items:center;cursor:pointer;"><input type="checkbox" ${camEventsSelected.has(eid) ? 'checked' : ''} onchange="toggleCamEventSelect(${eid},this.checked)" aria-label="Select event ${eid}" /></label>`
+      : '';
     return `
-      <div class="cctv-ev-card">
+      <div class="cctv-ev-card" style="position:relative;">
+        ${chk}
         ${snapUrl ? `<a href="${esc(snapUrl)}" target="_blank" rel="noopener"><img src="${esc(snapUrl)}" alt="${esc(ev.type)}" loading="lazy" /></a>` : ''}
         <div class="cctv-ev-body">
           <div class="item-title">${esc((ev.type || 'event').toUpperCase())}</div>
@@ -3898,6 +4011,7 @@ function renderCamEvents() {
         </div>
       </div>`;
   }).join('') || '<div class="empty-state" style="padding:24px;grid-column:1/-1;"><span>No matching motion or AI events.</span></div>';
+  updateCamEventsBatchUi();
 }
 
 async function toggleCctvRecord() {
@@ -4008,6 +4122,7 @@ function playCamClip(url, title, meta = '') {
     }
   };
   vid.src = url;
+  vid.style.transform = `rotate(${Number(lastCamStatus?.rotationDegrees || 0)}deg)`;
   modal.classList.remove('hidden');
   vid.play().catch(() => {});
 }
@@ -4027,6 +4142,9 @@ async function loadCamEvents() {
     const d = await api(`/api/cctv/${encodeURIComponent(source)}/events`);
     if (source !== currentCamId) return;
     lastCamEventsCache = d.events || [];
+    camEventsSelected.clear();
+    const selAll = document.getElementById('camEventsSelectAll');
+    if (selAll) selAll.checked = false;
     renderCamEvents();
   } catch (e) {
     if (source !== currentCamId) return;

@@ -80,11 +80,22 @@ pub fn parse_user_agent(ua: &str) -> ParsedUa {
         "Device".to_string()
     };
 
+    let default_name = match os_name.as_str() {
+        "Windows" => "Windows PC".to_string(),
+        "macOS" => "Mac".to_string(),
+        "Linux" => "Linux PC".to_string(),
+        "ChromeOS" => "Chromebook".to_string(),
+        "iPhone" => "iPhone".to_string(),
+        "iPad" => "iPad".to_string(),
+        other if other.starts_with("Android") => format!("{other} Phone"),
+        _ => "Device".to_string(),
+    };
+
     ParsedUa {
         device_type: device_type.to_string(),
         browser: browser.to_string(),
-        os_name: os_name.clone(),
-        default_name: format!("{browser} on {os_name}"),
+        os_name,
+        default_name,
     }
 }
 
@@ -519,8 +530,30 @@ impl SyncHub {
             }
         }
 
+        let alias_name: Option<String> = conn
+            .query_row(
+                "SELECT custom_name FROM device_aliases WHERE device_id = ?",
+                params![clean_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+
         if let Some((_, ex_name, ex_tab, ex_cur)) = existing {
-            let save_name = if clean_name.is_empty() { ex_name } else { clean_name };
+            let save_name = if let Some(alias) = alias_name.filter(|s| !s.trim().is_empty()) {
+                alias
+            } else if !clean_name.is_empty() && !clean_name.contains(" on ") {
+                let _ = conn.execute(
+                    "INSERT INTO device_aliases (device_id, custom_name, updated_at) VALUES (?, ?, ?) \
+                     ON CONFLICT(device_id) DO UPDATE SET custom_name=excluded.custom_name, updated_at=excluded.updated_at",
+                    params![clean_id, clean_name, now],
+                );
+                clean_name
+            } else if ex_name.contains(" on ") {
+                parsed.default_name.clone()
+            } else {
+                ex_name
+            };
             let save_tab = if clean_tab.is_empty() { ex_tab } else { clean_tab };
             let save_cur = sync_cursor.unwrap_or(ex_cur);
             let _ = conn.execute(
@@ -532,7 +565,18 @@ impl SyncHub {
                 ],
             );
         } else {
-            let save_name = if clean_name.is_empty() { parsed.default_name } else { clean_name };
+            let save_name = if let Some(alias) = alias_name.filter(|s| !s.trim().is_empty()) {
+                alias
+            } else if !clean_name.is_empty() && !clean_name.contains(" on ") {
+                let _ = conn.execute(
+                    "INSERT INTO device_aliases (device_id, custom_name, updated_at) VALUES (?, ?, ?) \
+                     ON CONFLICT(device_id) DO UPDATE SET custom_name=excluded.custom_name, updated_at=excluded.updated_at",
+                    params![clean_id, clean_name, now],
+                );
+                clean_name
+            } else {
+                parsed.default_name
+            };
             let save_tab = if clean_tab.is_empty() { "overview".to_string() } else { clean_tab };
             let save_cur = sync_cursor.unwrap_or(cur_seq);
             let _ = conn.execute(
@@ -670,6 +714,11 @@ impl SyncHub {
                 return Err((403, "Cannot rename another user's device".into()));
             }
             let _ = conn.execute("UPDATE sync_devices SET device_name = ? WHERE device_id = ?", params![clean, device_id]);
+            let _ = conn.execute(
+                "INSERT INTO device_aliases (device_id, custom_name, updated_at) VALUES (?, ?, ?) \
+                 ON CONFLICT(device_id) DO UPDATE SET custom_name=excluded.custom_name, updated_at=excluded.updated_at",
+                params![device_id, clean, now_ts()],
+            );
             conn.query_row(
                 "SELECT d.device_id, d.user_id, d.device_name, d.device_type, d.browser, d.os_name, d.ip, d.last_tab, d.last_seen_at, u.username \
                  FROM sync_devices d JOIN users u ON u.id = d.user_id WHERE d.device_id = ?",

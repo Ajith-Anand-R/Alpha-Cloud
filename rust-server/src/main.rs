@@ -2601,6 +2601,33 @@ async fn cam_events(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_i
     }
 }
 
+async fn batch_delete_cam_events(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
+    match st.cctv.request_camera_json(&cam_id, "/api/events/batch-delete", reqwest::Method::POST, Some(b), std::time::Duration::from_secs(10)).await {
+        Ok(v) => {
+            st.db.audit(&u.username, "cctv_events_batch_delete", "ok", Some(&cam_id), Some(&client_ip(&headers, None)), None);
+            st.sync.publish("cctv_updated", "cctv", json!({"camera_id": cam_id, "action": "events_deleted"}), &u.username, dev_id(&headers, None).as_deref(), None, true);
+            Json(v).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn delete_cam_events_all(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::DELETE, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let qs = if q.get("all").map(|s| s == "true").unwrap_or(false) { "?all=true".to_string() } else if let Some(id) = q.get("id") { format!("?id={}", urlencoding::encode(id)) } else { "?all=true".to_string() };
+    let path = format!("/api/events{qs}");
+    match st.cctv.request_camera_json(&cam_id, &path, reqwest::Method::DELETE, None, std::time::Duration::from_secs(10)).await {
+        Ok(v) => {
+            st.db.audit(&u.username, "cctv_events_clear", "ok", Some(&cam_id), Some(&client_ip(&headers, None)), None);
+            st.sync.publish("cctv_updated", "cctv", json!({"camera_id": cam_id, "action": "events_deleted"}), &u.username, dev_id(&headers, None).as_deref(), None, true);
+            Json(v).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
 async fn cam_event_snapshot(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
     let name = q.get("name").map(|s| s.as_str()).unwrap_or("");
@@ -4834,7 +4861,8 @@ async fn main() {
         .route("/api/cctv/:cam_id/webrtc/session", delete(cam_webrtc_close))
         .route("/api/cctv/:cam_id/talk", get(cam_talk_ws))
         .route("/api/cctv/:cam_id/pair/create", post(cam_pair_create))
-        .route("/api/cctv/:cam_id/events", get(cam_events))
+        .route("/api/cctv/:cam_id/events", get(cam_events).delete(delete_cam_events_all))
+        .route("/api/cctv/:cam_id/events/batch-delete", post(batch_delete_cam_events))
         .route("/api/cctv/:cam_id/events/snapshot", get(cam_event_snapshot))
         .route("/api/cctv/:cam_id/remote-recordings", get(cam_remote_recordings).delete(cam_remote_recording_delete))
         .route("/api/cctv/:cam_id/remote-recordings/batch-delete", post(batch_delete_remote_recordings))

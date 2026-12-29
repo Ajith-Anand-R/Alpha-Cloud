@@ -1,11 +1,11 @@
-const CACHE = 'alpha-cloud-shell-v9.4';
+const CACHE = 'alpha-cloud-shell-v9.5';
 const SHELL = [
   '/',
   '/static/styles.css?v=10',
   '/static/vendor/hls.min.js?v=1',
   '/static/upload_engine.js?v=4',
   '/static/v6_ui.js?v=2',
-  '/static/app.js?v=21',
+  '/static/app.js?v=22',
   '/static/client_backup.js?v=2',
   '/static/manifest.json?v=6',
   '/static/assets/alpha-cloud-logo.png',
