@@ -675,6 +675,7 @@
               <span id="camTamperBadge" class="badge danger hidden">TAMPER</span>
             </div>
             <div class="row" id="camBackupActions">
+              <button type="button" class="sm" onclick="openAddCameraModal()">+ Camera</button>
               <button type="button" class="sm" onclick="toggleCctvFullscreen()">Fullscreen</button>
               <button type="button" class="sm" onclick="refreshAllCameraData()">Refresh</button>
               <button type="button" class="sm" id="camCredentialsButton" onclick="openCamCredsModal()">Auth</button>
@@ -685,27 +686,15 @@
 
           <div id="camSetupHint" class="card empty-state hidden">
             <strong>No Alpha Cam source configured yet</strong>
-            <span class="muted" style="max-width:560px;">Add your camera phone to <code>configs/cloudhub.json</code> and restart Alpha Cloud to unlock live video, controls, events, and backups.</span>
-            <pre class="cctv-code-box mono">"cctv": {
-  "cameras": [
-    {
-      "id": "m01-core",
-      "name": "Galaxy M01 Core",
-      "base_url": "http://192.168.29.121:8080",
-      "rtsp_url": "rtsp://192.168.29.121:8554/stream",
-      "username": "homecam",
-      "password_env": "HOMECAM_M01_PASS",
-      "retention_days": 7
-    }
-  ],
-  "backup_interval_seconds": 0
-}</pre>
+            <span class="muted" style="max-width:560px;">Click below to connect your camera phone directly — no manual JSON editing or restart required.</span>
+            <button type="button" class="primary" onclick="openAddCameraModal()">+ Add Alpha Cam</button>
           </div>
 
           <div id="camMainPanel" class="card">
             <div class="cctv-stage" id="cctvStage">
               <div class="cctv-hud-top">
                 <span class="hud-pill" id="cctvHudLive"><span class="status-dot"></span> STANDBY</span>
+                <span class="hud-pill hidden" id="cctvRecHud" style="background:rgba(239,68,68,0.88);color:#fff;">● REC 00:00</span>
                 <span class="hud-pill mono" id="cctvHudStats">--</span>
               </div>
               <video id="cctvRtcVideo" class="hidden" autoplay playsinline controls muted></video>
@@ -723,6 +712,11 @@
             <div class="control-dock">
               <button type="button" class="sm primary" id="cctvStartBtn" onclick="startLiveCctv()">Start Live</button>
               <button type="button" class="sm" id="cctvStopBtn" onclick="stopLiveCctv(true)">Stop</button>
+              <button type="button" class="sm" id="cctvRecordBtn" onclick="toggleCctvRecord()" style="border-color:var(--danger);color:var(--danger-text);">● Record</button>
+              <select id="camDeliverySel" aria-label="Recording delivery mode" onchange="setCamDeliveryMode(this.value)">
+                <option value="save_and_upload">Save + Upload on Stop</option>
+                <option value="live_stream">Live Stream to Cloud</option>
+              </select>
               <button type="button" class="sm" id="cctvModeBtn" onclick="toggleCctvTransport()">Mode: WebRTC</button>
               <button type="button" class="sm" id="cctvMuteBtn" onclick="toggleCctvAudio()">Unmute</button>
               <button type="button" class="sm" id="cctvTalkBtn" onclick="toggleCctvTalk()">Talk</button>
@@ -801,6 +795,7 @@
               <div class="disclosure-body">
                 <div class="row" style="margin-bottom:10px;">
                   <button type="button" class="sm" onclick="copyCamRtspUrl()">Copy RTSP</button>
+                  <button type="button" class="sm" onclick="linkCamCloudUpload()">Link Cloud Auto-Upload</button>
                   <button type="button" class="sm" onclick="openCamZonesModal()">ROI Zones</button>
                   <button type="button" class="sm" onclick="openCamSyncUrlModal()">Sync URL</button>
                   <button type="button" class="sm" onclick="camControl('sync_to_nvr')">Trigger Sync</button>
@@ -876,6 +871,21 @@
                 </div>
               </div>
             </details>
+          </div>
+
+          <div id="camPlayerModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Recording player">
+            <div class="modal-backdrop" onclick="closeCamPlayer()"></div>
+            <div class="modal-card" style="max-width:780px;width:95%;">
+              <div class="modal-hdr">
+                <strong id="camPlayerTitle" class="mono truncate" style="font-size:13px;">Recording</strong>
+                <button type="button" class="icon-btn sm ghost" onclick="closeCamPlayer()" aria-label="Close player">✕</button>
+              </div>
+              <div style="background:#000;border-radius:10px;overflow:hidden;margin-top:8px;">
+                <video id="camPlayerVideo" controls playsinline style="width:100%;max-height:70vh;display:block;background:#000;"></video>
+              </div>
+              <div id="camPlayerMeta" class="muted" style="font-size:12px;margin-top:8px;"></div>
+              <div id="camPlayerError" class="hidden" style="color:var(--danger-text);font-size:12px;margin-top:6px;"></div>
+            </div>
           </div>
         </section>
 
@@ -1254,6 +1264,21 @@
                 </div>
               </div>
             </details>
+          </div>
+
+          <div id="camPlayerModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Recording player">
+            <div class="modal-backdrop" onclick="closeCamPlayer()"></div>
+            <div class="modal-card" style="max-width:780px;width:95%;">
+              <div class="modal-hdr">
+                <strong id="camPlayerTitle" class="mono truncate" style="font-size:13px;">Recording</strong>
+                <button type="button" class="icon-btn sm ghost" onclick="closeCamPlayer()" aria-label="Close player">✕</button>
+              </div>
+              <div style="background:#000;border-radius:10px;overflow:hidden;margin-top:8px;">
+                <video id="camPlayerVideo" controls playsinline style="width:100%;max-height:70vh;display:block;background:#000;"></video>
+              </div>
+              <div id="camPlayerMeta" class="muted" style="font-size:12px;margin-top:8px;"></div>
+              <div id="camPlayerError" class="hidden" style="color:var(--danger-text);font-size:12px;margin-top:6px;"></div>
+            </div>
           </div>
         </section>
 

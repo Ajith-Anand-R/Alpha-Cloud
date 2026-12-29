@@ -629,4 +629,30 @@ fn run_migrations(conn: &Connection) {
     );
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_media_category ON media_items(category, added_at DESC)", []);
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_media_trending ON media_items(play_count DESC, last_played_at DESC)", []);
+
+    // CCTV v2 migrations: DB-managed cameras, scoped ingest tokens, delivery mode, MP4 validation
+    for (col, ddl) in [
+        ("ingest_token_hash", "ALTER TABLE cctv_cameras ADD COLUMN ingest_token_hash TEXT"),
+        ("delivery_mode", "ALTER TABLE cctv_cameras ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'save_and_upload'"),
+        ("enabled", "ALTER TABLE cctv_cameras ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        if !has_column(conn, "cctv_cameras", col) {
+            let _ = conn.execute(ddl, []);
+        }
+    }
+    for (col, ddl) in [
+        ("source_kind", "ALTER TABLE cctv_recordings ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'pull'"),
+        ("codec_info", "ALTER TABLE cctv_recordings ADD COLUMN codec_info TEXT"),
+        ("valid_video", "ALTER TABLE cctv_recordings ADD COLUMN valid_video INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        if !has_column(conn, "cctv_recordings", col) {
+            let _ = conn.execute(ddl, []);
+        }
+    }
+    // Fix legacy rtsp_url entries missing `/stream` path (e.g. `rtsp://192.168.29.121:8554`)
+    let _ = conn.execute(
+        "UPDATE cctv_cameras SET rtsp_url = rtsp_url || '/stream' \
+         WHERE rtsp_url IS NOT NULL AND rtsp_url LIKE 'rtsp://%' AND rtsp_url NOT LIKE 'rtsp://%/%'",
+        [],
+    );
 }

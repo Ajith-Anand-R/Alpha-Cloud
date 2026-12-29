@@ -3221,10 +3221,31 @@ function renderCameraState(cam) {
   if (hudStats) {
     hudStats.textContent = isOnline ? `${st.width || '?'}×${st.height || '?'} · ${st.liveFps || 0}fps · ${Number(st.digitalZoom || 1).toFixed(1)}×` : '--';
   }
+  const isRecNow = !!cam.live_recording || !!st.cloudLiveRecording || !!st.manualRecording;
+  const recDur = st.cloudLiveDurationSec ?? st.recordingDurationSec ?? 0;
+  const recHud = document.getElementById('cctvRecHud');
+  if (recHud) {
+    recHud.classList.toggle('hidden', !isRecNow);
+    const mm = String(Math.floor(recDur / 60)).padStart(2, '0');
+    const ss = String(recDur % 60).padStart(2, '0');
+    recHud.textContent = `● REC ${mm}:${ss}`;
+  }
+  const recBtn = document.getElementById('cctvRecordBtn');
+  if (recBtn) {
+    recBtn.dataset.recording = isRecNow ? '1' : '';
+    recBtn.textContent = isRecNow ? '■ Stop Rec' : '● Record';
+    recBtn.style.background = isRecNow ? 'var(--danger)' : '';
+    recBtn.style.color = isRecNow ? '#fff' : 'var(--danger-text)';
+  }
+  const delSel = document.getElementById('camDeliverySel');
+  const effDel = st.recordingDelivery || cam.delivery_mode || 'save_and_upload';
+  if (delSel && document.activeElement !== delSel) delSel.value = effDel;
   const telem = document.getElementById('camTelemetry');
   if (telem) {
+    const qNote = st.pendingUploads > 0 ? ` · Q:${st.pendingUploads}` : '';
+    const spsNote = isLive && st.spsPpsReady === false ? ' · NO SPS/PPS!' : '';
     telem.textContent = isOnline
-      ? `${st.cameraName || cam.name} · ${st.liveBitrateKbps || 0} kbps · Bat ${st.batteryPct ?? '--'}% · ${st.batteryTempC ?? '--'}°C`
+      ? `${st.cameraName || cam.name} · ${st.liveBitrateKbps || 0} kbps · Bat ${st.batteryPct ?? '--'}% · ${st.batteryTempC ?? '--'}°C${qNote}${spsNote}`
       : (!cam.configured ? 'Source disabled in config' : !cam.has_credentials ? 'Save camera credentials to connect' : 'Camera offline');
   }
 
@@ -3361,6 +3382,26 @@ async function startCctvWebRtc() {
 
   const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
   cctvPc = pc;
+  const pendingIce = [];
+  let sessionReady = false;
+  const sendIce = (c) => {
+    if (!c || !c.candidate) return;
+    api(`/api/cctv/${encodeURIComponent(camId)}/webrtc/ice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: cctvRtcSessionId,
+        candidate: c.candidate,
+        sdpMid: c.sdpMid || '',
+        sdpMLineIndex: c.sdpMLineIndex || 0,
+      }),
+    }).catch(() => {});
+  };
+  pc.onicecandidate = (ev) => {
+    if (cctvPc !== pc || !ev.candidate) return;
+    if (sessionReady && cctvRtcSessionId) sendIce(ev.candidate);
+    else pendingIce.push(ev.candidate);
+  };
   pc.addTransceiver('video', { direction: 'recvonly' });
   pc.addTransceiver('audio', { direction: 'recvonly' });
   pc.ontrack = (ev) => {
@@ -3391,6 +3432,8 @@ async function startCctvWebRtc() {
   }
   cctvRtcSessionId = ans.sessionId || null;
   await pc.setRemoteDescription({ type: ans.type, sdp: ans.sdp });
+  sessionReady = true;
+  while (pendingIce.length) sendIce(pendingIce.shift());
   for (const c of (ans.candidates || [])) {
     await pc.addIceCandidate(c).catch(() => {});
   }
@@ -3758,17 +3801,136 @@ function renderCamEvents() {
   }).join('') || '<div class="empty-state" style="padding:24px;grid-column:1/-1;"><span>No matching motion or AI events.</span></div>';
 }
 
+async function toggleCctvRecord() {
+  if (!currentCamId) return;
+  const btn = document.getElementById('cctvRecordBtn');
+  const isRec = btn?.dataset.recording === '1';
+  const delivery = document.getElementById('camDeliverySel')?.value || 'save_and_upload';
+  if (btn) btn.disabled = true;
+  try {
+    if (isRec) {
+      const res = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/record/stop`, { method: 'POST' });
+      toast(res.delivery === 'live_stream' ? 'Live recording saved to Alpha Cloud' : 'Recording stopped — uploading to Alpha Cloud', 'ok');
+      setTimeout(() => { loadRemoteCamRecordings(); loadCamRecordings(); }, 1500);
+    } else {
+      const res = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/record/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delivery }),
+      });
+      if (res.fallback_reason) toast(res.fallback_reason, 'warn');
+      else toast(`Recording started (${res.delivery === 'live_stream' ? 'Live Stream' : 'Save + Upload'})`, 'ok');
+    }
+    loadCameras(true);
+  } catch (e) {
+    toast(e.message, 'danger');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function setCamDeliveryMode(mode) {
+  if (!currentCamId) return;
+  try {
+    await api(`/api/cctv/${encodeURIComponent(currentCamId)}/delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ delivery: mode }),
+    });
+    toast(`Recording delivery: ${mode === 'live_stream' ? 'Live Stream to Cloud' : 'Save + Upload on Stop'}`, 'ok');
+  } catch (e) {
+    toast(e.message, 'danger');
+  }
+}
+
+async function openAddCameraModal() {
+  const res = await openFormModal({
+    title: 'Add / Update Alpha Cam',
+    fields: [
+      { name: 'id', label: 'Camera ID (letters/numbers/-/_)', value: 'm01-core', required: true },
+      { name: 'name', label: 'Display Name', value: 'Galaxy M01 Core', required: true },
+      { name: 'base_url', label: 'Phone HTTP URL', value: 'http://192.168.29.121:8080', required: true },
+      { name: 'rtsp_url', label: 'RTSP URL (optional)', value: 'rtsp://192.168.29.121:8554/stream' },
+      { name: 'username', label: 'Username', value: 'homecam', required: true },
+      { name: 'password', label: 'Password', type: 'password' },
+    ],
+    submitText: 'Save Camera',
+  });
+  if (!res) return;
+  try {
+    await api('/api/cctv/cameras', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: res.id,
+        name: res.name,
+        base_url: res.base_url,
+        rtsp_url: res.rtsp_url || '',
+        username: res.username,
+        password: res.password || '',
+      }),
+    });
+    toast('Camera saved', 'ok');
+    currentCamId = res.id;
+    loadCameras(true);
+  } catch (e) {
+    toast(e.message, 'danger');
+  }
+}
+
+async function linkCamCloudUpload() {
+  if (!currentCamId) return;
+  try {
+    const res = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/ingest-token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cloud_url: location.origin }),
+    });
+    toast(res.pushed_to_camera ? 'Auto-upload linked to Alpha Cam!' : 'Token created — camera offline, retry when online', res.pushed_to_camera ? 'ok' : 'warn');
+  } catch (e) {
+    toast(e.message, 'danger');
+  }
+}
+
+function playCamClip(url, title, meta = '') {
+  const modal = document.getElementById('camPlayerModal');
+  const vid = document.getElementById('camPlayerVideo');
+  const ttl = document.getElementById('camPlayerTitle');
+  const metaEl = document.getElementById('camPlayerMeta');
+  const errEl = document.getElementById('camPlayerError');
+  if (!modal || !vid) { window.open(url, '_blank', 'noopener'); return; }
+  if (ttl) ttl.textContent = title || 'Recording';
+  if (metaEl) metaEl.textContent = meta || '';
+  if (errEl) { errEl.classList.add('hidden'); errEl.textContent = ''; }
+  vid.onerror = () => {
+    if (errEl) {
+      errEl.classList.remove('hidden');
+      errEl.textContent = 'Browser could not decode this MP4 (missing H.264 SPS/PPS header or unsupported codec).';
+    }
+  };
+  vid.src = url;
+  modal.classList.remove('hidden');
+  vid.play().catch(() => {});
+}
+
+function closeCamPlayer() {
+  const modal = document.getElementById('camPlayerModal');
+  const vid = document.getElementById('camPlayerVideo');
+  if (vid) { vid.pause(); vid.removeAttribute('src'); vid.load(); }
+  if (modal) modal.classList.add('hidden');
+}
+
 async function loadCamEvents() {
   const box = document.getElementById('camEventsBox');
   if (!box || !currentCamId) { if (box) box.innerHTML = ''; return; }
+  const source = currentCamId;
   try {
-    const source = currentCamId;
     const d = await api(`/api/cctv/${encodeURIComponent(source)}/events`);
     if (source !== currentCamId) return;
     lastCamEventsCache = d.events || [];
     renderCamEvents();
   } catch (e) {
-    if (typeof source !== 'undefined' && source !== currentCamId) return;
+    if (source !== currentCamId) return;
     box.innerHTML = `<div class="empty-state" style="padding:24px;grid-column:1/-1;"><span>${esc(e.message)}</span></div>`;
   }
 }
@@ -3783,14 +3945,16 @@ async function loadRemoteCamRecordings() {
     const recs = d.recordings || [];
     box.innerHTML = recs.map((r) => {
       const dlUrl = `/api/cctv/${encodeURIComponent(source)}/remote-recordings/download?file=${encodeURIComponent(r.file)}`;
+      const meta = `${fmtBytes(r.sizeBytes || 0)}${r.lastModifiedMs ? ` · ${new Date(r.lastModifiedMs).toLocaleString()}` : ''}`;
       return `
         <div class="list-item">
           <div class="grow truncate">
             <div class="item-title mono truncate" style="font-size:12px;">${esc(r.file)}</div>
-            <div class="item-meta tnum">${fmtBytes(r.sizeBytes || 0)}${r.lastModifiedMs ? ` · ${new Date(r.lastModifiedMs).toLocaleString()}` : ''}</div>
+            <div class="item-meta tnum">${esc(meta)}</div>
           </div>
           <div class="row-nowrap shrink-0" style="gap:6px;">
-            <a class="btn sm primary" href="${esc(dlUrl)}" target="_blank" rel="noopener">Play</a>
+            <button type="button" class="btn sm primary" onclick="playCamClip('${escJs(dlUrl)}','${escJs(r.file)}','${escJs(meta)}')">Play</button>
+            <a class="btn sm ghost" href="${esc(dlUrl)}" download>DL</a>
             <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteRemoteCamRecording('${escJs(r.file)}')" aria-label="Delete phone recording" title="Delete from phone">${iconSvg('trash', 'ic ic-sm')}</button>
           </div>
         </div>`;
@@ -3825,17 +3989,24 @@ async function loadCamRecordings() {
     const d = await api(`/api/cctv/${encodeURIComponent(source)}/recordings`);
     if (source !== currentCamId) return;
     const recs = d.recordings || [];
-    box.innerHTML = recs.map((r) => `
+    box.innerHTML = recs.map((r) => {
+      const contentUrl = r.local_file_id ? `/api/files/${encodeURIComponent(r.local_file_id)}/content` : '';
+      const srcBadge = r.source_kind ? ` · ${r.source_kind}` : '';
+      const warnBadge = r.valid_video === false ? ' <span class="badge danger" style="font-size:10px;padding:1px 6px;">BROKEN</span>' : '';
+      const meta = `${fmtBytes(r.size_bytes)}${srcBadge}${r.codec_info ? ` · ${r.codec_info}` : ''}`;
+      return `
       <div class="list-item">
         <div class="grow truncate">
-          <div class="item-title mono truncate" style="font-size:12px;">${esc(r.remote_filename)}</div>
-          <div class="item-meta tnum">${fmtBytes(r.size_bytes)}</div>
+          <div class="item-title mono truncate" style="font-size:12px;">${esc(r.remote_filename)}${warnBadge}</div>
+          <div class="item-meta tnum">${esc(meta)}</div>
         </div>
         <div class="row-nowrap shrink-0" style="gap:6px;">
-          ${r.local_file_id ? `<a class="btn sm primary" href="/api/files/${esc(r.local_file_id)}/content" target="_blank" rel="noopener">Play</a>` : ''}
+          ${contentUrl ? `<button type="button" class="btn sm primary" onclick="playCamClip('${escJs(contentUrl)}','${escJs(r.remote_filename)}','${escJs(meta)}')">Play</button>` : ''}
+          ${contentUrl ? `<a class="btn sm ghost" href="${esc(contentUrl)}?download=true">DL</a>` : ''}
           <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteCamRecording('${escJs(r.id)}','${escJs(r.remote_filename)}')" aria-label="Delete recording" title="Delete recording">${iconSvg('trash', 'ic ic-sm')}</button>
         </div>
-      </div>`).join('') || '<div class="empty-state" style="padding:24px;"><span>No archived recordings yet.</span></div>';
+      </div>`;
+    }).join('') || '<div class="empty-state" style="padding:24px;"><span>No archived recordings yet.</span></div>';
   } catch (_) {}
 }
 
