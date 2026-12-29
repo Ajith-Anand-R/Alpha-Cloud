@@ -635,6 +635,11 @@ fn run_migrations(conn: &Connection) {
         ("ingest_token_hash", "ALTER TABLE cctv_cameras ADD COLUMN ingest_token_hash TEXT"),
         ("delivery_mode", "ALTER TABLE cctv_cameras ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'save_and_upload'"),
         ("enabled", "ALTER TABLE cctv_cameras ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
+        ("compress_after_days", "ALTER TABLE cctv_cameras ADD COLUMN compress_after_days INTEGER NOT NULL DEFAULT 7"),
+        ("archive_after_days", "ALTER TABLE cctv_cameras ADD COLUMN archive_after_days INTEGER NOT NULL DEFAULT 30"),
+        ("auto_delete_days", "ALTER TABLE cctv_cameras ADD COLUMN auto_delete_days INTEGER NOT NULL DEFAULT 180"),
+        ("auto_compress_enabled", "ALTER TABLE cctv_cameras ADD COLUMN auto_compress_enabled INTEGER NOT NULL DEFAULT 1"),
+        ("auto_archive_enabled", "ALTER TABLE cctv_cameras ADD COLUMN auto_archive_enabled INTEGER NOT NULL DEFAULT 1"),
     ] {
         if !has_column(conn, "cctv_cameras", col) {
             let _ = conn.execute(ddl, []);
@@ -644,6 +649,12 @@ fn run_migrations(conn: &Connection) {
         ("source_kind", "ALTER TABLE cctv_recordings ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'pull'"),
         ("codec_info", "ALTER TABLE cctv_recordings ADD COLUMN codec_info TEXT"),
         ("valid_video", "ALTER TABLE cctv_recordings ADD COLUMN valid_video INTEGER NOT NULL DEFAULT 1"),
+        ("last_viewed_at", "ALTER TABLE cctv_recordings ADD COLUMN last_viewed_at INTEGER"),
+        ("storage_tier", "ALTER TABLE cctv_recordings ADD COLUMN storage_tier TEXT NOT NULL DEFAULT 'raw'"),
+        ("compressed_at", "ALTER TABLE cctv_recordings ADD COLUMN compressed_at INTEGER"),
+        ("archive_rel_path", "ALTER TABLE cctv_recordings ADD COLUMN archive_rel_path TEXT"),
+        ("archive_volume_id", "ALTER TABLE cctv_recordings ADD COLUMN archive_volume_id TEXT"),
+        ("archive_entry", "ALTER TABLE cctv_recordings ADD COLUMN archive_entry TEXT"),
     ] {
         if !has_column(conn, "cctv_recordings", col) {
             let _ = conn.execute(ddl, []);
@@ -653,6 +664,11 @@ fn run_migrations(conn: &Connection) {
     let _ = conn.execute(
         "UPDATE cctv_cameras SET rtsp_url = rtsp_url || '/stream' \
          WHERE rtsp_url IS NOT NULL AND rtsp_url LIKE 'rtsp://%' AND rtsp_url NOT LIKE 'rtsp://%/%'",
+        [],
+    );
+    // Backfill default 180-day (6-month) retention policy on cameras still on old 7-day default with auto-delete off
+    let _ = conn.execute(
+        "UPDATE cctv_cameras SET auto_delete_days = 180 WHERE auto_delete_days IS NULL OR auto_delete_days <= 0",
         [],
     );
 }

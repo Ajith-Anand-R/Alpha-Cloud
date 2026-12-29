@@ -1696,6 +1696,8 @@ function renderOverview(d) {
       : `<div class="alert-item ok">${iconSvg('check', 'ic ic-sm')}<span class="grow">All systems nominal — storage, thermals, and sync are healthy.</span></div>`;
   }
 
+  // Sync homepage one-click Away Mode live record button
+  refreshAwayModeButton();
   // Overview compact Camera & Sync card
   const ovQs = document.getElementById('ovQuickStatus');
   if (ovQs) {
@@ -3724,23 +3726,117 @@ async function openRetentionModal() {
   if (!currentCamId) return;
   const cam = cameraBackupSources.find((c) => c.id === currentCamId);
   const res = await openFormModal({
-    title: 'Recording Retention',
+    title: 'Recording Compression, Archive & Retention',
     fields: [
-      { name: 'days', label: 'Keep archived backups for (days)', type: 'number', value: cam?.retention_days || 7, required: true },
-      { name: 'auto', label: 'Auto-delete expired backups on sync', type: 'checkbox', value: !!cam?.auto_delete_expired },
+      { name: 'auto_compress', label: 'Auto-compress unseen videos (H.264, keeps playable)', type: 'checkbox', value: cam?.auto_compress_enabled !== false },
+      { name: 'compress_days', label: 'Compress if unseen for (days)', type: 'number', value: cam?.compress_after_days ?? 7, required: true },
+      { name: 'auto_archive', label: 'Auto-zip unseen videos monthly (still playable on click)', type: 'checkbox', value: cam?.auto_archive_enabled !== false },
+      { name: 'archive_days', label: 'Zip-archive if unseen for (days)', type: 'number', value: cam?.archive_after_days ?? 30, required: true },
+      { name: 'auto', label: 'Auto-delete expired recordings', type: 'checkbox', value: !!cam?.auto_delete_expired },
+      { name: 'days', label: 'Auto-delete after (days, 180 = 6 months)', type: 'number', value: cam?.auto_delete_days || cam?.retention_days || 180, required: true },
     ],
     submitText: 'Save Policy',
   });
   if (!res) return;
   try {
+    const delDays = Math.max(1, parseInt(res.days, 10) || 180);
     await api(`/api/cctv/${encodeURIComponent(currentCamId)}/retention`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ retention_days: Math.max(1, parseInt(res.days, 10) || 7), auto_delete_expired: !!res.auto }),
+      body: JSON.stringify({
+        retention_days: delDays,
+        auto_delete_days: delDays,
+        auto_delete_expired: !!res.auto,
+        compress_after_days: Math.max(1, parseInt(res.compress_days, 10) || 7),
+        archive_after_days: Math.max(1, parseInt(res.archive_days, 10) || 30),
+        auto_compress_enabled: !!res.auto_compress,
+        auto_archive_enabled: !!res.auto_archive,
+      }),
     });
-    toast('Retention policy saved', 'ok');
+    toast('Compression & retention policy saved', 'ok');
     loadCameras(false);
   } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function runCamLifecycleNow() {
+  if (!currentCamId) return;
+  toast('Running compression, ZIP archive & cleanup…', 'info');
+  try {
+    const res = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/lifecycle/run`, { method: 'POST' });
+    toast(`Done: ${res.compressed || 0} compressed · ${res.archived || 0} zipped · ${res.deleted || 0} deleted`, 'ok');
+    loadCamRecordings();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+// ============================================================================
+// HOMEPAGE ONE-CLICK "GOING OUT / HOME" LIVE RECORD BUTTON
+// ============================================================================
+let awayModeBusy = false;
+async function refreshAwayModeButton() {
+  const btn = document.getElementById('ovAwayBtn');
+  const lbl = document.getElementById('ovAwayBtnLabel');
+  if (!btn || !lbl || !currentUser) return;
+  try {
+    const { cameras } = await api('/api/cctv/cameras');
+    const list = cameras || [];
+    if (!list.length) { btn.classList.add('hidden'); return; }
+    btn.classList.remove('hidden');
+    const recCam = list.find((c) => c.live_recording || c.status?.cloudLiveRecording || c.status?.manualRecording);
+    if (recCam) {
+      btn.dataset.recording = '1';
+      btn.dataset.camId = recCam.id;
+      btn.style.background = 'var(--danger)';
+      btn.style.color = '#fff';
+      btn.style.borderColor = 'var(--danger)';
+      lbl.textContent = 'Home · Stop Rec';
+    } else {
+      btn.dataset.recording = '';
+      btn.dataset.camId = list[0].id;
+      btn.style.background = '';
+      btn.style.color = 'var(--danger-text)';
+      btn.style.borderColor = 'var(--danger)';
+      lbl.textContent = 'Going Out · Live Rec';
+    }
+  } catch (_) {}
+}
+
+async function toggleHomeAwayRecord() {
+  if (awayModeBusy) return;
+  const btn = document.getElementById('ovAwayBtn');
+  const lbl = document.getElementById('ovAwayBtnLabel');
+  if (!btn || !lbl) return;
+  awayModeBusy = true;
+  btn.disabled = true;
+  try {
+    let camId = btn.dataset.camId;
+    if (!camId) {
+      const { cameras } = await api('/api/cctv/cameras');
+      camId = cameras?.[0]?.id;
+    }
+    if (!camId) { toast('No Alpha Cam configured', 'warn'); return; }
+    if (btn.dataset.recording === '1') {
+      lbl.textContent = 'Stopping…';
+      await api(`/api/cctv/${encodeURIComponent(camId)}/record/stop`, { method: 'POST' });
+      toast('Recording stopped & saved to Alpha Cloud', 'ok');
+    } else {
+      lbl.textContent = 'Starting…';
+      const res = await api(`/api/cctv/${encodeURIComponent(camId)}/record/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delivery: 'live_stream' }),
+      });
+      if (res.fallback_reason) toast(res.fallback_reason, 'warn');
+      else toast('Away Mode active — recording live to Alpha Cloud', 'ok');
+    }
+    await refreshAwayModeButton();
+    if (currentTab === 'cctv') { loadCameras(true); loadCamRecordings(); }
+  } catch (e) {
+    toast(e.message, 'danger');
+  } finally {
+    awayModeBusy = false;
+    btn.disabled = false;
+  }
 }
 
 async function syncCamRecordings() {
@@ -3938,6 +4034,76 @@ async function loadCamEvents() {
   }
 }
 
+let remoteRecsCache = [];
+let remoteRecsShown = 10;
+let remoteRecsSelected = new Set();
+let archRecsCache = [];
+let archRecsShown = 10;
+let archRecsSelected = new Set();
+
+function updateRemoteBatchUi() {
+  const isAdmin = currentUser?.role === 'admin';
+  document.getElementById('camRemoteSelectBar')?.classList.toggle('hidden', !isAdmin || !remoteRecsCache.length);
+  const btn = document.getElementById('camRemoteBatchDelBtn');
+  if (btn) {
+    const n = remoteRecsSelected.size;
+    btn.classList.toggle('hidden', !isAdmin || n === 0);
+    btn.textContent = `Delete (${n})`;
+  }
+}
+
+function toggleRemoteRecSelect(file, checked) {
+  if (checked) remoteRecsSelected.add(file);
+  else remoteRecsSelected.delete(file);
+  updateRemoteBatchUi();
+}
+
+function toggleSelectAllRemoteRecs(checked) {
+  const visible = remoteRecsCache.slice(0, remoteRecsShown);
+  if (checked) visible.forEach((r) => remoteRecsSelected.add(r.file));
+  else visible.forEach((r) => remoteRecsSelected.delete(r.file));
+  renderRemoteCamRecordings();
+}
+
+function loadMoreRemoteRecs() {
+  remoteRecsShown += 20;
+  renderRemoteCamRecordings();
+}
+
+function renderRemoteCamRecordings() {
+  const box = document.getElementById('camRemoteRecsBox');
+  const badge = document.getElementById('camRemoteCountBadge');
+  const moreWrap = document.getElementById('camRemoteMoreWrap');
+  const moreBtn = document.getElementById('camRemoteMoreBtn');
+  if (!box || !currentCamId) return;
+  const source = currentCamId;
+  const isAdmin = currentUser?.role === 'admin';
+  if (badge) badge.textContent = String(remoteRecsCache.length);
+  const slice = remoteRecsCache.slice(0, remoteRecsShown);
+  box.innerHTML = slice.map((r) => {
+    const dlUrl = `/api/cctv/${encodeURIComponent(source)}/remote-recordings/download?file=${encodeURIComponent(r.file)}`;
+    const meta = `${fmtBytes(r.sizeBytes || 0)}${r.lastModifiedMs ? ` · ${new Date(r.lastModifiedMs).toLocaleString()}` : ''}`;
+    const chk = isAdmin ? `<input type="checkbox" ${remoteRecsSelected.has(r.file) ? 'checked' : ''} onchange="toggleRemoteRecSelect('${escJs(r.file)}',this.checked)" aria-label="Select ${esc(r.file)}" />` : '';
+    return `
+      <div class="list-item">
+        ${chk}
+        <div class="grow truncate">
+          <div class="item-title mono truncate" style="font-size:12px;">${esc(r.file)}</div>
+          <div class="item-meta tnum">${esc(meta)}</div>
+        </div>
+        <div class="row-nowrap shrink-0" style="gap:6px;">
+          <button type="button" class="btn sm primary" onclick="playCamClip('${escJs(dlUrl)}','${escJs(r.file)}','${escJs(meta)}')">Play</button>
+          <a class="btn sm ghost" href="${esc(dlUrl)}" download>DL</a>
+          ${isAdmin ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteRemoteCamRecording('${escJs(r.file)}')" aria-label="Delete phone recording" title="Delete from phone">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
+        </div>
+      </div>`;
+  }).join('') || '<div class="empty-state" style="padding:24px;"><span>No recordings on phone.</span></div>';
+  const rem = remoteRecsCache.length - slice.length;
+  moreWrap?.classList.toggle('hidden', rem <= 0);
+  if (moreBtn && rem > 0) moreBtn.textContent = `Load more (${rem} remaining)`;
+  updateRemoteBatchUi();
+}
+
 async function loadRemoteCamRecordings() {
   const box = document.getElementById('camRemoteRecsBox');
   if (!box || !currentCamId) { if (box) box.innerHTML = ''; return; }
@@ -3945,27 +4111,37 @@ async function loadRemoteCamRecordings() {
   try {
     const d = await api(`/api/cctv/${encodeURIComponent(source)}/remote-recordings`);
     if (source !== currentCamId) return;
-    const recs = d.recordings || [];
-    box.innerHTML = recs.map((r) => {
-      const dlUrl = `/api/cctv/${encodeURIComponent(source)}/remote-recordings/download?file=${encodeURIComponent(r.file)}`;
-      const meta = `${fmtBytes(r.sizeBytes || 0)}${r.lastModifiedMs ? ` · ${new Date(r.lastModifiedMs).toLocaleString()}` : ''}`;
-      return `
-        <div class="list-item">
-          <div class="grow truncate">
-            <div class="item-title mono truncate" style="font-size:12px;">${esc(r.file)}</div>
-            <div class="item-meta tnum">${esc(meta)}</div>
-          </div>
-          <div class="row-nowrap shrink-0" style="gap:6px;">
-            <button type="button" class="btn sm primary" onclick="playCamClip('${escJs(dlUrl)}','${escJs(r.file)}','${escJs(meta)}')">Play</button>
-            <a class="btn sm ghost" href="${esc(dlUrl)}" download>DL</a>
-            <button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteRemoteCamRecording('${escJs(r.file)}')" aria-label="Delete phone recording" title="Delete from phone">${iconSvg('trash', 'ic ic-sm')}</button>
-          </div>
-        </div>`;
-    }).join('') || '<div class="empty-state" style="padding:24px;"><span>No recordings on phone.</span></div>';
+    remoteRecsCache = d.recordings || [];
+    remoteRecsShown = 10;
+    remoteRecsSelected.clear();
+    const selAll = document.getElementById('camRemoteSelectAll');
+    if (selAll) selAll.checked = false;
+    renderRemoteCamRecordings();
   } catch (e) {
     if (source !== currentCamId) return;
     box.innerHTML = `<div class="empty-state" style="padding:24px;"><span>${esc(e.message)}</span></div>`;
   }
+}
+
+async function batchDeleteRemoteRecs() {
+  if (!currentCamId || !remoteRecsSelected.size) return;
+  const files = Array.from(remoteRecsSelected);
+  const ok = await confirmModal({
+    title: `Delete ${files.length} Phone Recordings?`,
+    message: `Permanently delete ${files.length} selected clip${files.length === 1 ? '' : 's'} from Alpha Cam phone storage?`,
+    confirmText: 'Delete Selected',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/remote-recordings/batch-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files }),
+    });
+    toast(`Deleted ${res.deleted || 0} phone recording(s)`, 'ok');
+    loadRemoteCamRecordings();
+  } catch (e) { toast(e.message, 'danger'); }
 }
 
 async function deleteRemoteCamRecording(file) {
@@ -3984,39 +4160,151 @@ async function deleteRemoteCamRecording(file) {
   } catch (e) { toast(e.message, 'danger'); }
 }
 
+function getFilteredArchRecs() {
+  const showBroken = !!document.getElementById('camShowBrokenChk')?.checked;
+  return showBroken ? archRecsCache : archRecsCache.filter((r) => r.valid_video !== false);
+}
+
+function updateArchBatchUi() {
+  const isAdmin = currentUser?.role === 'admin';
+  const filtered = getFilteredArchRecs();
+  document.getElementById('camArchSelectBar')?.classList.toggle('hidden', !isAdmin || !filtered.length);
+  const btn = document.getElementById('camArchBatchDelBtn');
+  if (btn) {
+    const n = archRecsSelected.size;
+    btn.classList.toggle('hidden', !isAdmin || n === 0);
+    btn.textContent = `Delete (${n})`;
+  }
+  const brkBtn = document.getElementById('camDelBrokenBtn');
+  const brokenCount = archRecsCache.filter((r) => r.valid_video === false).length;
+  if (brkBtn) {
+    brkBtn.classList.toggle('hidden', !isAdmin || brokenCount === 0);
+    brkBtn.textContent = `Del Broken (${brokenCount})`;
+  }
+}
+
+function toggleArchRecSelect(id, checked) {
+  if (checked) archRecsSelected.add(id);
+  else archRecsSelected.delete(id);
+  updateArchBatchUi();
+}
+
+function toggleSelectAllArchRecs(checked) {
+  const visible = getFilteredArchRecs().slice(0, archRecsShown);
+  if (checked) visible.forEach((r) => archRecsSelected.add(r.id));
+  else visible.forEach((r) => archRecsSelected.delete(r.id));
+  renderCamRecordings(false);
+}
+
+function loadMoreArchRecs() {
+  archRecsShown += 20;
+  renderCamRecordings(false);
+}
+
+function renderCamRecordings(resetPage = false) {
+  const box = document.getElementById('camRecsBox');
+  const badge = document.getElementById('camArchCountBadge');
+  const moreWrap = document.getElementById('camArchMoreWrap');
+  const moreBtn = document.getElementById('camArchMoreBtn');
+  if (!box || !currentCamId) return;
+  if (resetPage) archRecsShown = 10;
+  const source = currentCamId;
+  const isAdmin = currentUser?.role === 'admin';
+  const allFiltered = getFilteredArchRecs();
+  const brokenCount = archRecsCache.filter((r) => r.valid_video === false).length;
+  const showBroken = !!document.getElementById('camShowBrokenChk')?.checked;
+  if (badge) badge.textContent = String(allFiltered.length);
+  const slice = allFiltered.slice(0, archRecsShown);
+  const note = (!showBroken && brokenCount > 0)
+    ? `<div class="muted" style="padding:8px 14px;font-size:11.5px;border-top:1px solid var(--divider);">${brokenCount} broken legacy clip${brokenCount === 1 ? '' : 's'} hidden (missing SPS/PPS). Check "Show broken" or click "Del Broken".</div>`
+    : '';
+  box.innerHTML = (slice.map((r) => {
+    const playUrl = `/api/cctv/${encodeURIComponent(source)}/recordings/${encodeURIComponent(r.id)}/play`;
+    const tierLabel = r.storage_tier === 'archived' ? 'ZIP' : (r.storage_tier === 'compressed' ? 'CMP' : '');
+    const tierBadge = tierLabel ? ` <span class="badge ok" style="font-size:9.5px;padding:1px 5px;">${tierLabel}</span>` : '';
+    const warnBadge = r.valid_video === false ? ' <span class="badge danger" style="font-size:10px;padding:1px 6px;">BROKEN</span>' : '';
+    const srcBadge = r.source_kind ? ` · ${r.source_kind}` : '';
+    const meta = `${fmtBytes(r.size_bytes)}${srcBadge}${r.codec_info ? ` · ${r.codec_info}` : ''}`;
+    const chk = isAdmin ? `<input type="checkbox" ${archRecsSelected.has(r.id) ? 'checked' : ''} onchange="toggleArchRecSelect('${escJs(r.id)}',this.checked)" aria-label="Select ${esc(r.remote_filename)}" />` : '';
+    return `
+      <div class="list-item">
+        ${chk}
+        <div class="grow truncate">
+          <div class="item-title mono truncate" style="font-size:12px;">${esc(r.remote_filename)}${tierBadge}${warnBadge}</div>
+          <div class="item-meta tnum">${esc(meta)}</div>
+        </div>
+        <div class="row-nowrap shrink-0" style="gap:6px;">
+          <button type="button" class="btn sm primary" onclick="playCamClip('${escJs(playUrl)}','${escJs(r.remote_filename)}','${escJs(meta)}')">Play</button>
+          <a class="btn sm ghost" href="${esc(playUrl)}?download=true">DL</a>
+          ${isAdmin ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteCamRecording('${escJs(r.id)}','${escJs(r.remote_filename)}')" aria-label="Delete recording" title="Delete recording">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
+        </div>
+      </div>`;
+  }).join('') || '<div class="empty-state" style="padding:24px;"><span>No playable archived recordings yet. Click ● Record to capture one.</span></div>') + note;
+  const rem = allFiltered.length - slice.length;
+  moreWrap?.classList.toggle('hidden', rem <= 0);
+  if (moreBtn && rem > 0) moreBtn.textContent = `Load more (${rem} remaining)`;
+  updateArchBatchUi();
+}
+
 async function loadCamRecordings() {
   const box = document.getElementById('camRecsBox');
-  if (!currentCamId) { box.innerHTML = ''; return; }
+  if (!currentCamId) { if (box) box.innerHTML = ''; return; }
   try {
     const source = currentCamId;
     const d = await api(`/api/cctv/${encodeURIComponent(source)}/recordings`);
     if (source !== currentCamId) return;
-    const allRecs = d.recordings || [];
-    const showBroken = !!document.getElementById('camShowBrokenChk')?.checked;
-    const brokenCount = allRecs.filter((r) => r.valid_video === false).length;
-    const recs = showBroken ? allRecs : allRecs.filter((r) => r.valid_video !== false);
-    const note = (!showBroken && brokenCount > 0)
-      ? `<div class="muted" style="padding:8px 14px;font-size:11.5px;border-top:1px solid var(--divider);">${brokenCount} broken legacy clip${brokenCount === 1 ? '' : 's'} hidden (pre-fix missing SPS/PPS). Check "Show legacy broken" to inspect or delete.</div>`
-      : '';
-    box.innerHTML = (recs.map((r) => {
-      const contentUrl = r.local_file_id ? `/api/files/${encodeURIComponent(r.local_file_id)}/content` : '';
-      const srcBadge = r.source_kind ? ` · ${r.source_kind}` : '';
-      const warnBadge = r.valid_video === false ? ' <span class="badge danger" style="font-size:10px;padding:1px 6px;">BROKEN</span>' : '';
-      const meta = `${fmtBytes(r.size_bytes)}${srcBadge}${r.codec_info ? ` · ${r.codec_info}` : ''}`;
-      return `
-      <div class="list-item">
-        <div class="grow truncate">
-          <div class="item-title mono truncate" style="font-size:12px;">${esc(r.remote_filename)}${warnBadge}</div>
-          <div class="item-meta tnum">${esc(meta)}</div>
-        </div>
-        <div class="row-nowrap shrink-0" style="gap:6px;">
-          ${contentUrl ? `<button type="button" class="btn sm primary" onclick="playCamClip('${escJs(contentUrl)}','${escJs(r.remote_filename)}','${escJs(meta)}')">Play</button>` : ''}
-          ${contentUrl ? `<a class="btn sm ghost" href="${esc(contentUrl)}?download=true">DL</a>` : ''}
-          ${currentUser?.role === 'admin' ? `<button type="button" class="icon-btn sm ghost" style="color:var(--danger-text);" onclick="deleteCamRecording('${escJs(r.id)}','${escJs(r.remote_filename)}')" aria-label="Delete recording" title="Delete recording">${iconSvg('trash', 'ic ic-sm')}</button>` : ''}
-        </div>
-      </div>`;
-    }).join('') || '<div class="empty-state" style="padding:24px;"><span>No playable archived recordings yet. Click ● Record to capture one.</span></div>') + note;
+    archRecsCache = d.recordings || [];
+    archRecsShown = 10;
+    archRecsSelected.clear();
+    const selAll = document.getElementById('camArchSelectAll');
+    if (selAll) selAll.checked = false;
+    renderCamRecordings(false);
   } catch (_) {}
+}
+
+async function batchDeleteArchRecs() {
+  if (!currentCamId || !archRecsSelected.size) return;
+  const ids = Array.from(archRecsSelected);
+  const ok = await confirmModal({
+    title: `Delete ${ids.length} Archived Recordings?`,
+    message: `Permanently delete ${ids.length} selected clip${ids.length === 1 ? '' : 's'} from Alpha Cloud?`,
+    confirmText: 'Delete Selected',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/recordings/batch-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    });
+    toast(`Deleted ${res.deleted || 0} archived recording(s)`, 'ok');
+    loadCamRecordings();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
+}
+
+async function deleteAllBrokenRecs() {
+  if (!currentCamId) return;
+  const n = archRecsCache.filter((r) => r.valid_video === false).length;
+  if (!n) return;
+  const ok = await confirmModal({
+    title: `Delete All ${n} Broken Legacy Clips?`,
+    message: `Permanently remove all ${n} corrupted pre-fix recordings missing SPS/PPS headers to free storage?`,
+    confirmText: 'Delete All Broken',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api(`/api/cctv/${encodeURIComponent(currentCamId)}/recordings/batch-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all_broken: true }),
+    });
+    toast(`Deleted ${res.deleted || 0} broken legacy clip(s)`, 'ok');
+    loadCamRecordings();
+    loadOverview();
+  } catch (e) { toast(e.message, 'danger'); }
 }
 
 async function deleteCamRecording(recId, name) {

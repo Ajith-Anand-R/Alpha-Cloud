@@ -2304,14 +2304,90 @@ async fn set_cam_creds(State(st): State<AppState>, headers: HeaderMap, AxPath(ca
 async fn set_cam_retention(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
     let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
-    let days = match req_i64(&b, "retention_days", 1, 3650, Some(7)) { Ok(n) => n, Err(r) => return r };
+    let days = match req_i64(&b, "retention_days", 1, 3650, Some(180)) { Ok(n) => n, Err(r) => return r };
     let auto_del = b.get("auto_delete_expired").and_then(|v| v.as_bool()).unwrap_or(false);
-    if let Err(e) = st.cctv.update_retention(&cam_id, days, auto_del) {
+    let comp_days = b.get("compress_after_days").and_then(|v| v.as_i64());
+    let arch_days = b.get("archive_after_days").and_then(|v| v.as_i64());
+    let del_days = b.get("auto_delete_days").and_then(|v| v.as_i64());
+    let comp_en = b.get("auto_compress_enabled").and_then(|v| v.as_bool());
+    let arch_en = b.get("auto_archive_enabled").and_then(|v| v.as_bool());
+    if let Err(e) = st.cctv.update_retention_policy(&cam_id, days, auto_del, comp_days, arch_days, del_days, comp_en, arch_en) {
         return api_err(StatusCode::BAD_REQUEST, e);
     }
     st.db.audit(&u.username, "cctv_retention", "ok", Some(&cam_id), Some(&client_ip(&headers, None)), None);
-    st.sync.publish("cctv_updated", "cctv", json!({"camera_id": cam_id, "retention_days": days, "auto_delete_expired": auto_del}), &u.username, dev_id(&headers, None).as_deref(), None, true);
+    st.sync.publish("cctv_updated", "cctv", json!({"camera_id": cam_id, "retention_days": days, "auto_delete_expired": auto_del, "compress_after_days": comp_days, "archive_after_days": arch_days, "auto_delete_days": del_days}), &u.username, dev_id(&headers, None).as_deref(), None, true);
     Json(json!({ "ok": true })).into_response()
+}
+
+async fn batch_delete_cam_recordings(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
+    let all_broken = b.get("all_broken").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ids: Vec<String> = b.get("ids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    match st.cctv.batch_delete_recordings(&cam_id, &ids, all_broken) {
+        Ok(res) => {
+            st.db.audit(&u.username, "cctv_batch_delete", "ok", Some(&format!("{cam_id}:{}", res["deleted"])), Some(&client_ip(&headers, None)), None);
+            st.sync.publish("cctv_updated", "cctv", json!({"camera_id": cam_id, "action": "batch_delete", "deleted": res["deleted"]}), &u.username, dev_id(&headers, None).as_deref(), None, true);
+            Json(res).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn batch_delete_remote_recordings(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
+    let files: Vec<String> = b.get("files")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let mut deleted = 0usize;
+    let mut failed = 0usize;
+    for file in files {
+        if !CctvManager::is_valid_recording_path(&file) {
+            failed += 1;
+            continue;
+        }
+        let path = format!("/api/recordings?file={}", urlencoding::encode(&file));
+        match st.cctv.request_camera_json(&cam_id, &path, reqwest::Method::DELETE, None, std::time::Duration::from_secs(6)).await {
+            Ok(_) => deleted += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    st.db.audit(&u.username, "cctv_batch_delete_remote", "ok", Some(&format!("{cam_id}:{deleted}")), Some(&client_ip(&headers, None)), None);
+    Json(json!({ "ok": true, "deleted": deleted, "failed": failed })).into_response()
+}
+
+async fn play_cam_recording(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxPath((cam_id, rec_id)): AxPath<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    let dl = q.get("download").map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let cctv = st.cctv.clone();
+    let resolved = tokio::task::spawn_blocking(move || cctv.resolve_playable_recording(&cam_id, &rec_id)).await;
+    match resolved {
+        Ok(Ok((phys, name))) => serve_physical_file(phys, "video/mp4", &name, dl, &headers).await,
+        Ok(Err(e)) => api_err(StatusCode::NOT_FOUND, e),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn run_cam_lifecycle(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    match st.cctv.run_lifecycle_pass(&cam_id).await {
+        Ok(res) => {
+            st.db.audit(&u.username, "cctv_lifecycle", "ok", Some(&cam_id), Some(&client_ip(&headers, None)), None);
+            st.sync.publish("cctv_updated", "cctv", json!({"camera_id": cam_id, "action": "lifecycle", "result": res}), &u.username, dev_id(&headers, None).as_deref(), None, true);
+            Json(res).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 async fn cam_status(State(st): State<AppState>, headers: HeaderMap, AxPath(cam_id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -4761,9 +4837,13 @@ async fn main() {
         .route("/api/cctv/:cam_id/events", get(cam_events))
         .route("/api/cctv/:cam_id/events/snapshot", get(cam_event_snapshot))
         .route("/api/cctv/:cam_id/remote-recordings", get(cam_remote_recordings).delete(cam_remote_recording_delete))
+        .route("/api/cctv/:cam_id/remote-recordings/batch-delete", post(batch_delete_remote_recordings))
         .route("/api/cctv/:cam_id/remote-recordings/download", get(cam_remote_recording_download))
         .route("/api/cctv/:cam_id/sync", post(sync_cam_recordings))
+        .route("/api/cctv/:cam_id/lifecycle/run", post(run_cam_lifecycle))
         .route("/api/cctv/:cam_id/recordings", get(list_cam_recordings))
+        .route("/api/cctv/:cam_id/recordings/batch-delete", post(batch_delete_cam_recordings))
+        .route("/api/cctv/:cam_id/recordings/:rec_id/play", get(play_cam_recording))
         .route("/api/cctv/:cam_id/recordings/:rec_id", delete(delete_cam_recording))
         .route("/api/apps", get(list_hosted_apps).post(register_hosted_app))
         .route("/api/apps/:app_id/health", get(health_hosted_app))

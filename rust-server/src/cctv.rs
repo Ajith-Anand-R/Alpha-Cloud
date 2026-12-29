@@ -420,7 +420,10 @@ impl CctvManager {
             "SELECT id, name, base_url, rtsp_url, username, retention_days, auto_delete_expired, \
              last_status_json, last_seen_at, online, COALESCE(password_enc,'') != '', \
              COALESCE(delivery_mode,'save_and_upload'), COALESCE(enabled,1), \
-             COALESCE(ingest_token_hash,'') != '' \
+             COALESCE(ingest_token_hash,'') != '', \
+             COALESCE(compress_after_days,7), COALESCE(archive_after_days,30), \
+             COALESCE(auto_delete_days,180), COALESCE(auto_compress_enabled,1), \
+             COALESCE(auto_archive_enabled,1) \
              FROM cctv_cameras ORDER BY name",
         )
         .and_then(|mut stmt| {
@@ -452,6 +455,11 @@ impl CctvManager {
                     "has_credentials": row.get::<_, bool>(10)?,
                     "delivery_mode": row.get::<_, String>(11)?,
                     "has_ingest_token": row.get::<_, bool>(13)?,
+                    "compress_after_days": row.get::<_, i64>(14)?,
+                    "archive_after_days": row.get::<_, i64>(15)?,
+                    "auto_delete_days": row.get::<_, i64>(16)?,
+                    "auto_compress_enabled": row.get::<_, i64>(17)? == 1,
+                    "auto_archive_enabled": row.get::<_, i64>(18)? == 1,
                     "live_recording": live_started.is_some(),
                     "live_recording_started_at": live_started,
                 }))
@@ -461,14 +469,32 @@ impl CctvManager {
         .unwrap_or_default()
     }
 
-    pub fn update_retention(&self, cam_id: &str, days: i64, auto_del: bool) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_retention_policy(
+        &self,
+        cam_id: &str,
+        retention_days: i64,
+        auto_del: bool,
+        compress_after_days: Option<i64>,
+        archive_after_days: Option<i64>,
+        auto_delete_days: Option<i64>,
+        auto_compress_enabled: Option<bool>,
+        auto_archive_enabled: Option<bool>,
+    ) -> Result<(), String> {
         self.ensure_enabled(cam_id)?;
+        let del_days = auto_delete_days.unwrap_or(retention_days).clamp(1, 3650);
+        let comp_days = compress_after_days.unwrap_or(7).clamp(1, 3650);
+        let arch_days = archive_after_days.unwrap_or(30).clamp(comp_days, 3650);
+        let comp_en = if auto_compress_enabled.unwrap_or(true) { 1 } else { 0 };
+        let arch_en = if auto_archive_enabled.unwrap_or(true) { 1 } else { 0 };
         let rows = self
             .db
             .lock()
             .execute(
-                "UPDATE cctv_cameras SET retention_days=?, auto_delete_expired=? WHERE id=?",
-                params![days.clamp(1, 3650), if auto_del { 1 } else { 0 }, cam_id],
+                "UPDATE cctv_cameras SET retention_days=?, auto_delete_expired=?, \
+                 compress_after_days=?, archive_after_days=?, auto_delete_days=?, \
+                 auto_compress_enabled=?, auto_archive_enabled=? WHERE id=?",
+                params![del_days, if auto_del { 1 } else { 0 }, comp_days, arch_days, del_days, comp_en, arch_en, cam_id],
             )
             .map_err(|e| e.to_string())?;
         if rows == 0 {
@@ -941,6 +967,21 @@ impl CctvManager {
         tokio::task::spawn_blocking(move || {
             audit_mgr.audit_untagged_recordings();
         });
+        // Hourly tiered lifecycle pass: compress unseen >7d, zip-archive unseen >30d, auto-delete >180d
+        let lc_mgr = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                let ids: Vec<String> = lc_mgr
+                    .list_cameras()
+                    .into_iter()
+                    .filter_map(|c| c["id"].as_str().map(str::to_owned))
+                    .collect();
+                for id in ids {
+                    let _ = lc_mgr.run_lifecycle_pass(&id).await;
+                }
+            }
+        });
         if cfg.backup_interval_seconds == 0 {
             return;
         }
@@ -1186,28 +1227,315 @@ impl CctvManager {
     }
 
     pub fn delete_recording(&self, cam_id: &str, rec_id: &str) -> Result<bool, String> {
-        let fid_opt: Option<Option<String>> = self
+        let row_opt: Option<(Option<String>, Option<String>, Option<String>)> = self
             .db
             .lock()
             .query_row(
-                "SELECT local_file_id FROM cctv_recordings WHERE id = ? AND camera_id = ?",
+                "SELECT local_file_id, archive_volume_id, archive_rel_path FROM cctv_recordings WHERE id = ? AND camera_id = ?",
                 params![rec_id, cam_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some(Some(file_id)) = fid_opt else {
+        let Some((file_id_opt, _arch_vid, _arch_rel)) = row_opt else {
             return Ok(false);
         };
-        self.storage.purge_file(&file_id)?;
+        if let Some(file_id) = file_id_opt {
+            let _ = self.storage.purge_file(&file_id);
+        }
         self.db
             .lock()
             .execute(
-                "UPDATE cctv_recordings SET local_file_id=NULL WHERE id=? AND camera_id=?",
+                "UPDATE cctv_recordings SET local_file_id=NULL, storage_tier='deleted', archive_rel_path=NULL, archive_volume_id=NULL, archive_entry=NULL WHERE id=? AND camera_id=?",
                 params![rec_id, cam_id],
             )
             .map_err(|e| e.to_string())?;
         Ok(true)
+    }
+
+    pub fn batch_delete_recordings(&self, cam_id: &str, ids: &[String], all_broken: bool) -> Result<Value, String> {
+        let target_ids: Vec<String> = if all_broken {
+            self.db
+                .lock()
+                .prepare("SELECT id FROM cctv_recordings WHERE camera_id = ? AND valid_video = 0 AND (local_file_id IS NOT NULL OR storage_tier = 'archived')")
+                .and_then(|mut st| {
+                    let rs = st.query_map(params![cam_id], |r| r.get::<_, String>(0))?;
+                    Ok(rs.filter_map(Result::ok).collect())
+                })
+                .map_err(|e| e.to_string())?
+        } else {
+            ids.to_vec()
+        };
+        let mut deleted = 0usize;
+        for rid in target_ids {
+            if self.delete_recording(cam_id, &rid).unwrap_or(false) {
+                deleted += 1;
+            }
+        }
+        Ok(json!({ "ok": true, "deleted": deleted }))
+    }
+
+    pub fn mark_recording_viewed(&self, cam_id: &str, rec_id: &str) {
+        let _ = self.db.lock().execute(
+            "UPDATE cctv_recordings SET last_viewed_at=? WHERE id=? AND camera_id=?",
+            params![now_ts(), rec_id, cam_id],
+        );
+    }
+
+    /// Resolves a recording (raw, compressed, OR extracted on-demand from a monthly `.zip` archive) to a playable local MP4 path.
+    pub fn resolve_playable_recording(&self, cam_id: &str, rec_id: &str) -> Result<(PathBuf, String), String> {
+        let row: (Option<String>, String, Option<String>, Option<String>, Option<String>, String) = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT local_file_id, COALESCE(storage_tier,'raw'), archive_volume_id, archive_rel_path, archive_entry, remote_filename \
+                 FROM cctv_recordings WHERE id=? AND camera_id=?",
+                params![rec_id, cam_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .map_err(|_| "Recording not found".to_string())?;
+        self.mark_recording_viewed(cam_id, rec_id);
+        let (file_id_opt, tier, arch_vid, arch_rel, arch_entry, remote_filename) = row;
+        let display_name = remote_filename.rsplit('/').next().unwrap_or("recording.mp4").to_string();
+
+        if tier == "archived" {
+            let (Some(vid), Some(rel), Some(entry)) = (arch_vid, arch_rel, arch_entry) else {
+                return Err("Archive metadata missing".into());
+            };
+            let zip_path = self.storage.resolve_physical_path(&vid, &rel)?;
+            let cache_dir = self.storage.uploads_tmp.join("cctv_zip_cache");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let out_path = cache_dir.join(format!("{rec_id}.mp4"));
+            if !out_path.is_file() {
+                let zfile = std::fs::File::open(&zip_path).map_err(|e| format!("Archive missing: {e}"))?;
+                let mut archive = zip::ZipArchive::new(zfile).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
+                let mut entry_file = archive.by_name(&entry).map_err(|e| format!("Clip missing in archive: {e}"))?;
+                let mut out = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+                std::io::copy(&mut entry_file, &mut out).map_err(|e| e.to_string())?;
+            }
+            return Ok((out_path, display_name));
+        }
+
+        let Some(file_id) = file_id_opt else {
+            return Err("Recording file is unavailable".into());
+        };
+        let rec = self.storage.get_file(&file_id).ok_or("File record missing")?;
+        let phys = self.storage.resolve_physical_path(
+            rec["volume_id"].as_str().unwrap_or(""),
+            rec["rel_path"].as_str().unwrap_or(""),
+        )?;
+        Ok((phys, display_name))
+    }
+
+    /// Runs tiered storage optimization for one camera:
+    /// 1) Compress unseen > `compress_after_days` (default 7d) with H.264/AAC (keeps playable)
+    /// 2) Group & deflate unseen > `archive_after_days` (default 30d) into monthly `.zip` archives
+    /// 3) Auto-delete > `auto_delete_days` (default 180d) when `auto_delete_expired` is enabled
+    pub async fn run_lifecycle_pass(&self, cam_id: &str) -> Result<Value, String> {
+        let now = now_ts();
+        let (comp_days, arch_days, del_days, comp_en, arch_en, del_en): (i64, i64, i64, i64, i64, i64) = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT COALESCE(compress_after_days,7), COALESCE(archive_after_days,30), \
+                 COALESCE(auto_delete_days,180), COALESCE(auto_compress_enabled,1), \
+                 COALESCE(auto_archive_enabled,1), COALESCE(auto_delete_expired,0) \
+                 FROM cctv_cameras WHERE id=?",
+                params![cam_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .map_err(|_| "Camera not found".to_string())?;
+
+        let mut compressed = 0usize;
+        let mut archived = 0usize;
+        let mut deleted = 0usize;
+
+        // Tier 1: Compress unseen > comp_days (max 5 per pass to protect thermals)
+        if comp_en == 1 && probe_ffmpeg_capabilities()["ffmpeg"].as_bool() == Some(true) {
+            let cutoff = now - comp_days.max(1) * 86_400;
+            let candidates: Vec<(String, String, i64)> = self
+                .db
+                .lock()
+                .prepare(
+                    "SELECT id, local_file_id, size_bytes FROM cctv_recordings \
+                     WHERE camera_id=? AND local_file_id IS NOT NULL AND valid_video=1 \
+                     AND COALESCE(storage_tier,'raw')='raw' \
+                     AND COALESCE(last_viewed_at, recorded_at) < ? \
+                     ORDER BY recorded_at ASC LIMIT 5",
+                )
+                .and_then(|mut st| {
+                    let rs = st.query_map(params![cam_id, cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                    Ok(rs.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            for (rid, fid, orig_sz) in candidates {
+                let Some(frec) = self.storage.get_file(&fid) else { continue };
+                let Ok(phys) = self.storage.resolve_physical_path(
+                    frec["volume_id"].as_str().unwrap_or(""),
+                    frec["rel_path"].as_str().unwrap_or(""),
+                ) else { continue };
+                if !phys.is_file() { continue; }
+                let tmp_out = self.storage.uploads_tmp.join(format!("cctv_comp_{rid}.mp4"));
+                let _g = StagedRecording(tmp_out.clone());
+                let status = Command::new("ffmpeg")
+                    .args([
+                        "-hide_banner", "-loglevel", "error", "-y",
+                        "-i", phys.to_string_lossy().as_ref(),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+                        "-c:a", "aac", "-b:a", "32k",
+                        "-movflags", "+faststart",
+                        tmp_out.to_string_lossy().as_ref(),
+                    ])
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .status()
+                    .await;
+                if let Ok(st) = status {
+                    if st.success() {
+                        if let Ok(meta) = std::fs::metadata(&tmp_out) {
+                            let new_sz = meta.len() as i64;
+                            if new_sz > 4096 && new_sz < (orig_sz * 90) / 100 && check_file_avcc(&tmp_out) == Some(true) {
+                                if std::fs::copy(&tmp_out, &phys).is_ok() {
+                                    let _ = self.db.lock().execute(
+                                        "UPDATE files SET size_bytes=?, updated_at=? WHERE id=?",
+                                        params![new_sz, now, fid],
+                                    );
+                                    let _ = self.db.lock().execute(
+                                        "UPDATE cctv_recordings SET size_bytes=?, storage_tier='compressed', compressed_at=? WHERE id=?",
+                                        params![new_sz, now, rid],
+                                    );
+                                    compressed += 1;
+                                }
+                            } else {
+                                // Already optimal; mark compressed so we don't re-encode forever
+                                let _ = self.db.lock().execute(
+                                    "UPDATE cctv_recordings SET storage_tier='compressed', compressed_at=? WHERE id=?",
+                                    params![now, rid],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 2: Monthly ZIP bundle unseen > arch_days
+        if arch_en == 1 {
+            let cutoff = now - arch_days.max(1) * 86_400;
+            let to_zip: Vec<(String, String, String, i64)> = self
+                .db
+                .lock()
+                .prepare(
+                    "SELECT id, local_file_id, remote_filename, recorded_at FROM cctv_recordings \
+                     WHERE camera_id=? AND local_file_id IS NOT NULL AND valid_video=1 \
+                     AND COALESCE(storage_tier,'raw') IN ('raw','compressed') \
+                     AND COALESCE(last_viewed_at, recorded_at) < ? \
+                     ORDER BY recorded_at ASC LIMIT 25",
+                )
+                .and_then(|mut st| {
+                    let rs = st.query_map(params![cam_id, cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                    Ok(rs.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            if !to_zip.is_empty() {
+                let mut by_month: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+                for (rid, fid, rname, rec_at) in to_zip {
+                    let ym = chrono::DateTime::from_timestamp(rec_at, 0)
+                        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m").to_string())
+                        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
+                    by_month.entry(ym).or_default().push((rid, fid, rname));
+                }
+                for (ym, items) in by_month {
+                    let arch_vdir = format!("/Backups/Alpha Cam/{cam_id}/archives");
+                    let _ = self.storage.ensure_dir(&arch_vdir, "auto");
+                    let vol = match self.storage.select_volume(10 * 1024 * 1024, None, &arch_vdir) {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
+                    let vid = vol["id"].as_str().unwrap_or("").to_string();
+                    let rel = format!("Backups/Alpha Cam/{cam_id}/archives/{ym}.zip");
+                    let Ok(zip_phys) = self.storage.resolve_physical_path(&vid, &rel) else { continue };
+                    if let Some(p) = zip_phys.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let mut existing_entries: Vec<(String, Vec<u8>)> = Vec::new();
+                    if zip_phys.is_file() {
+                        if let Ok(zf) = std::fs::File::open(&zip_phys) {
+                            if let Ok(mut zr) = zip::ZipArchive::new(zf) {
+                                for i in 0..zr.len() {
+                                    if let Ok(mut e) = zr.by_index(i) {
+                                        let Ok(name) = e.name().map(|n| n.into_owned()) else { continue };
+                                        let mut buf = Vec::new();
+                                        if e.read_to_end(&mut buf).is_ok() {
+                                            existing_entries.push((name, buf));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let tmp_zip = zip_phys.with_extension("zip.tmp");
+                    let mut added: Vec<(String, String, String)> = Vec::new();
+                    if let Ok(out_f) = std::fs::File::create(&tmp_zip) {
+                        let mut zw = zip::ZipWriter::new(out_f);
+                        let opts = zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated);
+                        for (name, data) in existing_entries {
+                            if zw.start_file(&name, opts).is_ok() {
+                                let _ = std::io::Write::write_all(&mut zw, &data);
+                            }
+                        }
+                        for (rid, fid, rname) in items {
+                            let Some(frec) = self.storage.get_file(&fid) else { continue };
+                            let Ok(phys) = self.storage.resolve_physical_path(
+                                frec["volume_id"].as_str().unwrap_or(""),
+                                frec["rel_path"].as_str().unwrap_or(""),
+                            ) else { continue };
+                            let entry_name = rname.replace('/', "_");
+                            if let Ok(bytes) = std::fs::read(&phys) {
+                                if zw.start_file(&entry_name, opts).is_ok()
+                                    && std::io::Write::write_all(&mut zw, &bytes).is_ok()
+                                {
+                                    added.push((rid, fid, entry_name));
+                                }
+                            }
+                        }
+                        if zw.finish().is_ok() && std::fs::rename(&tmp_zip, &zip_phys).is_ok() {
+                            for (rid, fid, entry_name) in added {
+                                let _ = self.storage.purge_file(&fid);
+                                let _ = self.db.lock().execute(
+                                    "UPDATE cctv_recordings SET local_file_id=NULL, storage_tier='archived', archive_volume_id=?, archive_rel_path=?, archive_entry=? WHERE id=?",
+                                    params![vid, rel, entry_name, rid],
+                                );
+                                archived += 1;
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&tmp_zip);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Auto-delete older than del_days (default 180 days / 6 months)
+        if del_en == 1 && del_days > 0 {
+            let cutoff = now - del_days * 86_400;
+            let expired: Vec<String> = self
+                .db
+                .lock()
+                .prepare("SELECT id FROM cctv_recordings WHERE camera_id=? AND recorded_at < ? AND (local_file_id IS NOT NULL OR storage_tier='archived')")
+                .and_then(|mut st| {
+                    let rs = st.query_map(params![cam_id, cutoff], |r| r.get::<_, String>(0))?;
+                    Ok(rs.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            for rid in expired {
+                if self.delete_recording(cam_id, &rid).unwrap_or(false) {
+                    deleted += 1;
+                }
+            }
+        }
+
+        Ok(json!({ "ok": true, "compressed": compressed, "archived": archived, "deleted": deleted }))
     }
 
     /// Checks legacy `cctv_recordings` rows lacking `codec_info` and flags broken empty-`avcC` MP4s.
@@ -1255,9 +1583,12 @@ impl CctvManager {
     pub fn list_archived_recordings(&self, cam_id: &str) -> Vec<Value> {
         let conn = self.db.lock();
         conn.prepare(
-            "SELECT cr.id, cr.camera_id, cr.remote_filename, cr.local_file_id, cr.size_bytes, cr.recorded_at, cr.synced_at, f.virtual_path, f.volume_id, \
-             COALESCE(cr.source_kind,'pull'), cr.codec_info, COALESCE(cr.valid_video,1) \
-             FROM cctv_recordings cr JOIN files f ON f.id = cr.local_file_id WHERE cr.camera_id = ? AND f.is_trashed=0 ORDER BY cr.recorded_at DESC",
+            "SELECT cr.id, cr.camera_id, cr.remote_filename, cr.local_file_id, cr.size_bytes, cr.recorded_at, cr.synced_at, \
+             f.virtual_path, f.volume_id, COALESCE(cr.source_kind,'pull'), cr.codec_info, COALESCE(cr.valid_video,1), \
+             COALESCE(cr.storage_tier,'raw'), cr.last_viewed_at, cr.archive_rel_path \
+             FROM cctv_recordings cr LEFT JOIN files f ON f.id = cr.local_file_id \
+             WHERE cr.camera_id = ? AND ((f.id IS NOT NULL AND f.is_trashed=0) OR cr.storage_tier='archived') \
+             ORDER BY cr.recorded_at DESC",
         )
         .and_then(|mut st| {
             let rows = st.query_map(params![cam_id], |r| {
@@ -1274,6 +1605,9 @@ impl CctvManager {
                     "source_kind": r.get::<_, String>(9)?,
                     "codec_info": r.get::<_, Option<String>>(10)?,
                     "valid_video": r.get::<_, i64>(11)? == 1,
+                    "storage_tier": r.get::<_, String>(12)?,
+                    "last_viewed_at": r.get::<_, Option<i64>>(13)?,
+                    "archive_rel_path": r.get::<_, Option<String>>(14)?,
                 }))
             })?;
             Ok(rows.filter_map(Result::ok).collect())

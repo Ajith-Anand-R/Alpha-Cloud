@@ -298,6 +298,10 @@
               <p class="overview-meta" id="heroMeta">Your private cloud — synced across every device</p>
             </div>
             <div class="overview-actions">
+              <button type="button" id="ovAwayBtn" class="btn" style="border-color:var(--danger);color:var(--danger-text);" onclick="toggleHomeAwayRecord()">
+                <span class="status-dot" style="background:currentColor;"></span>
+                <span id="ovAwayBtnLabel">Going Out · Live Rec</span>
+              </button>
               <label class="btn primary" style="cursor:pointer;">
                 <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
                 <span>Upload</span>
@@ -771,24 +775,53 @@
 
           <div class="grid-2 section-gap">
             <div class="card card-flush" id="camRemoteRecsCard">
-              <div class="card-hdr">
-                <h3>Phone Recordings</h3>
-                <button type="button" class="ghost sm" onclick="loadRemoteCamRecordings()">Refresh</button>
+              <div class="card-hdr card-hdr-wrap">
+                <div class="row" style="gap:8px;">
+                  <h3>Phone Recordings</h3>
+                  <span class="badge" id="camRemoteCountBadge">0</span>
+                </div>
+                <div class="row" style="gap:6px;">
+                  <button type="button" class="sm danger hidden" id="camRemoteBatchDelBtn" onclick="batchDeleteRemoteRecs()">Delete (0)</button>
+                  <button type="button" class="ghost sm" onclick="loadRemoteCamRecordings()">Refresh</button>
+                </div>
+              </div>
+              <div class="row" id="camRemoteSelectBar" style="padding:6px 14px;border-bottom:1px solid var(--divider);gap:10px;font-size:12px;">
+                <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+                  <input type="checkbox" id="camRemoteSelectAll" onchange="toggleSelectAllRemoteRecs(this.checked)" />
+                  Select shown
+                </label>
               </div>
               <div id="camRemoteRecsBox" class="list-clean"></div>
+              <div id="camRemoteMoreWrap" class="hidden" style="padding:10px 14px;text-align:center;border-top:1px solid var(--divider);">
+                <button type="button" class="sm ghost" id="camRemoteMoreBtn" onclick="loadMoreRemoteRecs()">Load more</button>
+              </div>
             </div>
             <div class="card card-flush">
               <div class="card-hdr card-hdr-wrap">
-                <div class="row" style="gap:10px;">
+                <div class="row" style="gap:8px;">
                   <h3>Archived Backups</h3>
+                  <span class="badge" id="camArchCountBadge">0</span>
                   <label class="muted" style="font-size:11.5px;display:flex;align-items:center;gap:4px;cursor:pointer;">
-                    <input type="checkbox" id="camShowBrokenChk" onchange="loadCamRecordings()" />
-                    Show legacy broken
+                    <input type="checkbox" id="camShowBrokenChk" onchange="renderCamRecordings(true)" />
+                    Show broken
                   </label>
                 </div>
-                <button type="button" class="ghost sm" onclick="loadCamRecordings()">Refresh</button>
+                <div class="row" style="gap:6px;">
+                  <button type="button" class="sm hidden" id="camDelBrokenBtn" style="color:var(--danger-text);" onclick="deleteAllBrokenRecs()">Del Broken</button>
+                  <button type="button" class="sm danger hidden" id="camArchBatchDelBtn" onclick="batchDeleteArchRecs()">Delete (0)</button>
+                  <button type="button" class="ghost sm" onclick="loadCamRecordings()">Refresh</button>
+                </div>
+              </div>
+              <div class="row" id="camArchSelectBar" style="padding:6px 14px;border-bottom:1px solid var(--divider);gap:10px;font-size:12px;">
+                <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+                  <input type="checkbox" id="camArchSelectAll" onchange="toggleSelectAllArchRecs(this.checked)" />
+                  Select shown
+                </label>
               </div>
               <div id="camRecsBox" class="list-clean"></div>
+              <div id="camArchMoreWrap" class="hidden" style="padding:10px 14px;text-align:center;border-top:1px solid var(--divider);">
+                <button type="button" class="sm ghost" id="camArchMoreBtn" onclick="loadMoreArchRecs()">Load more</button>
+              </div>
             </div>
           </div>
 
@@ -802,6 +835,7 @@
                 <div class="row" style="margin-bottom:10px;">
                   <button type="button" class="sm" onclick="copyCamRtspUrl()">Copy RTSP</button>
                   <button type="button" class="sm" onclick="linkCamCloudUpload()">Link Cloud Auto-Upload</button>
+                  <button type="button" class="sm" onclick="runCamLifecycleNow()">Compress &amp; Optimize Now</button>
                   <button type="button" class="sm" onclick="openCamZonesModal()">ROI Zones</button>
                   <button type="button" class="sm" onclick="openCamSyncUrlModal()">Sync URL</button>
                   <button type="button" class="sm" onclick="camControl('sync_to_nvr')">Trigger Sync</button>
@@ -1982,7 +2016,7 @@
   <script src="/static/vendor/hls.min.js?v=1"></script>
   <script src="/static/upload_engine.js?v=4"></script>
   <script src="/static/v6_ui.js?v=2"></script>
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
   <script src="/static/client_backup.js?v=2"></script>
 </body>
 </html>
