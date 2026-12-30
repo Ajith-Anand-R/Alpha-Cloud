@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -213,6 +214,7 @@ pub struct StorageManager {
     cfg: AppConfig,
     pub uploads_tmp: PathBuf,
     vol_cache: Arc<RwLock<Option<(Instant, Vec<Value>)>>>,
+    scan_running: Arc<AtomicBool>,
 }
 
 impl StorageManager {
@@ -223,9 +225,14 @@ impl StorageManager {
             cfg,
             uploads_tmp,
             vol_cache: Arc::new(RwLock::new(None)),
+            scan_running: Arc::new(AtomicBool::new(false)),
         };
         let _ = mgr.refresh_volumes();
         mgr
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scan_running.load(Ordering::Relaxed)
     }
 
     pub fn volumes_cached(&self) -> Vec<Value> {
@@ -869,18 +876,71 @@ impl StorageManager {
             )
         };
 
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let mut rows: Vec<Value> = if search.is_some_and(|x| !x.is_empty()) {
-            let q = q_opt.unwrap_or_default();
-            stmt.query_map(params![trashed_i, q, q], file_row_to_json)
-        } else if let Some(p) = q_opt {
-            stmt.query_map(params![trashed_i, p], file_row_to_json)
+        let mut rows: Vec<Value> = if let Some(raw_q) = search.filter(|x| !x.is_empty()) {
+            let trimmed = raw_q.trim();
+            let like_any = format!("%{trimmed}%");
+            let like_prefix = format!("{trimmed}%");
+            // Sub-millisecond hybrid search: FTS5 prefix match + substring fallback,
+            // with prefix name matches ranked FIRST so results appear immediately while typing.
+            let fts_tokens: Vec<String> = trimmed
+                .split_whitespace()
+                .filter_map(|t| {
+                    let clean: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
+                    if clean.is_empty() { None } else { Some(format!("\"{clean}\"*")) }
+                })
+                .collect();
+            let mut found: Vec<Value> = Vec::new();
+            let mut seen_ids: HashSet<String> = HashSet::new();
+
+            if !fts_tokens.is_empty() {
+                let match_expr = fts_tokens.join(" AND ");
+                if let Ok(mut fts_stmt) = conn.prepare(&format!(
+                    "SELECT f.id, f.virtual_path, f.parent_path, f.name, f.is_dir, f.volume_id, f.rel_path, f.size_bytes, f.mime_type, f.sha256, f.is_favorite, f.is_trashed, f.trashed_at, f.replicated_to, f.created_at, f.updated_at, f.owner_id, f.visibility, f.version_num, f.blake3 \
+                     FROM search_fts s JOIN files f ON f.id = s.entity_id \
+                     WHERE s.entity_type = 'file' AND s.search_fts MATCH ? AND f.is_trashed = ? \
+                     ORDER BY (CASE WHEN lower(f.name) LIKE lower(?) THEN 0 WHEN lower(f.name) LIKE lower(?) THEN 1 ELSE 2 END), f.is_dir DESC, f.updated_at DESC \
+                     LIMIT 200"
+                )) {
+                    if let Ok(iter) = fts_stmt.query_map(params![match_expr, trashed_i, like_prefix, like_any], file_row_to_json) {
+                        for row in iter.flatten() {
+                            if let Some(id) = row["id"].as_str() {
+                                if seen_ids.insert(id.to_string()) {
+                                    found.push(row);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Substring fallback handles punctuation, extensions (.pdf), mid-word hits
+            if found.len() < 100 {
+                if let Ok(mut sub_stmt) = conn.prepare(&format!(
+                    "SELECT {FILE_COLS} FROM files WHERE is_trashed = ? AND (lower(name) LIKE lower(?) OR lower(virtual_path) LIKE lower(?)) \
+                     ORDER BY (CASE WHEN lower(name) LIKE lower(?) THEN 0 WHEN lower(name) LIKE lower(?) THEN 1 ELSE 2 END), is_dir DESC, updated_at DESC \
+                     LIMIT 200"
+                )) {
+                    if let Ok(iter) = sub_stmt.query_map(params![trashed_i, like_any, like_any, like_prefix, like_any], file_row_to_json) {
+                        for row in iter.flatten() {
+                            if let Some(id) = row["id"].as_str() {
+                                if seen_ids.insert(id.to_string()) {
+                                    found.push(row);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            found
         } else {
-            stmt.query_map(params![trashed_i], file_row_to_json)
-        }
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .collect();
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let iter = if let Some(p) = q_opt {
+                stmt.query_map(params![trashed_i, p], file_row_to_json)
+            } else {
+                stmt.query_map(params![trashed_i], file_row_to_json)
+            }
+            .map_err(|e| e.to_string())?;
+            iter.filter_map(Result::ok).collect()
+        };
 
         for item in &mut rows {
             let vid = item["volume_id"].as_str().unwrap_or("").to_string();
@@ -1885,6 +1945,23 @@ impl StorageManager {
     /// - Bounded parallel worker pool (up to 4 threads) computes single-pass SHA-256 + BLAKE3
     /// - Single batched SQLite transaction commits all directories, files & FTS5 rows
     pub fn scan_existing_files(&self) -> Value {
+        if self.scan_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return json!({
+                "busy": true,
+                "added": 0,
+                "updated": 0,
+                "skipped": 0,
+                "dirs_added": 0,
+                "duration_ms": 0,
+            });
+        }
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetFlag(&self.scan_running);
         let t0 = Instant::now();
         let volumes = self.refresh_volumes();
 

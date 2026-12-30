@@ -959,15 +959,31 @@ async fn list_volumes(State(st): State<AppState>, headers: HeaderMap, Query(q): 
 
 async fn scan_storage(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    if st.storage.is_scanning() {
+        return Json(json!({
+            "busy": true,
+            "added": 0,
+            "updated": 0,
+            "skipped": 0,
+            "dirs_added": 0,
+            "duration_ms": 0,
+            "indexed": 0,
+        })).into_response();
+    }
     let st_clone = st.clone();
     let res = tokio::task::spawn_blocking(move || {
         let s = st_clone.storage.scan_existing_files();
-        let m = st_clone.photos.sync_all_media(true);
+        let m = if s["busy"].as_bool() == Some(true) {
+            json!({"indexed": 0})
+        } else {
+            st_clone.photos.sync_all_media(true)
+        };
         (s, m)
     })
     .await
     .unwrap_or_else(|_| (json!({"added":0,"updated":0}), json!({"indexed":0})));
     let combined = json!({
+        "busy": res.0["busy"].as_bool().unwrap_or(false),
         "added": res.0["added"],
         "updated": res.0["updated"],
         "skipped": res.0["skipped"],
@@ -975,8 +991,11 @@ async fn scan_storage(State(st): State<AppState>, headers: HeaderMap) -> Respons
         "duration_ms": res.0["duration_ms"],
         "indexed": res.1["indexed"],
     });
-    st.db.audit(&u.username, "storage_scan", "ok", None, Some(&client_ip(&headers, None)), Some(&combined.to_string()));
-    st.sync.publish("storage_scanned", "storage", combined.clone(), &u.username, dev_id(&headers, None).as_deref(), None, true);
+    if combined["busy"].as_bool() != Some(true) {
+        st.overview_cache.clear();
+        st.db.audit(&u.username, "storage_scan", "ok", None, Some(&client_ip(&headers, None)), Some(&combined.to_string()));
+        st.sync.publish("storage_scanned", "storage", combined.clone(), &u.username, dev_id(&headers, None).as_deref(), None, true);
+    }
     Json(combined).into_response()
 }
 
@@ -4780,6 +4799,51 @@ async fn main() {
         zip_tokens: TtlCache::new(300, 32),
         http_client: shared_http,
     };
+
+    // Automatic incremental filesystem auto-indexer (15s after boot + every 180s, thermal-guarded, zero-I/O skip for unchanged files)
+    {
+        let st_idx = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            loop {
+                let (safe, _, _) = st_idx.jobs.thermal_check();
+                if safe && !st_idx.storage.is_scanning() {
+                    let st_run = st_idx.clone();
+                    if let Ok((s, indexed)) = tokio::task::spawn_blocking(move || {
+                        let s = st_run.storage.scan_existing_files();
+                        let changed = s["added"].as_i64().unwrap_or(0) > 0
+                            || s["updated"].as_i64().unwrap_or(0) > 0
+                            || s["dirs_added"].as_i64().unwrap_or(0) > 0;
+                        let idx = if changed {
+                            st_run.photos.sync_all_media(false)["indexed"].as_i64().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        (s, idx)
+                    }).await {
+                        let added = s["added"].as_i64().unwrap_or(0);
+                        let updated = s["updated"].as_i64().unwrap_or(0);
+                        let dirs_added = s["dirs_added"].as_i64().unwrap_or(0);
+                        if added > 0 || updated > 0 || dirs_added > 0 {
+                            st_idx.overview_cache.clear();
+                            let payload = json!({
+                                "auto": true,
+                                "added": added,
+                                "updated": updated,
+                                "dirs_added": dirs_added,
+                                "skipped": s["skipped"],
+                                "duration_ms": s["duration_ms"],
+                                "indexed": indexed,
+                            });
+                            tracing::info!(added, updated, dirs_added, ms = s["duration_ms"].as_u64().unwrap_or(0), "Auto-index found changes");
+                            st_idx.sync.publish("storage_scanned", "storage", payload, "system", None, None, true);
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(180)).await;
+            }
+        });
+    }
 
     // Compress JSON/HTML/CSS/JS/VTT only; skip binary media & SSE streams for zero latency overhead
     let compress_pred = SizeAbove::new(512)

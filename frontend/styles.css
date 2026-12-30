@@ -1374,7 +1374,15 @@ button.full, .btn.full { width: 100%; }
 
 .search-box { position: relative; display: flex; align-items: center; min-width: 0; }
 .search-box .search-ic { position: absolute; left: 10px; color: var(--muted); pointer-events: none; }
-.search-box input { padding-left: 34px; padding-right: 30px; min-width: 180px; width: 100%; }
+.search-box input { padding-left: 34px; padding-right: 34px; min-width: 180px; width: 100%; }
+.search-box input[type="search"]::-webkit-search-cancel-button,
+.search-box input[type="search"]::-webkit-search-decoration,
+.search-box input[type="search"]::-webkit-search-results-button,
+.search-box input[type="search"]::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
 .search-clear {
   position: absolute;
   right: 4px;
@@ -1389,6 +1397,29 @@ button.full, .btn.full { width: 100%; }
   border-radius: 50%;
 }
 .search-clear:hover { background: var(--surface-hover); color: var(--text); }
+.search-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 2px 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+mark.search-hl {
+  background: var(--brand-soft);
+  color: var(--brand-bright);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 700;
+}
+.is-spinning .idx-spin-ic {
+  animation: acSpin 0.8s linear infinite;
+}
+@keyframes acSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
 
 .switch { position: relative; display: inline-flex; width: 48px; height: 28px; flex-shrink: 0; cursor: pointer; }
 .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
@@ -1926,7 +1957,22 @@ tr.drop-target > td {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
+  min-width: 0;
+}
+.drive-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.drive-selects-row,
+.drive-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 .drive-meta-row {
@@ -2954,14 +3000,31 @@ tbody tr:hover td { background: var(--surface-hover); }
 
   .overview-actions { width: 100%; }
   .overview-actions > * { flex: 1 1 auto; }
-  .files-header-row { flex-direction: column; align-items: stretch !important; gap: 8px; }
-  .files-header-row .row-nowrap { width: 100%; }
+  .files-header-row { flex-direction: column; align-items: stretch !important; gap: 6px; margin-bottom: 8px !important; }
+  .files-header-row .row-nowrap { width: 100%; gap: 6px; }
   .files-header-row .search-box { flex: 1; min-width: 0; }
+  .drive-toolbar { gap: 8px; margin-bottom: 8px; }
   .drive-toolbar > * { width: 100%; }
-  .drive-toolbar .row { width: 100%; gap: 6px; }
-  .drive-toolbar select { flex: 1 1 calc(50% - 3px); min-width: 0; }
-  .drive-toolbar .row > button,
-  .drive-toolbar .row > label.btn { flex: 1 1 auto; }
+  .drive-controls-row { flex-direction: column; align-items: stretch; gap: 6px; width: 100%; }
+  .drive-selects-row { flex-wrap: nowrap; gap: 5px; width: 100%; }
+  .drive-selects-row select { flex: 1 1 0; min-width: 0; min-height: 36px; font-size: 12.5px; padding: 0 8px; }
+  .drive-actions-row { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 6px; width: 100%; padding-bottom: 2px; }
+  .drive-actions-row::-webkit-scrollbar { display: none; }
+  .drive-actions-row > button,
+  .drive-actions-row > label.btn { flex: 1 0 auto; min-height: 36px; font-size: 12.5px; padding: 0 10px; white-space: nowrap; }
+  .drive-meta-row { margin-bottom: 8px; }
+
+  /* Focus/instant search mode on mobile: collapse toolbars so results sit RIGHT BELOW search bar above keyboard! */
+  #tab-files.files-searching #filesBreadcrumb,
+  #tab-files.files-searching .drive-toolbar,
+  #tab-files.files-searching .drive-meta-row,
+  #tab-files.files-searching .drive-view-seg { display: none !important; }
+  #tab-files.files-searching .files-header-row { margin-bottom: 4px !important; }
+  #tab-files.files-searching .search-box input { min-height: 40px; }
+  #tab-files.files-searching #filesSearchStatus { padding: 2px 2px 6px; }
+  #tab-files.files-searching #filesGridView { gap: 8px; }
+  #tab-files.files-searching .file-card { padding: 8px; gap: 5px; }
+  #tab-files.files-searching .file-card-preview { height: 74px; }
   .media-hero-body .row > button { flex: 1 1 auto; }
 
   .file-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }

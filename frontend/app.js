@@ -383,11 +383,79 @@ function toggleSearchClear(inputId, btnId) {
   if (inp && btn) btn.classList.toggle('hidden', !inp.value);
 }
 
-function clearFileSearch() {
+let fileSearchTimer = null;
+let fileSearchSeq = 0;
+let fileSearchAbort = null;
+let fileSearchQueryActive = '';
+
+function setFilesSearchUi(active) {
+  const tab = document.getElementById('tab-files');
+  const doneBtn = document.getElementById('filesSearchDoneBtn');
   const inp = document.getElementById('fileSearchIn');
-  if (inp) inp.value = '';
+  const hasVal = !!(inp && inp.value.trim());
+  const on = !!(active || hasVal);
+  if (tab) tab.classList.toggle('files-searching', on);
+  if (doneBtn) doneBtn.classList.toggle('hidden', !on);
+}
+
+function exitFilesSearchFocus() {
+  const inp = document.getElementById('fileSearchIn');
+  if (inp) inp.blur();
+  if (!inp || !inp.value.trim()) setFilesSearchUi(false);
+}
+
+function onFileSearchBlur() {
+  setTimeout(() => {
+    const inp = document.getElementById('fileSearchIn');
+    if (document.activeElement === inp) return;
+    if (!inp || !inp.value.trim()) setFilesSearchUi(false);
+  }, 160);
+}
+
+function onFileSearchInput(val) {
   toggleSearchClear('fileSearchIn', 'fileSearchClear');
-  browsePath(currentPath);
+  setFilesSearchUi(true);
+  clearTimeout(fileSearchTimer);
+  const q = String(val || '').trim();
+  if (!q) {
+    if (fileSearchAbort) { try { fileSearchAbort.abort(); } catch (_) {} fileSearchAbort = null; }
+    fileSearchQueryActive = '';
+    const sb = document.getElementById('filesSearchStatus');
+    if (sb) sb.classList.add('hidden');
+    if (currentDriveMode === 'search') browsePath(currentPath, { fromHistory: true });
+    return;
+  }
+  const sb = document.getElementById('filesSearchStatus');
+  const sbt = document.getElementById('filesSearchStatusText');
+  if (sb && sbt) {
+    sb.classList.remove('hidden');
+    sbt.textContent = `Searching “${q}”…`;
+  }
+  fileSearchTimer = setTimeout(() => {
+    searchFiles({ fromHistory: true, instant: true });
+  }, 90);
+}
+
+function highlightMatch(text, query) {
+  const s = String(text ?? '');
+  const q = String(query || '').trim();
+  if (!q) return esc(s);
+  const idx = s.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return esc(s);
+  return `${esc(s.slice(0, idx))}<mark class="search-hl">${esc(s.slice(idx, idx + q.length))}</mark>${esc(s.slice(idx + q.length))}`;
+}
+
+function clearFileSearch() {
+  clearTimeout(fileSearchTimer);
+  if (fileSearchAbort) { try { fileSearchAbort.abort(); } catch (_) {} fileSearchAbort = null; }
+  fileSearchQueryActive = '';
+  const inp = document.getElementById('fileSearchIn');
+  if (inp) { inp.value = ''; inp.blur(); }
+  toggleSearchClear('fileSearchIn', 'fileSearchClear');
+  const sb = document.getElementById('filesSearchStatus');
+  if (sb) sb.classList.add('hidden');
+  setFilesSearchUi(false);
+  browsePath(currentPath, { fromHistory: true });
 }
 
 function clearPhotoSearch() {
@@ -985,7 +1053,9 @@ function describeEvent(evt) {
       return `${who} updated ${p.name || 'a file'}`;
     case 'file_deleted': return `${who} permanently deleted a file`;
     case 'share_created': return `${who} shared ${p.name || 'a file'}`;
-    case 'storage_scanned': return `${who} scanned storage (+${p.added || 0} files)`;
+    case 'storage_scanned': return p.auto
+      ? `Auto-indexed (+${p.added || 0} new)`
+      : `${who} scanned storage (+${p.added || 0} files)`;
     case 'album_updated': return `${who} updated album ${p.name || ''}`;
     case 'cctv_synced': return `${who} synced ${p.synced || 0} camera clips`;
     case 'cctv_updated': return `${who} updated camera settings`;
@@ -2061,6 +2131,17 @@ async function browsePath(path, opts = {}) {
   const nextPath = path || '/';
   const changed = currentDriveMode !== 'browse' || currentPath !== nextPath;
   if (changed && window.V6UI && typeof window.V6UI.clearSelection === 'function') window.V6UI.clearSelection();
+  if (fileSearchQueryActive || currentDriveMode === 'search') {
+    clearTimeout(fileSearchTimer);
+    if (fileSearchAbort) { try { fileSearchAbort.abort(); } catch (_) {} fileSearchAbort = null; }
+    fileSearchQueryActive = '';
+    const sinp = document.getElementById('fileSearchIn');
+    if (sinp && sinp.value) sinp.value = '';
+    toggleSearchClear('fileSearchIn', 'fileSearchClear');
+    const sb = document.getElementById('filesSearchStatus');
+    if (sb) sb.classList.add('hidden');
+    setFilesSearchUi(false);
+  }
   currentDriveMode = 'browse';
   currentPath = nextPath;
   if (!opts.fromHistory && changed && currentTab === 'files') pushNavHistory(false);
@@ -2120,16 +2201,72 @@ async function loadTrashFiles(opts = {}) {
 }
 
 async function searchFiles(opts = {}) {
-  const q = document.getElementById('fileSearchIn').value.trim();
+  const inp = document.getElementById('fileSearchIn');
+  const q = (inp ? inp.value : '').trim();
   if (!q) return browsePath(currentPath, opts);
   currentDriveMode = 'search';
+  fileSearchQueryActive = q;
+  setFilesSearchUi(true);
   if (!opts.fromHistory && currentTab === 'files') pushNavHistory(false);
   renderBreadcrumb('/', `Search: ${q}`);
+
+  if (fileSearchAbort) { try { fileSearchAbort.abort(); } catch (_) {} }
+  const ac = new AbortController();
+  fileSearchAbort = ac;
+  const seq = ++fileSearchSeq;
+  const sb = document.getElementById('filesSearchStatus');
+  const sbt = document.getElementById('filesSearchStatusText');
+  if (sb && sbt) {
+    sb.classList.remove('hidden');
+    sbt.textContent = `Searching “${q}”…`;
+  }
+
   try {
-    const d = await api(`/api/files?search=${encodeURIComponent(q)}`);
+    const t0 = performance.now();
+    const d = await api(`/api/files?search=${encodeURIComponent(q)}`, { signal: ac.signal });
+    if (seq !== fileSearchSeq) return; // Discard stale keystroke response
+    const elapsed = Math.round(performance.now() - t0);
     currentDriveItems = d.items || [];
+    if (sb && sbt) {
+      sb.classList.remove('hidden');
+      const cnt = currentDriveItems.length;
+      sbt.textContent = cnt
+        ? `${cnt} match${cnt === 1 ? '' : 'es'} for “${q}” · ${elapsed}ms`
+        : `No files matching “${q}”`;
+    }
     renderFiles(currentDriveItems, false);
-  } catch (e) { showDriveError(e.message); }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (seq !== fileSearchSeq) return;
+    showDriveError(e.message);
+  }
+}
+
+async function oneClickIndexFiles() {
+  const btn = document.getElementById('filesIndexBtn');
+  if (btn && btn.disabled) return;
+  if (btn) { btn.disabled = true; btn.classList.add('is-spinning'); }
+  toast('Indexing all storage volumes…', 'sync', 2200);
+  try {
+    const r = await api('/api/storage/scan', { method: 'POST' });
+    if (r.busy) {
+      toast('Indexing is already running in the background', 'sync', 2500);
+    } else {
+      const ms = r.duration_ms != null ? ` in ${r.duration_ms}ms` : '';
+      const sk = r.skipped ? `, ${r.skipped} unchanged` : '';
+      const media = r.indexed ? `, ${r.indexed} media` : '';
+      toast(`Indexed${ms}: +${r.added || 0} new${sk}${media}`, 'ok', 4200);
+      if (currentTab === 'files') {
+        if (currentDriveMode === 'search' && fileSearchQueryActive) searchFiles({ fromHistory: true, instant: true });
+        else refreshCurrentDriveView({ fromHistory: true });
+      }
+      loadOverview();
+    }
+  } catch (e) {
+    toast(e.message || 'Index failed', 'danger');
+  } finally {
+    if (btn) { btn.disabled = false; btn.classList.remove('is-spinning'); }
+  }
 }
 
 function showDriveError(msg) {
@@ -2277,6 +2414,9 @@ function renderFiles(items, inTrash) {
     return;
   }
 
+  const inSearch = currentDriveMode === 'search' && !!fileSearchQueryActive;
+  const searchQ = inSearch ? fileSearchQueryActive : '';
+
   // Grid View — clean non-overlapping checkbox (top-left), star (bottom-left), More (top-right)
   grid.innerHTML = items.map((f) => {
     const cat = fileCategory(f.mime_type, f.name);
@@ -2291,6 +2431,9 @@ function renderFiles(items, inTrash) {
     const dropAttrs = f.is_dir && !inTrash
       ? `ondragover="onFolderDragOver(event, this, '${escJs(f.name)}')" ondragleave="onFolderDragLeave(event, this)" ondrop="onFolderDrop(event, this, '${escJs(f.virtual_path)}')"`
       : '';
+    const subRight = inSearch
+      ? esc(f.parent_path || '/')
+      : esc(f.volume_online ? (f.volume_label || f.volume_id) : 'Offline');
 
     return `<div class="file-card ${sel ? 'selected' : ''}" role="button" tabindex="0" onclick="${openAction}" oncontextmenu="openFileContextMenu(event,'${escJs(f.id)}')" onkeydown="if(event.key==='Enter'){${openAction};}" ${dropAttrs}>
       <div class="file-card-preview">
@@ -2299,10 +2442,10 @@ function renderFiles(items, inTrash) {
         ${f.is_favorite ? `<span class="file-card-fav" aria-label="Favorite">${iconSvg('star', 'ic ic-xs')}</span>` : ''}
         <button type="button" class="file-card-more" onclick="event.stopPropagation(); openFileActions('${escJs(f.id)}')" aria-label="More actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>
       </div>
-      <div class="file-card-name" title="${esc(f.name)}">${esc(f.name)}</div>
+      <div class="file-card-name" title="${esc(f.virtual_path || f.name)}">${inSearch ? highlightMatch(f.name, searchQ) : esc(f.name)}</div>
       <div class="file-card-meta">
         <span>${f.is_dir ? 'Folder' : fmtBytes(f.size_bytes)}</span>
-        <span class="truncate" style="${f.volume_online ? '' : 'color:var(--danger-text);'}">${esc(f.volume_online ? (f.volume_label || f.volume_id) : 'Offline')}</span>
+        <span class="truncate" style="${!inSearch && !f.volume_online ? 'color:var(--danger-text);' : ''}">${subRight}</span>
       </div>
     </div>`;
   }).join('');
@@ -2322,7 +2465,10 @@ function renderFiles(items, inTrash) {
     const nameCell = `<div class="row-nowrap" style="gap:10px;cursor:pointer;" onclick="${openAction}">
       <input type="checkbox" class="drive-sel-chk" data-file-id="${esc(f.id)}" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="width:18px;height:18px;accent-color:var(--brand);flex-shrink:0;" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
       <span style="width:32px;display:grid;place-items:center;flex-shrink:0;">${iconCell}</span>
-      <span style="font-weight:550;">${esc(f.name)}</span>
+      <span style="display:flex;flex-direction:column;min-width:0;">
+        <span style="font-weight:550;" class="truncate">${inSearch ? highlightMatch(f.name, searchQ) : esc(f.name)}</span>
+        ${inSearch ? `<span class="muted truncate" style="font-size:11px;">${esc(f.parent_path || '/')}</span>` : ''}
+      </span>
       ${f.is_favorite ? `<span style="color:#fbbf24;" aria-label="Favorite">★</span>` : ''}
       ${f.replicated_to ? '<span class="badge brand" title="Replicated">2×</span>' : ''}
     </div>`;
@@ -2347,12 +2493,15 @@ function renderFiles(items, inTrash) {
       ? `ondragover="onFolderDragOver(event, this, '${escJs(f.name)}')" ondragleave="onFolderDragLeave(event, this)" ondrop="onFolderDrop(event, this, '${escJs(f.virtual_path)}')"`
       : '';
     const iconCell = f.is_dir ? folderLogoSvg(f.name, 34) : fileLogoSvg(cat, f.name, 26);
+    const metaRight = inSearch
+      ? esc(f.parent_path || '/')
+      : esc(f.volume_online ? (f.volume_label || f.volume_id) : 'Offline');
     return `<div class="list-item list-item-clickable" onclick="${openAction}" ${dropAttrs}>
       <input type="checkbox" class="drive-sel-chk" data-file-id="${esc(f.id)}" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="width:20px;height:20px;accent-color:var(--brand);flex-shrink:0;" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
       <div class="shrink-0" style="width:36px;display:grid;place-items:center;">${iconCell}</div>
       <div class="grow">
-        <div class="item-title truncate">${esc(f.name)}</div>
-        <div class="item-meta truncate tnum">${f.is_dir ? 'Folder' : fmtBytes(f.size_bytes)} · ${esc(f.volume_online ? (f.volume_label || f.volume_id) : 'Offline')}</div>
+        <div class="item-title truncate">${inSearch ? highlightMatch(f.name, searchQ) : esc(f.name)}</div>
+        <div class="item-meta truncate tnum">${f.is_dir ? 'Folder' : fmtBytes(f.size_bytes)} · ${metaRight}</div>
       </div>
       <button type="button" class="icon-btn sm ghost" onclick="event.stopPropagation(); openFileActions('${escJs(f.id)}')" aria-label="Actions for ${esc(f.name)}">${iconSvg('more', 'ic ic-sm')}</button>
     </div>`;
