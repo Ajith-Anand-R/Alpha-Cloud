@@ -12,6 +12,10 @@
   const IDB_BLOBS = 'blobs';
   const MAX_IDB_BLOB_BYTES = 250 * 1024 * 1024; // 250 MiB safety cap for local persistence
   const BG_FETCH_MIN_BYTES = 16 * 1024 * 1024;  // Hand off ≥16 MiB files when Background Fetch is available
+  const FAST_MULTIPART_MAX_BYTES = 512 * 1024;  // Fast single-request multipart for tiny files (< 512 KiB)
+  const SMALL_FILE_CONCURRENCY = 6;
+  const LARGE_FILE_CONCURRENCY = 2;
+  const LARGE_FILE_THRESHOLD = 2 * 1024 * 1024;
   const MAX_RETRIES = 6;
 
   function isLanHost() {
@@ -206,6 +210,7 @@
   const items = [];
   const interrupted = [];
   let ewmaBps = 0;
+  let lastBatchStats = null; // { label, skipped, skippedBytes, updated, forbidden, startedAt }
   let bgFetchEnabled = localStorage.getItem('ac_bg_upload') !== '0';
   let onRenderCb = () => {};
   let onBatchDoneCb = () => {};
@@ -280,30 +285,110 @@
   function getSnapshot() {
     let totalBytes = 0;
     let doneBytes = 0;
+    let allTotalBytes = 0;
+    let allDoneBytes = 0;
     let speedBps = 0;
     let activeCount = 0;
+    let doneCount = 0;
+    let errorCount = 0;
+    let queuedCount = 0;
     for (const u of items) {
-      if (u.status === 'uploading' || u.status === 'queued' || u.status === 'background' || u.status === 'paused' || u.status === 'waiting_online') {
+      allTotalBytes += u.totalSize || 0;
+      allDoneBytes += u.status === 'done' ? (u.totalSize || 0) : (u.uploadedBytes || 0);
+      if (u.status === 'uploading' || u.status === 'queued' || u.status === 'background' || u.status === 'paused' || u.status === 'waiting_online' || u.status === 'finalizing') {
         totalBytes += u.totalSize || 0;
         doneBytes += u.uploadedBytes || 0;
       }
-      if (u.status === 'uploading' || u.status === 'background') {
+      if (u.status === 'uploading' || u.status === 'background' || u.status === 'finalizing') {
         activeCount++;
         speedBps += u.speedBps || 0;
+      } else if (u.status === 'done') {
+        doneCount++;
+      } else if (u.status === 'error') {
+        errorCount++;
+      } else if (u.status === 'queued') {
+        queuedCount++;
       }
     }
     const remBytes = Math.max(0, totalBytes - doneBytes);
     const eta = speedBps > 0 ? remBytes / speedBps : 0;
+    const overallPct = allTotalBytes > 0 ? Math.min(100, Math.round((allDoneBytes / allTotalBytes) * 100)) : (items.length && doneCount === items.length ? 100 : 0);
     return {
       items: items.slice(),
       interrupted: interrupted.slice(),
       activeCount,
+      doneCount,
+      errorCount,
+      queuedCount,
+      totalCount: items.length,
+      overallPct,
+      allDoneBytes,
+      allTotalBytes,
       speedBps,
       etaText: fmtEta(eta),
       bgFetchSupported: supportsBgFetch(),
       bgFetchEnabled,
       isTunnel: isTunnelHost(),
+      batchStats: lastBatchStats ? { ...lastBatchStats } : null,
     };
+  }
+
+  function sendMultipartFast(u, onBytes, abortController) {
+    return new Promise((resolve, reject) => {
+      const fd = new FormData();
+      fd.append('dir_path', u.dirPath || '/');
+      fd.append('volume_id', u.volumeId || 'auto');
+      fd.append('visibility', u.visibility || 'shared');
+      fd.append('file', u.file, u.filename);
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/files/upload', true);
+      xhr.withCredentials = true;
+      const csrf = csrfFn();
+      if (csrf) xhr.setRequestHeader('X-CSRF-Token', csrf);
+      const did = deviceIdFn();
+      if (did) xhr.setRequestHeader('X-Device-Id', did);
+      xhr.timeout = 60000;
+
+      let lastLoaded = 0;
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          const delta = ev.loaded - lastLoaded;
+          lastLoaded = ev.loaded;
+          if (delta > 0) onBytes(delta);
+        }
+      };
+
+      const onAbort = () => xhr.abort();
+      if (abortController) abortController.signal.addEventListener('abort', onAbort, { once: true });
+
+      xhr.onload = () => {
+        if (abortController) abortController.signal.removeEventListener('abort', onAbort);
+        if (xhr.status >= 200 && xhr.status < 300) {
+          if (u.totalSize > lastLoaded) onBytes(u.totalSize - lastLoaded);
+          try { resolve(JSON.parse(xhr.responseText)); } catch (_) { resolve({ ok: true }); }
+        } else {
+          let detail = `HTTP ${xhr.status}`;
+          try { detail = JSON.parse(xhr.responseText).detail || detail; } catch (_) {}
+          const err = new Error(detail);
+          err.status = xhr.status;
+          reject(err);
+        }
+      };
+      xhr.onerror = () => {
+        if (abortController) abortController.signal.removeEventListener('abort', onAbort);
+        reject(Object.assign(new Error('Network error'), { status: 0 }));
+      };
+      xhr.ontimeout = () => {
+        if (abortController) abortController.signal.removeEventListener('abort', onAbort);
+        reject(Object.assign(new Error('Upload timeout'), { status: 0 }));
+      };
+      xhr.onabort = () => {
+        if (abortController) abortController.signal.removeEventListener('abort', onAbort);
+        reject(Object.assign(new Error('Aborted'), { aborted: true }));
+      };
+      xhr.send(fd);
+    });
   }
 
   function sendChunkXhr(url, blob, chunkSha, onBytes, abortController) {
@@ -440,6 +525,54 @@
     scheduleRender();
 
     try {
+      // Fast single-request path for tiny Drive files (< 512 KiB): 3× fewer HTTP round-trips!
+      if (u.targetKind === 'drive' && !u.uploadId && u.totalSize < FAST_MULTIPART_MAX_BYTES) {
+        let tries = 0;
+        while (u.status === 'uploading') {
+          if (!navigator.onLine) {
+            u.status = 'waiting_online';
+            u.speedBps = 0;
+            scheduleRender();
+            return;
+          }
+          const ac = new AbortController();
+          u.abortControllers.add(ac);
+          let sentBytes = 0;
+          const tStart = performance.now();
+          try {
+            const result = await sendMultipartFast(u, (delta) => {
+              sentBytes += delta;
+              u.uploadedBytes = Math.min(u.totalSize, sentBytes);
+              u.pct = u.totalSize > 0 ? Math.min(99, Math.round((u.uploadedBytes / u.totalSize) * 100)) : 50;
+              const dt = Math.max(0.05, (performance.now() - tStart) / 1000);
+              u.speedBps = sentBytes / dt;
+              scheduleRender();
+            }, ac);
+            u.abortControllers.delete(ac);
+            u.status = 'done';
+            u.pct = 100;
+            u.uploadedBytes = u.totalSize;
+            u.speedBps = 0;
+            u.result = result;
+            if (!u.skipIdb) removeItemPersistence(u);
+            if (typeof u.onComplete === 'function') {
+              try { u.onComplete(result); } catch (_) {}
+            }
+            scheduleRender();
+            checkAllDone();
+            return;
+          } catch (err) {
+            u.abortControllers.delete(ac);
+            if (err.aborted || u.status !== 'uploading') return;
+            if (err.status === 401 || err.status === 403 || err.status === 413) throw err;
+            if (++tries >= MAX_RETRIES) throw err;
+            const backoff = Math.min(8000, 400 * Math.pow(2, tries - 1));
+            await new Promise((r) => setTimeout(r, backoff));
+          }
+        }
+        return;
+      }
+
       const prof = defaultProfile();
       if (!u.fingerprint) {
         u.fingerprint = await computeFingerprint(u.file);
@@ -654,28 +787,55 @@
   }
 
   function pumpQueue() {
-    const active = items.filter((u) => u.running).length;
-    if (active >= 2) return;
+    let activeTotal = 0;
+    let activeLarge = 0;
     for (const u of items) {
-      if (u.status === 'queued' && items.filter((x) => x.running).length < 2) {
-        runUpload(u);
+      if (u.running) {
+        activeTotal++;
+        if (u.totalSize >= LARGE_FILE_THRESHOLD) activeLarge++;
       }
+    }
+    if (activeTotal >= SMALL_FILE_CONCURRENCY) return;
+    for (const u of items) {
+      if (activeTotal >= SMALL_FILE_CONCURRENCY) break;
+      if (u.status !== 'queued') continue;
+      const isLarge = u.totalSize >= LARGE_FILE_THRESHOLD;
+      if (isLarge) {
+        if (activeLarge >= LARGE_FILE_CONCURRENCY) continue;
+        activeLarge++;
+      }
+      activeTotal++;
+      runUpload(u);
     }
   }
 
-  async function enqueue(fileList, opts = {}) {
-    const files = Array.from(fileList || []);
-    if (!files.length) return [];
+  function setBatchStats(stats) {
+    lastBatchStats = stats ? { ...stats } : null;
+    scheduleRender(true);
+  }
+
+  async function enqueueEntries(entries, opts = {}) {
+    const list = Array.from(entries || []);
+    if (!list.length) return [];
     const created = [];
-    for (const file of files) {
+    const isLargeBatch = list.length > 40;
+    if (opts.batchStats) {
+      lastBatchStats = { ...opts.batchStats };
+    }
+    for (const entry of list) {
+      const file = entry.file || entry;
+      if (!file || typeof file.name !== 'string') continue;
+      const dirPath = entry.dirPath || opts.dirPath || '/';
       const localId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const skipIdb = isLargeBatch && file.size < FAST_MULTIPART_MAX_BYTES;
       const u = {
         localId,
         uploadId: null,
         file,
         filename: file.name,
+        relPath: entry.relPath || file.name,
         totalSize: file.size,
-        dirPath: opts.dirPath || '/',
+        dirPath,
         volumeId: opts.volumeId || 'auto',
         visibility: opts.visibility || 'shared',
         targetKind: opts.targetKind || 'drive',
@@ -692,18 +852,24 @@
         error: '',
         running: false,
         blobCached: false,
+        skipIdb,
       };
-      // Cache blob in IndexedDB only when within browser storage quota and non-sensitive
-      if (u.targetKind !== 'whatsapp' && (await canCacheBlob(file.size))) {
+      // Cache blobs only for reasonable batch sizes & non-sensitive uploads
+      if (!isLargeBatch && u.targetKind !== 'whatsapp' && file.size >= 256 * 1024 && (await canCacheBlob(file.size))) {
         u.blobCached = await idbPut(IDB_BLOBS, file, localId);
       }
-      saveItemMeta(u);
+      if (!skipIdb) saveItemMeta(u);
       items.push(u);
       created.push(u);
     }
-    scheduleRender();
+    scheduleRender(true);
     pumpQueue();
     return created;
+  }
+
+  async function enqueue(fileList, opts = {}) {
+    const files = Array.from(fileList || []);
+    return enqueueEntries(files.map((file) => ({ file, dirPath: opts.dirPath || '/' })), opts);
   }
 
   function pause(localId) {
@@ -754,6 +920,7 @@
     for (let i = items.length - 1; i >= 0; i--) {
       if (items[i].status === 'done') items.splice(i, 1);
     }
+    if (!items.length) lastBatchStats = null;
     scheduleRender();
   }
 
@@ -947,6 +1114,8 @@
   window.AlphaUpload = {
     init,
     enqueue,
+    enqueueEntries,
+    setBatchStats,
     pause,
     resume,
     retry,

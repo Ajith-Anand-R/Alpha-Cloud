@@ -1811,8 +1811,52 @@ details.disclosure .disclosure-body { padding-top: 10px; animation: fadeIn 0.14s
   display: flex;
   flex-direction: column;
   align-items: center;
+  text-align: center;
   gap: 10px;
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-lg), 0 0 0 6px var(--brand-soft);
+  animation: dropPulse 1.6s ease-in-out infinite;
+}
+.drop-logo-wrap {
+  filter: drop-shadow(0 10px 22px rgba(37, 99, 235, 0.42));
+  margin-bottom: 4px;
+}
+@keyframes dropPulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.018); }
+}
+
+/* Rich layered folder & file logos */
+.folder-logo-svg, .file-logo-svg {
+  display: block;
+  flex-shrink: 0;
+  transition: transform 0.16s var(--ease), filter 0.16s var(--ease);
+}
+.folder-logo-svg {
+  filter: drop-shadow(0 6px 14px rgba(15, 23, 42, 0.32));
+}
+.file-logo-svg {
+  filter: drop-shadow(0 4px 10px rgba(15, 23, 42, 0.22));
+}
+.file-card:hover .folder-logo-svg,
+.file-card:hover .file-logo-svg {
+  transform: translateY(-2px) scale(1.05);
+}
+.file-card.drop-target {
+  border-color: var(--brand-bright) !important;
+  background: var(--brand-soft) !important;
+  box-shadow: 0 0 0 2px var(--brand-bright), var(--shadow-md);
+  transform: scale(1.025);
+}
+.file-card.drop-target .folder-logo-svg {
+  transform: scale(1.1);
+}
+tr.drop-target > td {
+  background: var(--brand-soft) !important;
+  box-shadow: inset 0 1px 0 var(--brand-bright), inset 0 -1px 0 var(--brand-bright);
+}
+.list-item.drop-target {
+  background: var(--brand-soft) !important;
+  border-color: var(--brand-bright) !important;
 }
 
 .breadcrumb {
@@ -2699,6 +2743,8 @@ tbody tr:hover td { background: var(--surface-hover); }
 .upload-item-actions { display: flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 .upload-item-actions button { min-height: 30px; padding: 2px 9px; font-size: 11.5px; }
 .upload-dock-hdr { padding: 10px 14px; border-bottom: 1px solid var(--divider); display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 600; }
+.upload-batch-summary { padding: 8px 12px; border-bottom: 1px solid var(--divider); background: var(--surface); display: flex; flex-direction: column; gap: 5px; }
+.upload-skip-badge { font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: var(--r-pill); background: var(--ok-soft); color: var(--ok-text); white-space: nowrap; flex-shrink: 0; }
 .upload-dock-body { max-height: 290px; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
 
 /* Toasts with Undo support */

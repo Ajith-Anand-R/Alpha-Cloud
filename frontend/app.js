@@ -234,6 +234,103 @@ function fileIconColor(cat, isDir) {
   return map[cat] || map.file;
 }
 
+function folderTheme(name) {
+  const n = String(name || '').toLowerCase();
+  if (/^(photos?|pictures?|dcim|camera|images?|wallpapers?|screenshots?)$/.test(n)) {
+    return { back: '#0F766E', front: '#14B8A6', emblem: 'image' };
+  }
+  if (/^(movies?|videos?|series|cinema|shows?|films?|clips?|anime)$/.test(n)) {
+    return { back: '#6D28D9', front: '#8B5CF6', emblem: 'video' };
+  }
+  if (/^(music|audio|songs?|podcasts?|tracks?|sound|flac)$/.test(n)) {
+    return { back: '#BE123C', front: '#F43F5E', emblem: 'audio' };
+  }
+  if (/^(backups?|whatsapp|vault|archives?|snapshots?|sync)$/.test(n)) {
+    return { back: '#B45309', front: '#F59E0B', emblem: 'shield' };
+  }
+  if (/^(code|projects?|dev|src|repos?|git|scripts?|apps?)$/.test(n)) {
+    return { back: '#4338CA', front: '#6366F1', emblem: 'code' };
+  }
+  if (/^(downloads?|transfers?|incoming|temp)$/.test(n)) {
+    return { back: '#15803D', front: '#22C55E', emblem: 'download' };
+  }
+  if (/^(cctv|live ?cam|recordings?|cameras?|surveillance)$/.test(n)) {
+    return { back: '#B91C1C', front: '#EF4444', emblem: 'cam' };
+  }
+  if (/^(documents?|docs?|pdfs?|notes?|books?|work|office)$/.test(n)) {
+    return { back: '#0369A1', front: '#38BDF8', emblem: 'doc' };
+  }
+  return { back: '#1D4ED8', front: '#3B82F6', emblem: 'default' };
+}
+
+function folderLogoSvg(name, size = 56) {
+  const t = folderTheme(name);
+  const w = Math.round(size);
+  const h = Math.round(size * 0.86);
+  let emblemSvg = '';
+  switch (t.emblem) {
+    case 'image':
+      emblemSvg = '<rect x="27" y="29" width="18" height="14" rx="2.5" fill="rgba(255,255,255,0.22)" stroke="#fff" stroke-width="1.6"/><circle cx="32.5" cy="34" r="1.8" fill="#fff"/><path d="M29.5 41l4-4 3 3 2.5-2.5 3.5 3.5" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>';
+      break;
+    case 'video':
+      emblemSvg = '<circle cx="36" cy="36" r="9" fill="rgba(255,255,255,0.22)"/><path d="M33.5 31.8L41 36l-7.5 4.2v-8.4z" fill="#fff"/>';
+      break;
+    case 'audio':
+      emblemSvg = '<path d="M33 41V31l9-2v10" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><circle cx="30.5" cy="41" r="2.6" fill="#fff"/><circle cx="39.5" cy="39" r="2.6" fill="#fff"/>';
+      break;
+    case 'shield':
+      emblemSvg = '<path d="M36 27l7.5 3v5.5c0 4.6-3.2 8.2-7.5 9.5-4.3-1.3-7.5-4.9-7.5-9.5V30l7.5-3z" fill="rgba(255,255,255,0.22)" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/><path d="M33 36l2.2 2.2L39.5 34" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>';
+      break;
+    case 'code':
+      emblemSvg = '<path d="M32 31.5L27.5 36l4.5 4.5M40 31.5l4.5 4.5-4.5 4.5M37.5 30l-3 12" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>';
+      break;
+    case 'download':
+      emblemSvg = '<path d="M36 29v11M36 40l-4.5-4.5M36 40l4.5-4.5M29 43h14" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+      break;
+    case 'cam':
+      emblemSvg = '<rect x="27" y="31" width="13" height="10" rx="2.5" fill="rgba(255,255,255,0.22)" stroke="#fff" stroke-width="1.6"/><path d="M40 34.5l5-2.5v8l-5-2.5v-3z" fill="#fff"/><circle cx="31" cy="34.5" r="1.3" fill="#fff"/>';
+      break;
+    case 'doc':
+      emblemSvg = '<path d="M29 31h14M29 36h14M29 41h9" stroke="#fff" stroke-width="2" stroke-linecap="round"/>';
+      break;
+    default:
+      emblemSvg = '<path d="M18 30h14" stroke="rgba(255,255,255,0.38)" stroke-width="2" stroke-linecap="round"/>';
+      break;
+  }
+  return `<svg class="folder-logo-svg" width="${w}" height="${h}" viewBox="0 0 72 62" fill="none" aria-hidden="true">
+    <path d="M4 15C4 9.477 8.477 5 14 5H25.2C27.5 5 29.7 5.95 31.3 7.6L34.7 11.1C35.8 12.25 37.3 12.9 38.9 12.9H58C63.523 12.9 68 17.377 68 22.9V48C68 53.523 63.523 58 58 58H14C8.477 58 4 53.523 4 48V15Z" fill="${t.back}"/>
+    <rect x="10" y="13.5" width="52" height="12" rx="4" fill="rgba(255,255,255,0.22)"/>
+    <path d="M4 23C4 19.41 6.91 16.5 10.5 16.5H61.5C65.09 16.5 68 19.41 68 23V48C68 53.523 63.523 58 58 58H14C8.477 58 4 53.523 4 48V23Z" fill="${t.front}"/>
+    <path d="M4 23C4 19.41 6.91 16.5 10.5 16.5H61.5C65.09 16.5 68 19.41 68 23V25.6C68 22.01 65.09 19.1 61.5 19.1H10.5C6.91 19.1 4 22.01 4 25.6V23Z" fill="rgba(255,255,255,0.34)"/>
+    <path d="M4 47.5V48C4 53.523 8.477 58 14 58H58C63.523 58 68 53.523 68 48V47.5C68 52.2 63.523 55.6 58 55.6H14C8.477 55.6 4 52.2 4 47.5Z" fill="rgba(0,0,0,0.16)"/>
+    ${emblemSvg}
+  </svg>`;
+}
+
+function fileLogoSvg(cat, name, size = 50) {
+  const extRaw = String(name || '').includes('.') ? String(name).split('.').pop().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) : '';
+  const palette = {
+    image: { body: '#0D9488', fold: '#5EEAD4', tag: '#115E59', label: extRaw || 'IMG' },
+    video: { body: '#7C3AED', fold: '#C4B5FD', tag: '#4C1D95', label: extRaw || 'VID' },
+    audio: { body: '#E11D48', fold: '#FDA4AF', tag: '#881337', label: extRaw || 'AUD' },
+    pdf: { body: '#DC2626', fold: '#FCA5A5', tag: '#7F1D1D', label: 'PDF' },
+    code: { body: '#2563EB', fold: '#93C5FD', tag: '#1E3A8A', label: extRaw || 'CODE' },
+    archive: { body: '#D97706', fold: '#FCD34D', tag: '#78350F', label: extRaw || 'ZIP' },
+    file: { body: '#475569', fold: '#CBD5E1', tag: '#1E293B', label: extRaw || 'FILE' },
+  };
+  const p = palette[cat] || palette.file;
+  const w = Math.round(size);
+  const h = Math.round(size * 1.12);
+  const fontSize = p.label.length >= 4 ? '9.5' : '11';
+  return `<svg class="file-logo-svg" width="${w}" height="${h}" viewBox="0 0 48 54" fill="none" aria-hidden="true">
+    <path d="M4 7C4 3.686 6.686 1 10 1H31L44 14V47C44 50.314 41.314 53 38 53H10C6.686 53 4 50.314 4 47V7Z" fill="${p.body}"/>
+    <path d="M31 1L44 14H35C32.791 14 31 12.209 31 10V1Z" fill="${p.fold}"/>
+    <path d="M12 20H30M12 25.5H36M12 31H26" stroke="rgba(255,255,255,0.45)" stroke-width="2.2" stroke-linecap="round"/>
+    <rect x="8" y="36" width="32" height="12" rx="4" fill="${p.tag}"/>
+    <text x="24" y="45.3" text-anchor="middle" fill="#FFFFFF" font-size="${fontSize}" font-weight="800" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="0.04em">${esc(p.label)}</text>
+  </svg>`;
+}
+
 function setBar(wrapId, fillId, pct, thresholds = { warn: 75, danger: 90 }) {
   const wrap = document.getElementById(wrapId);
   const fill = document.getElementById(fillId);
@@ -1863,9 +1960,8 @@ async function loadOverviewContent() {
       if (items.length) {
         filesBox.innerHTML = items.map((f) => {
           const cat = fileCategory(f.mime_type, f.name);
-          const col = fileIconColor(cat, false);
           return `<div class="list-item list-item-clickable" onclick="openDrivePreviewById('${escJs(f.id)}')">
-            <div class="item-icon" style="background:${col.bg};color:${col.fg};">${iconSvg(cat, 'ic ic-sm')}</div>
+            <div class="shrink-0" style="width:32px;display:grid;place-items:center;">${fileLogoSvg(cat, f.name, 26)}</div>
             <div class="grow">
               <div class="item-title truncate">${esc(f.name)}</div>
               <div class="item-meta tnum truncate">${fmtBytes(f.size_bytes)} · ${esc(fmtRelTime(f.updated_at))}</div>
@@ -2184,17 +2280,19 @@ function renderFiles(items, inTrash) {
   // Grid View — clean non-overlapping checkbox (top-left), star (bottom-left), More (top-right)
   grid.innerHTML = items.map((f) => {
     const cat = fileCategory(f.mime_type, f.name);
-    const col = fileIconColor(cat, f.is_dir);
     const isThumbImg = !f.is_dir && cat === 'image';
     const sel = !!(window.V6UI && window.V6UI.selectedIds.has(f.id));
     const previewHtml = isThumbImg
       ? `<img loading="lazy" src="/api/photos/${encodeURIComponent(f.id)}/thumb" alt="${esc(f.name)}" onerror="this.onerror=null;this.src='/api/files/${encodeURIComponent(f.id)}/content';" />`
-      : `<div style="width:46px;height:46px;border-radius:12px;background:${col.bg};color:${col.fg};display:grid;place-items:center;">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-lg')}</div>`;
+      : (f.is_dir ? folderLogoSvg(f.name, 64) : fileLogoSvg(cat, f.name, 48));
     const openAction = f.is_dir
       ? `browsePath('${escJs(f.virtual_path)}')`
       : `openDrivePreview('${escJs(f.id)}')`;
+    const dropAttrs = f.is_dir && !inTrash
+      ? `ondragover="onFolderDragOver(event, this, '${escJs(f.name)}')" ondragleave="onFolderDragLeave(event, this)" ondrop="onFolderDrop(event, this, '${escJs(f.virtual_path)}')"`
+      : '';
 
-    return `<div class="file-card ${sel ? 'selected' : ''}" role="button" tabindex="0" onclick="${openAction}" oncontextmenu="openFileContextMenu(event,'${escJs(f.id)}')" onkeydown="if(event.key==='Enter'){${openAction};}">
+    return `<div class="file-card ${sel ? 'selected' : ''}" role="button" tabindex="0" onclick="${openAction}" oncontextmenu="openFileContextMenu(event,'${escJs(f.id)}')" onkeydown="if(event.key==='Enter'){${openAction};}" ${dropAttrs}>
       <div class="file-card-preview">
         <input type="checkbox" class="drive-sel-chk file-card-sel" data-file-id="${esc(f.id)}" ${sel ? 'checked' : ''} aria-label="Select ${esc(f.name)}" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
         ${previewHtml}
@@ -2212,15 +2310,18 @@ function renderFiles(items, inTrash) {
   // Desktop Table View
   body.innerHTML = items.map((f) => {
     const cat = fileCategory(f.mime_type, f.name);
-    const col = fileIconColor(cat, f.is_dir);
     const dt = new Date(f.updated_at * 1000).toLocaleDateString();
     const volBadge = f.volume_online
       ? `<span class="badge">${esc(f.volume_label || f.volume_id)}</span>`
       : `<span class="badge danger">Offline</span>`;
     const openAction = f.is_dir ? `browsePath('${escJs(f.virtual_path)}')` : `openDrivePreview('${escJs(f.id)}')`;
+    const dropAttrs = f.is_dir && !inTrash
+      ? `ondragover="onFolderDragOver(event, this, '${escJs(f.name)}')" ondragleave="onFolderDragLeave(event, this)" ondrop="onFolderDrop(event, this, '${escJs(f.virtual_path)}')"`
+      : '';
+    const iconCell = f.is_dir ? folderLogoSvg(f.name, 30) : fileLogoSvg(cat, f.name, 24);
     const nameCell = `<div class="row-nowrap" style="gap:10px;cursor:pointer;" onclick="${openAction}">
       <input type="checkbox" class="drive-sel-chk" data-file-id="${esc(f.id)}" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="width:18px;height:18px;accent-color:var(--brand);flex-shrink:0;" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
-      <span style="width:30px;height:30px;border-radius:8px;background:${col.bg};color:${col.fg};display:grid;place-items:center;flex-shrink:0;">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-sm')}</span>
+      <span style="width:32px;display:grid;place-items:center;flex-shrink:0;">${iconCell}</span>
       <span style="font-weight:550;">${esc(f.name)}</span>
       ${f.is_favorite ? `<span style="color:#fbbf24;" aria-label="Favorite">★</span>` : ''}
       ${f.replicated_to ? '<span class="badge brand" title="Replicated">2×</span>' : ''}
@@ -2235,17 +2336,20 @@ function renderFiles(items, inTrash) {
              <button type="button" class="xs ghost" onclick="shareFile('${escJs(f.id)}','${escJs(f.name)}')" title="Share" aria-label="Share">${iconSvg('share', 'ic ic-sm')}</button>
              <button type="button" class="xs ghost" style="color:var(--danger-text);" onclick="trashAction('${escJs(f.id)}',true)" title="Move to trash" aria-label="Move to trash">${iconSvg('trash', 'ic ic-sm')}</button>
              <button type="button" class="xs ghost" onclick="openFileActions('${escJs(f.id)}')" title="More actions" aria-label="More actions">${iconSvg('more', 'ic ic-sm')}</button>`);
-    return `<tr oncontextmenu="openFileContextMenu(event,'${escJs(f.id)}')"><td>${nameCell}</td><td>${volBadge}</td><td class="tnum">${f.is_dir ? '—' : fmtBytes(f.size_bytes)}</td><td class="muted tnum">${dt}</td><td style="text-align:right;"><div class="row-nowrap" style="justify-content:flex-end;gap:2px;">${actions}</div></td></tr>`;
+    return `<tr oncontextmenu="openFileContextMenu(event,'${escJs(f.id)}')" ${dropAttrs}><td>${nameCell}</td><td>${volBadge}</td><td class="tnum">${f.is_dir ? '—' : fmtBytes(f.size_bytes)}</td><td class="muted tnum">${dt}</td><td style="text-align:right;"><div class="row-nowrap" style="justify-content:flex-end;gap:2px;">${actions}</div></td></tr>`;
   }).join('');
 
   // Mobile Stacked List View
   mobList.innerHTML = items.map((f) => {
     const cat = fileCategory(f.mime_type, f.name);
-    const col = fileIconColor(cat, f.is_dir);
     const openAction = f.is_dir ? `browsePath('${escJs(f.virtual_path)}')` : `openDrivePreview('${escJs(f.id)}')`;
-    return `<div class="list-item list-item-clickable" onclick="${openAction}">
+    const dropAttrs = f.is_dir && !inTrash
+      ? `ondragover="onFolderDragOver(event, this, '${escJs(f.name)}')" ondragleave="onFolderDragLeave(event, this)" ondrop="onFolderDrop(event, this, '${escJs(f.virtual_path)}')"`
+      : '';
+    const iconCell = f.is_dir ? folderLogoSvg(f.name, 34) : fileLogoSvg(cat, f.name, 26);
+    return `<div class="list-item list-item-clickable" onclick="${openAction}" ${dropAttrs}>
       <input type="checkbox" class="drive-sel-chk" data-file-id="${esc(f.id)}" ${window.V6UI && window.V6UI.selectedIds.has(f.id) ? 'checked' : ''} aria-label="Select ${esc(f.name)}" style="width:20px;height:20px;accent-color:var(--brand);flex-shrink:0;" onclick="event.stopPropagation(); V6UI.toggleSelect('${escJs(f.id)}', this.checked)" />
-      <div class="item-icon" style="background:${col.bg};color:${col.fg};">${iconSvg(f.is_dir ? 'folder' : cat, 'ic ic-sm')}</div>
+      <div class="shrink-0" style="width:36px;display:grid;place-items:center;">${iconCell}</div>
       <div class="grow">
         <div class="item-title truncate">${esc(f.name)}</div>
         <div class="item-meta truncate tnum">${f.is_dir ? 'Folder' : fmtBytes(f.size_bytes)} · ${esc(f.volume_online ? (f.volume_label || f.volume_id) : 'Offline')}</div>
@@ -2329,7 +2433,172 @@ function handleFileInput(fileList) {
   if (!fileList || !fileList.length) return;
   const vol = document.getElementById('uploadVolSel').value || 'auto';
   const visSel = document.getElementById('uploadVisSel');
-  enqueueUploads(fileList, currentPath, vol, visSel ? visSel.value : 'shared');
+  const entries = Array.from(fileList).map((file) => ({ file, relPath: file.name }));
+  smartUploadEntries(entries, [], currentPath, {
+    volumeId: vol,
+    visibility: visSel ? visSel.value : 'shared',
+    label: entries.length === 1 ? entries[0].file.name : `${entries.length} files`,
+  });
+}
+
+function handleFolderInput(fileList) {
+  if (!fileList || !fileList.length) return;
+  const vol = document.getElementById('uploadVolSel').value || 'auto';
+  const visSel = document.getElementById('uploadVisSel');
+  const files = Array.from(fileList);
+  const entries = files.map((file) => ({
+    file,
+    relPath: (file.webkitRelativePath || file.name).replace(/\\/g, '/').replace(/^\/+/, ''),
+  }));
+  const rootName = entries[0].relPath.includes('/') ? entries[0].relPath.split('/')[0] : 'Folder';
+  smartUploadEntries(entries, [], currentPath, {
+    volumeId: vol,
+    visibility: visSel ? visSel.value : 'shared',
+    label: rootName,
+  });
+}
+
+function joinVirtualPath(base, rel) {
+  const b = (base || '/').replace(/\/+$/, '');
+  const r = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!r) return b || '/';
+  return `${b}/${r}`.replace(/\/{2,}/g, '/');
+}
+
+function dirnameVirtual(vpath) {
+  const norm = String(vpath || '/').replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = norm.lastIndexOf('/');
+  if (idx <= 0) return '/';
+  return norm.slice(0, idx) || '/';
+}
+
+// Smart diff-powered folder/batch uploader:
+// 1. Calls POST /api/files/check-existing (single B-Tree range scan on Rust backend)
+// 2. Skips already-uploaded files with matching size (or content hash)
+// 3. Batch-creates missing/empty subdirectories via POST /api/files/mkdir-batch
+// 4. Enqueues only missing & updated files into AlphaUpload (fast multipart for tiny files, chunked resumable for large)
+async function smartUploadEntries(entries, emptyDirs, basePath, opts = {}) {
+  const list = (entries || []).filter((e) => e && e.file && e.relPath);
+  if (!list.length && !(emptyDirs && emptyDirs.length)) return;
+
+  initUploadEngineOnce();
+  const targetBase = (basePath || '/').trim() || '/';
+  const volumeId = opts.volumeId || 'auto';
+  const visibility = opts.visibility || 'shared';
+  const label = opts.label || 'Upload';
+
+  const BATCH_SZ = 10000;
+  let toUpload = [];
+  let skippedExists = 0;
+  let skippedBytes = 0;
+  let changedCount = 0;
+  let forbiddenCount = 0;
+
+  if (list.length > 0) {
+    toast(`Checking ${list.length.toLocaleString()} item${list.length === 1 ? '' : 's'} in ${label}…`, 'sync', 2500);
+    try {
+      for (let off = 0; off < list.length; off += BATCH_SZ) {
+        const chunk = list.slice(off, off + BATCH_SZ);
+        const payload = {
+          base_path: targetBase,
+          verify_disk: true,
+          files: chunk.map((e) => ({
+            rel_path: e.relPath,
+            size: e.file.size || 0,
+            mtime_ms: e.file.lastModified || null,
+          })),
+        };
+        const res = await api('/api/files/check-existing', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const missSet = new Set(res.missing_indices || []);
+        const chgSet = new Set(res.changed_indices || []);
+        const forbSet = new Set(res.forbidden_indices || []);
+        skippedExists += Number(res.exists_count || 0);
+        skippedBytes += Number(res.skip_bytes || 0);
+        changedCount += Number(res.changed_count || 0);
+        forbiddenCount += Number(res.forbidden_count || 0);
+
+        for (let i = 0; i < chunk.length; i++) {
+          if (missSet.has(i) || chgSet.has(i)) {
+            const fullVp = joinVirtualPath(targetBase, chunk[i].relPath);
+            toUpload.push({
+              file: chunk[i].file,
+              dirPath: dirnameVirtual(fullVp),
+              relPath: chunk[i].relPath,
+              isUpdate: chgSet.has(i),
+            });
+          } else if (forbSet.has(i)) {
+            // Skip silently here; summarized in toast
+          }
+        }
+      }
+    } catch (e) {
+      // Fallback: if diff endpoint fails unexpectedly, proceed normally so uploads never break
+      toUpload = list.map((it) => {
+        const fullVp = joinVirtualPath(targetBase, it.relPath);
+        return { file: it.file, dirPath: dirnameVirtual(fullVp), relPath: it.relPath, isUpdate: false };
+      });
+    }
+  }
+
+  // Batch-create all required directories (including empty folders!) in ONE SQLite transaction
+  const dirSet = new Set();
+  for (const d of (emptyDirs || [])) {
+    if (d) dirSet.add(joinVirtualPath(targetBase, d));
+  }
+  for (const item of toUpload) {
+    if (item.dirPath && item.dirPath !== '/') dirSet.add(item.dirPath);
+  }
+  let createdDirs = 0;
+  if (dirSet.size > 0) {
+    try {
+      const dr = await api('/api/files/mkdir-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: Array.from(dirSet), volume_id: volumeId }),
+      });
+      createdDirs = Number(dr.created || 0);
+    } catch (_) {}
+  }
+
+  if (!toUpload.length) {
+    if (createdDirs > 0) {
+      toast(`Created ${createdDirs} empty folder${createdDirs === 1 ? '' : 's'} · ${skippedExists} file${skippedExists === 1 ? '' : 's'} already exist (skipped)`, 'ok', 4200);
+      if (currentTab === 'files') refreshCurrentDriveView({ fromHistory: true });
+    } else if (forbiddenCount > 0 && skippedExists === 0) {
+      toast(`Skipped ${forbiddenCount} file${forbiddenCount === 1 ? '' : 's'} (no write permission)`, 'warn', 4200);
+    } else {
+      toast(`${label}: all ${skippedExists.toLocaleString()} file${skippedExists === 1 ? '' : 's'} already uploaded — skipped (${fmtBytes(skippedBytes)} saved)`, 'ok', 4500);
+    }
+    return;
+  }
+
+  const parts = [`Uploading ${toUpload.length.toLocaleString()}`];
+  if (changedCount > 0) parts.push(`${changedCount.toLocaleString()} updated`);
+  if (skippedExists > 0) parts.push(`${skippedExists.toLocaleString()} skipped`);
+  if (forbiddenCount > 0) parts.push(`${forbiddenCount.toLocaleString()} locked`);
+  toast(`${label}: ${parts.join(' · ')}`, skippedExists > 0 ? 'sync' : 'ok', 4200);
+
+  if (window.AlphaUpload && window.AlphaUpload.enqueueEntries) {
+    window.AlphaUpload.enqueueEntries(toUpload, {
+      volumeId,
+      visibility,
+      targetKind: 'drive',
+      batchStats: {
+        label,
+        skipped: skippedExists,
+        skippedBytes,
+        updated: changedCount,
+        forbidden: forbiddenCount,
+        startedAt: Date.now(),
+      },
+    });
+  } else {
+    enqueueUploads(toUpload.map((x) => x.file), targetBase, volumeId, visibility);
+  }
 }
 
 function enqueueUploads(fileList, dirPath, volumeId, visibility = 'shared') {
@@ -2378,6 +2647,29 @@ function renderUploadDockSnapshot(snap) {
   if (busy) title.textContent = `Uploading ${busy} file${busy === 1 ? '' : 's'}…`;
   else if (inter.length) title.textContent = `${inter.length} interrupted upload${inter.length === 1 ? '' : 's'}`;
   else title.textContent = 'Uploads complete';
+
+  // Overall folder/batch progress bar & skipped badge
+  const sumWrap = document.getElementById('uploadDockSummary');
+  const sumText = document.getElementById('uploadDockSummaryText');
+  const skipBadge = document.getElementById('uploadDockSkipBadge');
+  const overallFill = document.getElementById('uploadDockOverallFill');
+  const bs = snap.batchStats;
+  if (sumWrap && sumText && overallFill) {
+    const showSummary = list.length > 1 || (bs && bs.skipped > 0);
+    sumWrap.classList.toggle('hidden', !showSummary);
+    if (showSummary) {
+      const doneCnt = snap.doneCount || 0;
+      const totCnt = snap.totalCount || list.length;
+      const lbl = bs && bs.label ? `${bs.label}: ` : '';
+      sumText.textContent = `${lbl}${doneCnt}/${totCnt} done · ${snap.overallPct || 0}%`;
+      overallFill.style.width = `${snap.overallPct || 0}%`;
+      if (skipBadge) {
+        const sk = (bs && bs.skipped) || 0;
+        skipBadge.classList.toggle('hidden', sk <= 0);
+        skipBadge.textContent = `${sk.toLocaleString()} skipped`;
+      }
+    }
+  }
 
   if (meta) {
     if (snap.activeCount > 0 && snap.speedBps > 0) {
@@ -2555,30 +2847,162 @@ async function uploadSingleOrChunked(file, dirPath, volumeId, onProgress = () =>
   return rec;
 }
 
+// Recursive drag-and-drop extraction (supports files, nested folders, >100 entries Chrome quirk)
+function readAllDirEntries(dirReader) {
+  return new Promise((resolve) => {
+    const collected = [];
+    const readBatch = () => {
+      dirReader.readEntries(
+        (batch) => {
+          if (!batch || !batch.length) return resolve(collected);
+          collected.push(...batch);
+          readBatch();
+        },
+        () => resolve(collected)
+      );
+    };
+    readBatch();
+  });
+}
+
+async function walkFsEntry(entry, prefix, outFiles, outEmptyDirs) {
+  if (!entry) return;
+  if (entry.isFile) {
+    await new Promise((resolve) => {
+      entry.file(
+        (file) => {
+          const relPath = prefix ? `${prefix}/${file.name}` : file.name;
+          outFiles.push({ file, relPath });
+          resolve();
+        },
+        () => resolve()
+      );
+    });
+  } else if (entry.isDirectory) {
+    const dirRel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const reader = entry.createReader();
+    const children = await readAllDirEntries(reader);
+    if (!children.length) {
+      outEmptyDirs.push(dirRel);
+    } else {
+      for (const child of children) {
+        await walkFsEntry(child, dirRel, outFiles, outEmptyDirs);
+      }
+    }
+  }
+}
+
+async function extractDroppedItems(dataTransfer) {
+  const outFiles = [];
+  const outEmptyDirs = [];
+  let rootLabel = '';
+  const items = dataTransfer && dataTransfer.items ? Array.from(dataTransfer.items) : [];
+  const hasEntries = items.some((it) => typeof it.webkitGetAsEntry === 'function');
+  if (hasEntries) {
+    const entries = items
+      .filter((it) => it.kind === 'file')
+      .map((it) => it.webkitGetAsEntry())
+      .filter(Boolean);
+    if (entries.length === 1) rootLabel = entries[0].name;
+    else if (entries.length > 1) rootLabel = `${entries.length} items`;
+    for (const ent of entries) {
+      await walkFsEntry(ent, '', outFiles, outEmptyDirs);
+    }
+  } else if (dataTransfer && dataTransfer.files && dataTransfer.files.length) {
+    const files = Array.from(dataTransfer.files);
+    rootLabel = files.length === 1 ? files[0].name : `${files.length} files`;
+    for (const file of files) {
+      outFiles.push({ file, relPath: (file.webkitRelativePath || file.name).replace(/\\/g, '/') });
+    }
+  }
+  return { files: outFiles, emptyDirs: outEmptyDirs, label: rootLabel || 'Upload' };
+}
+
+function isFileDrag(e) {
+  return !!(e && e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+}
+
+function onFolderDragOver(e, el, folderName) {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  el.classList.add('drop-target');
+  const overlay = document.getElementById('filesDropOverlay');
+  if (overlay) overlay.classList.add('hidden');
+  el.setAttribute('data-drop-hint', folderName || 'folder');
+}
+
+function onFolderDragLeave(e, el) {
+  if (el.contains(e.relatedTarget)) return;
+  el.classList.remove('drop-target');
+}
+
+async function onFolderDrop(e, el, targetVirtualPath) {
+  el.classList.remove('drop-target');
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const overlay = document.getElementById('filesDropOverlay');
+  if (overlay) overlay.classList.add('hidden');
+  const extracted = await extractDroppedItems(e.dataTransfer);
+  if (!extracted.files.length && !extracted.emptyDirs.length) return;
+  const vol = document.getElementById('uploadVolSel').value || 'auto';
+  const visSel = document.getElementById('uploadVisSel');
+  smartUploadEntries(extracted.files, extracted.emptyDirs, targetVirtualPath || '/', {
+    volumeId: vol,
+    visibility: visSel ? visSel.value : 'shared',
+    label: extracted.label,
+  });
+}
+
 // Full-surface drag-and-drop overlay for Files tab
 (function initFilesDropOverlay() {
   let dragDepth = 0;
   const overlay = document.getElementById('filesDropOverlay');
+  const titleEl = document.getElementById('filesDropTitle');
+  const subEl = document.getElementById('filesDropSub');
+  const hideOverlay = () => {
+    dragDepth = 0;
+    if (overlay) overlay.classList.add('hidden');
+    document.querySelectorAll('.drop-target').forEach((n) => n.classList.remove('drop-target'));
+  };
   window.addEventListener('dragenter', (e) => {
-    if (currentTab !== 'files' || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    if (currentTab !== 'files' || !isFileDrag(e)) return;
+    if (e.target && e.target.closest && e.target.closest('.drop-target')) return;
     dragDepth++;
+    if (titleEl) {
+      const dest = currentPath && currentPath !== '/' ? `to ${currentPath}` : 'to My Files';
+      titleEl.textContent = `Drop files or folders ${dest}`;
+    }
+    if (subEl) subEl.textContent = 'Folders keep structure · Already-uploaded files are skipped automatically';
     if (overlay) overlay.classList.remove('hidden');
   });
   window.addEventListener('dragover', (e) => {
-    if (currentTab !== 'files' || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    if (currentTab !== 'files' || !isFileDrag(e)) return;
     e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
   });
   window.addEventListener('dragleave', () => {
     if (dragDepth > 0) dragDepth--;
     if (dragDepth === 0 && overlay) overlay.classList.add('hidden');
   });
-  window.addEventListener('drop', (e) => {
-    dragDepth = 0;
-    if (overlay) overlay.classList.add('hidden');
-    if (currentTab === 'files' && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-      e.preventDefault();
-      handleFileInput(e.dataTransfer.files);
-    }
+  window.addEventListener('dragend', hideOverlay);
+  window.addEventListener('blur', hideOverlay);
+  window.addEventListener('drop', async (e) => {
+    const insideFilesTab = currentTab === 'files' && isFileDrag(e);
+    hideOverlay();
+    if (!insideFilesTab) return;
+    e.preventDefault();
+    const extracted = await extractDroppedItems(e.dataTransfer);
+    if (!extracted.files.length && !extracted.emptyDirs.length) return;
+    const vol = document.getElementById('uploadVolSel').value || 'auto';
+    const visSel = document.getElementById('uploadVisSel');
+    smartUploadEntries(extracted.files, extracted.emptyDirs, currentPath || '/', {
+      volumeId: vol,
+      visibility: visSel ? visSel.value : 'shared',
+      label: extracted.label,
+    });
   });
 })();
 
@@ -4511,7 +4935,9 @@ async function scanStorage() {
   toast('Scanning storage volumes…', 'sync', 2200);
   try {
     const r = await api('/api/storage/scan', { method: 'POST' });
-    toast(`Scan complete: +${r.added || 0} files, ${r.indexed || 0} media indexed`, 'ok');
+    const ms = r.duration_ms != null ? ` in ${r.duration_ms}ms` : '';
+    const sk = r.skipped ? `, ${r.skipped} unchanged` : '';
+    toast(`Scan complete${ms}: +${r.added || 0} files${sk}, ${r.indexed || 0} media indexed`, 'ok');
     loadStorage();
     loadOverview();
   } catch (e) {

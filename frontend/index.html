@@ -33,7 +33,7 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
@@ -429,9 +429,17 @@
         <section id="tab-files" class="tab-panel hidden files-surface" aria-label="Files">
           <div id="filesDropOverlay" class="files-drop-overlay hidden" aria-hidden="true">
             <div class="files-drop-box">
-              <svg class="ic ic-xl" style="color:var(--brand-bright);" viewBox="0 0 24 24"><path d="M4 14.9A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg>
-              <strong style="font-size:17px;">Drop files to upload</strong>
-              <span class="muted" style="font-size:13px;">Large files use fast resumable chunks</span>
+              <div class="drop-logo-wrap" aria-hidden="true">
+                <svg width="72" height="62" viewBox="0 0 72 62" fill="none">
+                  <path d="M4 16C4 10.477 8.477 6 14 6H25.2C27.5 6 29.7 6.95 31.3 8.6L34.7 12.1C35.8 13.25 37.3 13.9 38.9 13.9H58C63.523 13.9 68 18.377 68 23.9V48C68 53.523 63.523 58 58 58H14C8.477 58 4 53.523 4 48V16Z" fill="#2563EB"/>
+                  <path d="M4 22.5C4 18.91 6.91 16 10.5 16H61.5C65.09 16 68 18.91 68 22.5V48C68 53.523 63.523 58 58 58H14C8.477 58 4 53.523 4 48V22.5Z" fill="#3B82F6"/>
+                  <path d="M4 22.5C4 18.91 6.91 16 10.5 16H61.5C65.09 16 68 18.91 68 22.5V25C68 21.41 65.09 18.5 61.5 18.5H10.5C6.91 18.5 4 21.41 4 25V22.5Z" fill="rgba(255,255,255,0.34)"/>
+                  <circle cx="36" cy="37" r="13" fill="rgba(255,255,255,0.18)"/>
+                  <path d="M36 44V30M36 30L30.5 35.5M36 30L41.5 35.5" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </div>
+              <strong id="filesDropTitle" style="font-size:18px;">Drop files or folders to upload</strong>
+              <span id="filesDropSub" class="muted" style="font-size:13px;">Folders keep structure · Already-uploaded files are skipped automatically</span>
             </div>
           </div>
 
@@ -478,6 +486,11 @@
                 <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
                 <span>New Folder</span>
               </button>
+              <label class="btn sm" style="cursor:pointer;" title="Upload an entire folder (skips files already uploaded)">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M12 10v6"/><path d="m9 13 3-3 3 3"/></svg>
+                <span>Upload Folder</span>
+                <input id="folderUploadIn" type="file" webkitdirectory directory multiple class="hidden" onchange="handleFolderInput(this.files); this.value='';" />
+              </label>
               <label class="btn primary sm" style="cursor:pointer;">
                 <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
                 <span>Upload</span>
@@ -491,7 +504,7 @@
               <button type="button" class="xs" onclick="V6UI.selectAllVisible()">Select All</button>
               <button type="button" class="xs" onclick="V6UI.downloadFolderZip()">Download ZIP</button>
               <button type="button" class="xs" onclick="V6UI.runUnifiedFtsPrompt()">Deep Search</button>
-              <span class="muted topbar-hide-sm" style="font-size:12px;margin-left:4px;">Drag &amp; drop anywhere to upload · Right-click for actions</span>
+              <span class="muted topbar-hide-sm" style="font-size:12px;margin-left:4px;">Drop files or folders anywhere (or onto a folder) · Duplicate files auto-skip</span>
             </div>
             <div id="driveBatchBar" class="batch-bar hidden">
               <span id="driveBatchCount" class="badge brand">0 selected</span>
@@ -2015,6 +2028,13 @@
         <button type="button" class="ghost xs" onclick="clearFinishedUploads()">Clear</button>
       </div>
     </div>
+    <div id="uploadDockSummary" class="upload-batch-summary hidden">
+      <div class="between" style="font-size:11.5px;gap:8px;">
+        <span id="uploadDockSummaryText" class="truncate grow muted"></span>
+        <span id="uploadDockSkipBadge" class="upload-skip-badge hidden">0 skipped</span>
+      </div>
+      <div class="bar"><div id="uploadDockOverallFill" style="width:0%"></div></div>
+    </div>
     <div id="uploadDockBody" class="upload-dock-body"></div>
     <input id="uploadRepickIn" type="file" class="hidden" onchange="handleInterruptedRepick(this.files); this.value='';" />
   </div>
@@ -2023,9 +2043,9 @@
   <div id="toastStack" class="toast-stack" role="region" aria-label="Notifications" aria-live="polite"></div>
 
   <script src="/static/vendor/hls.min.js?v=1"></script>
-  <script src="/static/upload_engine.js?v=4"></script>
+  <script src="/static/upload_engine.js?v=5"></script>
   <script src="/static/v6_ui.js?v=2"></script>
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/app.js?v=23"></script>
   <script src="/static/client_backup.js?v=2"></script>
 </body>
 </html>

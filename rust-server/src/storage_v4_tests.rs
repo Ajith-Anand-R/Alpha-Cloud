@@ -121,4 +121,102 @@ mod v4_integration_tests {
         let _ = db.lock().execute("DELETE FROM files WHERE 1=0", params![]);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn folder_diff_batch_mkdir_and_parallel_scan_work() {
+        use crate::storage::CheckFileEntry;
+        let (dir, _db, mgr) = make_temp_storage();
+
+        // 1. Batch mkdir creates nested hierarchy + ignores duplicates
+        let batch = mgr
+            .ensure_dirs_batch(
+                &[
+                    "/Trips/2026/Goa/Photos".into(),
+                    "/Trips/2026/Goa/Videos".into(),
+                    "/Trips/2026/EmptySub".into(),
+                    "/Trips/2026/Goa/Photos".into(),
+                ],
+                "internal",
+            )
+            .unwrap();
+        assert_eq!(batch["created"], 6);
+        let batch2 = mgr.ensure_dirs_batch(&["/Trips/2026/Goa/Photos".into()], "internal").unwrap();
+        assert_eq!(batch2["created"], 0);
+        assert_eq!(batch2["existing"], 4);
+
+        // 2. Upload two files (one shared, one private owned by Alpha)
+        let f1_src = dir.join("a.txt");
+        let f2_src = dir.join("b.txt");
+        fs::write(&f1_src, b"hello alpha").unwrap();
+        fs::write(&f2_src, b"secret owner").unwrap();
+        let r1 = mgr.finalize_staged_file("/Trips/2026/Goa/Photos", "a.txt", &f1_src, "internal", Some(1), "shared", None, false).unwrap();
+        let _r2 = mgr.finalize_staged_file("/Trips/2026/Goa/Photos", "b.txt", &f2_src, "internal", Some(1), "private", None, false).unwrap();
+
+        // 3. Diff check as Alpha (admin): a.txt exists, b.txt changed size, c.txt missing
+        let diff = mgr
+            .check_existing_files(
+                "/Trips/2026",
+                &[
+                    CheckFileEntry { rel_path: "Goa/Photos/a.txt".into(), size: 11, mtime_ms: None, blake3: None },
+                    CheckFileEntry { rel_path: "Goa/Photos/b.txt".into(), size: 999, mtime_ms: None, blake3: None },
+                    CheckFileEntry { rel_path: "Goa/Photos/c.txt".into(), size: 42, mtime_ms: None, blake3: None },
+                ],
+                1,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(diff["exists_count"], 1);
+        assert_eq!(diff["changed_indices"], serde_json::json!([1]));
+        assert_eq!(diff["missing_indices"], serde_json::json!([2]));
+        assert_eq!(diff["forbidden_count"], 0);
+        assert_eq!(diff["skip_bytes"], 11);
+
+        // 4. Diff check as Ajith (non-admin): b.txt is forbidden (private)
+        let diff_u = mgr
+            .check_existing_files(
+                "/Trips/2026",
+                &[
+                    CheckFileEntry { rel_path: "Goa/Photos/a.txt".into(), size: 11, mtime_ms: None, blake3: None },
+                    CheckFileEntry { rel_path: "Goa/Photos/b.txt".into(), size: 12, mtime_ms: None, blake3: None },
+                ],
+                2,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(diff_u["exists_count"], 1);
+        assert_eq!(diff_u["forbidden_count"], 1);
+
+        // 5. Physically delete a.txt -> verify_disk catches missing file on disk!
+        let a_phys = mgr.resolve_physical_path("internal", r1["rel_path"].as_str().unwrap()).unwrap();
+        fs::remove_file(&a_phys).unwrap();
+        let diff_missing_disk = mgr
+            .check_existing_files(
+                "/Trips/2026",
+                &[CheckFileEntry { rel_path: "Goa/Photos/a.txt".into(), size: 11, mtime_ms: None, blake3: None }],
+                1,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(diff_missing_disk["missing_count"], 1);
+        assert_eq!(diff_missing_disk["exists_count"], 0);
+
+        // 6. Parallel scan indexes external files + computes both SHA-256 & BLAKE3 + skips on rescan
+        let ext_dir = dir.join("internal").join("Imported");
+        fs::create_dir_all(&ext_dir).unwrap();
+        for i in 0..12 {
+            fs::write(ext_dir.join(format!("item_{i}.txt")), format!("payload {i}")).unwrap();
+        }
+        let s1 = mgr.scan_existing_files();
+        assert_eq!(s1["added"], 12);
+        assert_eq!(s1["dirs_added"], 1);
+        let s2 = mgr.scan_existing_files();
+        assert_eq!(s2["added"], 0);
+        assert_eq!(s2["updated"], 0);
+        assert!(s2["skipped"].as_i64().unwrap_or(0) >= 12);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

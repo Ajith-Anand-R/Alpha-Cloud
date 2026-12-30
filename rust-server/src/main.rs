@@ -45,6 +45,7 @@ use db::{now_ts, Database};
 use futures_util::stream::{self};
 use futures_util::{SinkExt, StreamExt};
 use photos::{is_media_name, PhotoManager};
+use storage::CheckFileEntry;
 use rusqlite::{params, OptionalExtension};
 use rust_embed::RustEmbed;
 use security::{
@@ -969,6 +970,9 @@ async fn scan_storage(State(st): State<AppState>, headers: HeaderMap) -> Respons
     let combined = json!({
         "added": res.0["added"],
         "updated": res.0["updated"],
+        "skipped": res.0["skipped"],
+        "dirs_added": res.0["dirs_added"],
+        "duration_ms": res.0["duration_ms"],
         "indexed": res.1["indexed"],
     });
     st.db.audit(&u.username, "storage_scan", "ok", None, Some(&client_ip(&headers, None)), Some(&combined.to_string()));
@@ -1066,6 +1070,77 @@ async fn make_dir(State(st): State<AppState>, headers: HeaderMap, body: Result<J
             st.sync.publish("folder_created", "files", json!({"path": rec["virtual_path"], "parent_path": rec["parent_path"]}), &u.username, dev_id(&headers, None).as_deref(), None, true);
             Json(rec).into_response()
         }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn make_dirs_batch(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
+    let vol = b.get("volume_id").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
+    let paths: Vec<String> = b
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty() && s.len() <= 1024)
+                .take(5000)
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return Json(json!({ "created": 0, "existing": 0 })).into_response();
+    }
+    let stor = st.storage.clone();
+    let res = tokio::task::spawn_blocking(move || stor.ensure_dirs_batch(&paths, &vol))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(val) => {
+            if val["created"].as_u64().unwrap_or(0) > 0 {
+                st.sync.publish("folder_created", "files", val.clone(), &u.username, dev_id(&headers, None).as_deref(), None, true);
+            }
+            Json(val).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn check_existing_files(State(st): State<AppState>, headers: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, false) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
+    let base_path = b.get("base_path").and_then(|v| v.as_str()).unwrap_or("/").to_string();
+    let verify_disk = b.get("verify_disk").and_then(|v| v.as_bool()).unwrap_or(true);
+    let Some(raw_files) = b.get("files").and_then(|v| v.as_array()) else {
+        return api_err(StatusCode::BAD_REQUEST, "Missing 'files' array");
+    };
+    if raw_files.len() > 25_000 {
+        return api_err(StatusCode::PAYLOAD_TOO_LARGE, "Too many entries in one batch (max 25,000)");
+    }
+    let entries: Vec<CheckFileEntry> = raw_files
+        .iter()
+        .filter_map(|item| {
+            let rel_path = item.get("rel_path").and_then(|v| v.as_str())?;
+            let size = item.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+            let mtime_ms = item.get("mtime_ms").and_then(|v| v.as_i64());
+            let blake3 = item.get("blake3").and_then(|v| v.as_str()).map(|s| s.to_string());
+            Some(CheckFileEntry {
+                rel_path: rel_path.to_string(),
+                size,
+                mtime_ms,
+                blake3,
+            })
+        })
+        .collect();
+    let stor = st.storage.clone();
+    let is_admin = u.role == "admin";
+    let uid = u.id;
+    let res = tokio::task::spawn_blocking(move || stor.check_existing_files(&base_path, &entries, uid, is_admin, verify_disk))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(val) => Json(val).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -4776,6 +4851,8 @@ async fn main() {
         .route("/api/media/:media_id/subtitles", post(media_upload_subtitle))
         .route("/api/files/trash", delete(empty_trash))
         .route("/api/files/mkdir", post(make_dir))
+        .route("/api/files/mkdir-batch", post(make_dirs_batch).layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
+        .route("/api/files/check-existing", post(check_existing_files).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route("/api/files/upload", post(upload_file))
         .route("/api/files/upload/init", post(upload_init))
         .route("/api/files/upload/:upload_id/chunk", post(upload_chunk))

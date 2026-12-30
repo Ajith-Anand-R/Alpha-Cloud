@@ -130,7 +130,7 @@ pub fn decrypt_secret(master_key: &str, context: &str, stored: &str) -> Result<(
 pub fn compute_blake3(path: &Path) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 512 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let n = f.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
         if n == 0 {
@@ -139,6 +139,24 @@ pub fn compute_blake3(path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Single-pass dual streaming hash (SHA-256 + BLAKE3): reads each file from disk only ONCE.
+pub fn compute_sha256_and_blake3(path: &Path) -> Result<(String, String), String> {
+    let mut f = File::open(path).map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+    let mut sha = Sha256::new();
+    let mut b3 = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        sha.update(chunk);
+        b3.update(chunk);
+    }
+    Ok((hex::encode(sha.finalize()), b3.finalize().to_hex().to_string()))
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {

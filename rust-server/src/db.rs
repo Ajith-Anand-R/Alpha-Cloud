@@ -589,6 +589,8 @@ fn run_migrations(conn: &Connection) {
         let _ = conn.execute("ALTER TABLE photos ADD COLUMN phash TEXT", []);
     }
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_files_blake3 ON files(blake3)", []);
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_files_parent_name ON files(parent_path, name, is_trashed)", []);
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_files_vpath_diff ON files(virtual_path, is_dir, is_trashed, size_bytes, updated_at)", []);
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_phash ON photos(phash)", []);
     let _ = conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_upload_sessions_fp ON upload_sessions(user_id, fingerprint, state)",
