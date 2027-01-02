@@ -629,6 +629,7 @@
 
   function loadSettingsCards() {
     loadSessionsCard();
+    loadConnectedAppsCard();
     loadAppPasswordsCard();
     loadTotpCard();
     loadQuotasCard();
@@ -637,6 +638,211 @@
     const davUrl = `${window.location.origin}/dav/`;
     const el = document.getElementById('webdavUrlVal');
     if (el) el.textContent = davUrl;
+  }
+
+  // ---- Sign in with Alpha Cloud (OAuth 2.0 / OIDC) ----
+  let oauthClientsCache = [];
+  let oauthMetaCache = null;
+
+  async function loadOAuthClientsCard() {
+    const box = document.getElementById('oauthClientsList');
+    if (!box) return;
+    if (!currentUser || currentUser.role !== 'admin') {
+      box.innerHTML = '<div class="empty-state" style="padding:14px;"><span>Admin only</span></div>';
+      return;
+    }
+    try {
+      const d = await api('/api/admin/oauth/clients');
+      oauthMetaCache = d;
+      oauthClientsCache = d.clients || [];
+      if (!oauthClientsCache.length) {
+        box.innerHTML = '<div class="empty-state" style="padding:18px;"><strong>No connected apps yet</strong><span>Click <b>+ Register App</b> to add "Sign in with Alpha Cloud" to any of your apps.</span></div>';
+        return;
+      }
+      box.innerHTML = oauthClientsCache.map((c) => `
+        <div class="list-item" style="gap:12px;flex-wrap:wrap;">
+          <div class="grow" style="min-width:220px;">
+            <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap;">
+              <span class="item-title">${esc(c.name)}</span>
+              <span class="badge ${c.enabled ? 'ok' : ''}">${c.enabled ? 'Active' : 'Disabled'}</span>
+              <span class="badge">${esc(c.client_type === 'confidential' ? 'Backend' : 'SPA / Mobile')}</span>
+              ${c.trusted ? '<span class="badge ok">Instant SSO</span>' : ''}
+            </div>
+            <div class="item-meta mono" style="font-size:11.5px;overflow-wrap:anywhere;">ID: ${esc(c.client_id)} · ${c.active_tokens || 0} active token(s)</div>
+            <div class="item-meta" style="font-size:11.5px;overflow-wrap:anywhere;">Redirects: ${esc((c.redirect_uris || []).join(', '))}</div>
+          </div>
+          <div class="row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="xs primary" data-v6="oauth-snippet" data-id="${esc(c.client_id)}">Snippet</button>
+            <button type="button" class="xs" data-v6="oauth-toggle" data-id="${esc(c.client_id)}" data-en="${c.enabled ? '0' : '1'}">${c.enabled ? 'Disable' : 'Enable'}</button>
+            ${c.client_type === 'confidential' ? `<button type="button" class="xs" data-v6="oauth-rotate" data-id="${esc(c.client_id)}" data-name="${esc(c.name)}">Rotate Secret</button>` : ''}
+            <button type="button" class="xs danger" data-v6="oauth-del" data-id="${esc(c.client_id)}" data-name="${esc(c.name)}">Delete</button>
+          </div>
+        </div>
+      `).join('');
+    } catch (e) {
+      box.innerHTML = `<div class="empty-state" style="padding:14px;"><span>${esc(e.message)}</span></div>`;
+    }
+  }
+
+  function buildSdkSnippet(client) {
+    const issuer = (oauthMetaCache && oauthMetaCache.issuer) || window.location.origin;
+    const redir = (client.redirect_uris && client.redirect_uris[0]) || `${window.location.origin}/auth/callback`;
+    return `<script src="${issuer}/static/alpha-auth.js"></script>
+<div id="alpha-login-btn"></div>
+<script>
+  AlphaAuth.init({
+    serverUrl: '${issuer}',
+    clientId: '${client.client_id}',
+    redirectUri: '${redir}',
+    scope: '${client.scopes || 'openid profile role offline_access'}',
+  });
+
+  // Complete sign-in after redirect (safe to call on every page load)
+  AlphaAuth.handleCallback().catch((e) => console.error(e));
+
+  AlphaAuth.onAuthStateChanged((user) => {
+    if (user) console.log('Signed in as', user.username, 'role:', user.role);
+  });
+
+  AlphaAuth.renderButton('#alpha-login-btn', {
+    mode: 'popup', // or 'redirect'
+    onSuccess: (session) => console.log('ID Token:', session.idToken),
+    onOffline: () => showLocalPasswordLogin(), // fallback if Alpha Cloud is off
+  });
+</script>`;
+  }
+
+  function showOAuthSnippet(clientId) {
+    const c = oauthClientsCache.find((x) => x.client_id === clientId);
+    if (!c) return;
+    const snippet = buildSdkSnippet(c);
+    infoModal({
+      title: `Integrate "${c.name}"`,
+      html: `<div class="stack">
+        <div class="muted" style="font-size:12.5px;">Drop this into your app's login page. If Alpha Cloud is offline or unreachable, <code>onOffline()</code> fires automatically so users can sign in with local credentials.</div>
+        <pre class="log-terminal" style="max-height:260px;overflow:auto;font-size:11.5px;white-space:pre-wrap;">${esc(snippet)}</pre>
+        <div class="row">
+          <button type="button" class="sm primary" data-v6="copy-val" data-val="${esc(snippet)}" data-msg="SDK snippet copied">Copy Snippet</button>
+          <button type="button" class="sm" data-v6="copy-val" data-val="${esc(c.client_id)}" data-msg="Client ID copied">Copy Client ID</button>
+        </div>
+      </div>`,
+    });
+  }
+
+  function showOAuthDocs() {
+    const issuer = (oauthMetaCache && oauthMetaCache.issuer) || window.location.origin;
+    const urls = [
+      ['Issuer', issuer],
+      ['OIDC Discovery', `${issuer}/.well-known/openid-configuration`],
+      ['JWKS (EdDSA public key)', `${issuer}/oauth/jwks`],
+      ['Health / Online check', `${issuer}/oauth/health`],
+      ['Drop-in JS SDK', `${issuer}/static/alpha-auth.js`],
+    ];
+    infoModal({
+      title: 'Alpha Cloud Identity Endpoints',
+      html: `<div class="stack">
+        <div class="muted" style="font-size:12.5px;">Standard OAuth 2.0 + OpenID Connect (Authorization Code + PKCE S256, Ed25519/EdDSA JWTs). Works with any OIDC library in JS, Python, Rust, Go, or mobile apps.</div>
+        <div class="list-clean">
+          ${urls.map(([label, val]) => `
+            <div class="list-item" style="gap:8px;">
+              <div class="grow">
+                <div class="item-title" style="font-size:12.5px;">${esc(label)}</div>
+                <div class="item-meta mono" style="font-size:11px;overflow-wrap:anywhere;">${esc(val)}</div>
+              </div>
+              <button type="button" class="xs" data-v6="copy-val" data-val="${esc(val)}" data-msg="${esc(label)} copied">Copy</button>
+            </div>
+          `).join('')}
+        </div>
+      </div>`,
+    });
+  }
+
+  async function registerOAuthClient() {
+    const r = await openFormModal({
+      title: 'Register Connected App',
+      fields: [
+        { name: 'name', label: 'App Name', placeholder: 'e.g. Alpha Finance', required: true },
+        {
+          name: 'client_type',
+          label: 'App Type',
+          type: 'select',
+          value: 'public',
+          options: [
+            { value: 'public', label: 'SPA / Mobile / Web (PKCE, no secret)' },
+            { value: 'confidential', label: 'Server Backend (Client Secret + PKCE)' },
+          ],
+        },
+        { name: 'redirect_uris', label: 'Allowed Redirect URIs (comma or space separated)', placeholder: 'http://localhost:3000/auth/callback', required: true },
+        { name: 'allowed_origins', label: 'Allowed CORS Origins (optional, auto-derived from redirects)', placeholder: 'http://localhost:3000' },
+        { name: 'scopes', label: 'Allowed Scopes', value: 'openid profile role offline_access' },
+        {
+          name: 'trusted',
+          label: 'Instant One-Click SSO',
+          type: 'select',
+          value: '1',
+          options: [
+            { value: '1', label: 'Yes — instant login when already signed in to Alpha Cloud' },
+            { value: '0', label: 'No — always ask confirmation before signing in' },
+          ],
+        },
+      ],
+      submitText: 'Register App',
+    });
+    if (!r) return;
+    try {
+      const created = await api('/api/admin/oauth/clients', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: r.name.trim(),
+          client_type: r.client_type,
+          redirect_uris: r.redirect_uris.split(/[\s,]+/).filter(Boolean),
+          allowed_origins: (r.allowed_origins || '').split(/[\s,]+/).filter(Boolean),
+          scopes: (r.scopes || 'openid profile role offline_access').trim(),
+          trusted: r.trusted === '1',
+        }),
+      });
+      await loadOAuthClientsCard();
+      if (created.client_secret) {
+        infoModal({
+          title: `App Registered: ${created.name}`,
+          html: `<div class="stack">
+            <div class="callout warn"><div style="font-size:12.5px;">Copy this <strong>client_secret</strong> now — it is shown only once and stored hashed.</div></div>
+            <div class="muted" style="font-size:12px;">Client ID</div>
+            <div class="row-nowrap"><input class="full mono" readonly value="${esc(created.client_id)}" /><button type="button" class="sm" data-v6="copy-val" data-val="${esc(created.client_id)}" data-msg="Client ID copied">Copy</button></div>
+            <div class="muted" style="font-size:12px;">Client Secret</div>
+            <div class="row-nowrap"><input class="full mono" readonly value="${esc(created.client_secret)}" /><button type="button" class="sm primary" data-v6="copy-val" data-val="${esc(created.client_secret)}" data-msg="Client secret copied">Copy</button></div>
+          </div>`,
+        });
+      } else {
+        toast(`Registered "${created.name}"`, 'ok');
+        showOAuthSnippet(created.client_id);
+      }
+    } catch (e) { toast(e.message, 'danger'); }
+  }
+
+  async function loadConnectedAppsCard() {
+    const box = document.getElementById('connectedAppsList');
+    if (!box) return;
+    try {
+      const d = await api('/api/auth/connected-apps');
+      const apps = d.apps || [];
+      if (!apps.length) {
+        box.innerHTML = '<div class="empty-state" style="padding:14px;"><span>You haven\'t signed in to any external apps yet.</span></div>';
+        return;
+      }
+      box.innerHTML = apps.map((a) => `
+        <div class="list-item" style="gap:10px;">
+          <div class="grow">
+            <div class="item-title">${esc(a.name)}</div>
+            <div class="item-meta">Scopes: ${esc(a.scope)} · ${a.active_sessions || 0} active token(s)</div>
+          </div>
+          <button type="button" class="xs danger" data-v6="oauth-revoke-mine" data-id="${esc(a.client_id)}" data-name="${esc(a.name)}">Revoke</button>
+        </div>
+      `).join('');
+    } catch (e) {
+      box.innerHTML = `<div class="empty-state" style="padding:14px;"><span>${esc(e.message)}</span></div>`;
+    }
   }
 
   // ---- Single global delegated click handler (zero inline JS string XSS!) ----
@@ -672,6 +878,58 @@
         .catch((e) => toast(e.message, 'danger'));
     }
     else if (act === 'copy-val') copyText(btn.dataset.val || '', btn.dataset.msg || 'Copied');
+    else if (act === 'oauth-new') registerOAuthClient();
+    else if (act === 'oauth-docs') showOAuthDocs();
+    else if (act === 'oauth-snippet') showOAuthSnippet(id);
+    else if (act === 'oauth-toggle') {
+      api(`/api/admin/oauth/clients/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: btn.dataset.en === '1' }),
+      }).then(() => { toast('Updated app status', 'ok'); loadOAuthClientsCard(); }).catch((e) => toast(e.message, 'danger'));
+    }
+    else if (act === 'oauth-rotate') {
+      confirmModal({
+        title: `Rotate secret for "${name}"?`,
+        message: 'The existing client_secret will stop working immediately.',
+        confirmText: 'Rotate Secret',
+        danger: true,
+      }).then((ok) => {
+        if (!ok) return;
+        api(`/api/admin/oauth/clients/${encodeURIComponent(id)}/rotate-secret`, { method: 'POST' })
+          .then((d) => infoModal({
+            title: `New Secret: ${name}`,
+            html: `<div class="stack"><div class="callout warn"><div style="font-size:12.5px;">Copy now — shown only once.</div></div><div class="row-nowrap"><input class="full mono" readonly value="${esc(d.client_secret)}" /><button type="button" class="sm primary" data-v6="copy-val" data-val="${esc(d.client_secret)}" data-msg="New secret copied">Copy</button></div></div>`,
+          }))
+          .catch((e) => toast(e.message, 'danger'));
+      });
+    }
+    else if (act === 'oauth-del') {
+      confirmModal({
+        title: `Delete "${name}"?`,
+        message: 'All active tokens and consents for this app will be revoked.',
+        confirmText: 'Delete App',
+        danger: true,
+      }).then((ok) => {
+        if (!ok) return;
+        api(`/api/admin/oauth/clients/${encodeURIComponent(id)}`, { method: 'DELETE' })
+          .then(() => { toast('App deleted', 'ok'); loadOAuthClientsCard(); })
+          .catch((e) => toast(e.message, 'danger'));
+      });
+    }
+    else if (act === 'oauth-revoke-mine') {
+      confirmModal({
+        title: `Revoke "${name}"?`,
+        message: 'This app will be signed out of your Alpha Cloud account.',
+        confirmText: 'Revoke Access',
+        danger: true,
+      }).then((ok) => {
+        if (!ok) return;
+        api(`/api/auth/connected-apps/${encodeURIComponent(id)}`, { method: 'DELETE' })
+          .then(() => { toast('Access revoked', 'ok'); loadConnectedAppsCard(); })
+          .catch((e) => toast(e.message, 'danger'));
+      });
+    }
   });
 
   window.V6UI = {
@@ -711,6 +969,8 @@
     deleteBackup,
     loadAutomationsCard,
     createAutomationRule,
+    loadOAuthClientsCard,
+    loadConnectedAppsCard,
     loadSettingsCards,
   };
 })();

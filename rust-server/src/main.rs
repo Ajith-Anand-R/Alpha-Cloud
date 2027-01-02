@@ -9,6 +9,7 @@ mod config;
 mod db;
 mod jobs;
 mod media;
+mod oauth;
 mod photos;
 mod security;
 mod storage;
@@ -27,6 +28,10 @@ use backup::BackupManager;
 use cache::{parse_byte_range, TtlCache};
 use jobs::JobManager;
 use media::MediaManager;
+use oauth::{
+    append_query_params, filter_requested_scopes, render_authorize_page, render_error_page,
+    OAuthManager, OAUTH_CSRF_COOKIE,
+};
 use upload::{InitUploadReq, PostProcessJob, UploadErr, UploadManager};
 use webdav::WebDavHandler;
 use whatsapp::VaultManager;
@@ -89,6 +94,7 @@ struct AppState {
     upload: UploadManager,
     backup: BackupManager,
     webdav: WebDavHandler,
+    oauth: OAuthManager,
     post_tx: tokio::sync::mpsc::Sender<PostProcessJob>,
     cctv: CctvManager,
     apps: AppManager,
@@ -308,12 +314,22 @@ async fn security_headers_mw(
     let path = req.uri().path();
     let dav = path == "/dav" || path.starts_with("/dav/");
     let hosted = path.starts_with("/hosted/");
-    let private = dav || path.starts_with("/api/") || path.starts_with("/hosted/");
+    let oauth_authz = path == "/oauth/authorize";
+    let private = dav || path.starts_with("/api/") || path.starts_with("/hosted/")
+        || matches!(path, "/oauth/authorize" | "/oauth/token" | "/oauth/userinfo" | "/oauth/revoke" | "/oauth/introspect");
     let dav_download = dav && matches!(*req.method(), Method::GET | Method::HEAD);
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
-    h.insert("X-Frame-Options", HeaderValue::from_static("SAMEORIGIN"));
+    if oauth_authz {
+        h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action *"),
+        );
+    } else {
+        h.insert("X-Frame-Options", HeaderValue::from_static("SAMEORIGIN"));
+    }
     h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
     if private {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store, no-transform"));
@@ -377,6 +393,9 @@ async fn serve_static(AxPath(path): AxPath<String>) -> Response {
                 .into_response();
             if clean == "sw.js" {
                 response.headers_mut().insert("Service-Worker-Allowed", HeaderValue::from_static("/"));
+            }
+            if clean == "alpha-auth.js" {
+                response.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             }
             response
         }
@@ -608,6 +627,844 @@ async fn me(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<Hash
         "sync_seq": st.sync.current_seq(),
     }))
     .into_response()
+}
+
+// ============================================================================
+// SIGN IN WITH ALPHA CLOUD (OAuth 2.0 + OpenID Connect Identity Provider)
+// ============================================================================
+
+fn oauth_issuer(st: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    if let Some(ref pub_url) = st.cfg.server.public_url {
+        let trimmed = pub_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let scheme = if is_https_req(headers, peer, &st.cfg.server.trusted_proxies) {
+        "https"
+    } else {
+        "http"
+    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('@'))
+        .map(String::from)
+        .unwrap_or_else(|| format!("127.0.0.1:{}", st.cfg.server.port));
+    format!("{scheme}://{host}")
+}
+
+fn oauth_session_user(st: &AppState, headers: &HeaderMap) -> Option<(i64, String, String)> {
+    let tok = parse_cookie(headers, SESSION_COOKIE)?;
+    if tok.is_empty() {
+        return None;
+    }
+    let th = hash_token(&tok);
+    let row: Option<(i64, i64, String, String, i64)> = st
+        .db
+        .read()
+        .query_row(
+            "SELECT s.expires_at, u.id, u.username, u.role, u.disabled \
+             FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+            params![th],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    let (exp, id, username, role, disabled) = row?;
+    if exp <= now_ts() || disabled != 0 {
+        return None;
+    }
+    Some((id, username, role))
+}
+
+fn parse_form_urlencoded(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k_dec = urlencoding::decode(&k.replace('+', " ")).map(|c| c.into_owned()).unwrap_or_else(|_| k.to_string());
+        let v_dec = urlencoding::decode(&v.replace('+', " ")).map(|c| c.into_owned()).unwrap_or_else(|_| v.to_string());
+        map.insert(k_dec, v_dec);
+    }
+    map
+}
+
+fn parse_oauth_params(headers: &HeaderMap, body: &[u8]) -> HashMap<String, String> {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ct.contains("application/json") {
+        if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) {
+            let mut map = HashMap::new();
+            for (k, v) in obj {
+                let s = match v {
+                    Value::String(s) => s,
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => continue,
+                };
+                map.insert(k, s);
+            }
+            return map;
+        }
+    }
+    let text = String::from_utf8_lossy(body);
+    parse_form_urlencoded(&text)
+}
+
+fn parse_basic_client_auth(headers: &HeaderMap) -> Option<(String, String)> {
+    use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
+    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    if auth.len() <= 6 || !auth[..6].eq_ignore_ascii_case("basic ") {
+        return None;
+    }
+    let decoded = B64_STD.decode(auth[6..].trim().as_bytes()).ok()?;
+    let s = String::from_utf8(decoded).ok()?;
+    let (id, secret) = s.split_once(':')?;
+    let id_dec = urlencoding::decode(&id.replace('+', " ")).map(|c| c.into_owned()).unwrap_or_else(|_| id.to_string());
+    let sec_dec = urlencoding::decode(&secret.replace('+', " ")).map(|c| c.into_owned()).unwrap_or_else(|_| secret.to_string());
+    Some((id_dec, sec_dec))
+}
+
+fn oauth_apply_cors(st: &AppState, headers: &HeaderMap, mut resp: Response, allow_any: bool) -> Response {
+    let h = resp.headers_mut();
+    if allow_any {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Authorization, Content-Type"));
+        return resp;
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if st.oauth.is_origin_allowed(origin) {
+            if let Ok(hv) = HeaderValue::from_str(origin) {
+                h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+                h.insert(header::VARY, HeaderValue::from_static("Origin"));
+                h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+                h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Authorization, Content-Type"));
+                h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+            }
+        }
+    }
+    resp
+}
+
+fn oauth_err(status: StatusCode, error: &str, description: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": error,
+            "error_description": description,
+        })),
+    )
+        .into_response()
+}
+
+fn html_response(status: StatusCode, html: String) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response()
+}
+
+async fn oauth_discovery(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let issuer = oauth_issuer(&st, &headers, Some(peer));
+    let resp = Json(st.oauth.discovery(&issuer)).into_response();
+    oauth_apply_cors(&st, &headers, resp, true)
+}
+
+async fn oauth_jwks(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let mut resp = Json(st.oauth.jwks()).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+    oauth_apply_cors(&st, &headers, resp, true)
+}
+
+async fn oauth_health(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let issuer = oauth_issuer(&st, &headers, Some(peer));
+    let resp = Json(json!({
+        "ok": true,
+        "service": "alpha-cloud-auth",
+        "issuer": issuer,
+        "ts": now_ts(),
+    }))
+    .into_response();
+    oauth_apply_cors(&st, &headers, resp, true)
+}
+
+async fn oauth_cors_preflight(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    oauth_apply_cors(&st, &headers, StatusCode::NO_CONTENT.into_response(), false)
+}
+
+async fn oauth_authorize_get(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let client_id = q.get("client_id").map(String::as_str).unwrap_or("").trim();
+    let redirect_uri = q.get("redirect_uri").map(String::as_str).unwrap_or("").trim();
+    let response_type = q.get("response_type").map(String::as_str).unwrap_or("").trim();
+    let state_param = q.get("state").map(String::as_str).unwrap_or("");
+    let nonce = q.get("nonce").map(String::as_str).unwrap_or("");
+    let req_scope = q.get("scope").map(String::as_str).unwrap_or("openid profile role");
+    let code_challenge = q.get("code_challenge").map(String::as_str).unwrap_or("").trim();
+    let code_challenge_method = q.get("code_challenge_method").map(String::as_str).unwrap_or("").trim();
+    let prompt = q.get("prompt").map(String::as_str).unwrap_or("").trim();
+    let login_hint = q.get("login_hint").map(String::as_str).unwrap_or("").trim();
+
+    let Some(client) = st.oauth.get_client(client_id) else {
+        return html_response(
+            StatusCode::BAD_REQUEST,
+            render_error_page("Unknown application", "This client_id is not registered with Alpha Cloud."),
+        );
+    };
+    if !client.enabled {
+        return html_response(
+            StatusCode::FORBIDDEN,
+            render_error_page("Application disabled", "An administrator has disabled Sign in with Alpha Cloud for this app."),
+        );
+    }
+    if redirect_uri.is_empty() || !client.redirect_uris.iter().any(|u| u == redirect_uri) {
+        return html_response(
+            StatusCode::BAD_REQUEST,
+            render_error_page("Invalid redirect URI", "The redirect_uri does not match any URL registered for this application."),
+        );
+    }
+
+    let redirect_with_err = |err: &str, desc: &str| {
+        let mut p = vec![("error", err), ("error_description", desc)];
+        if !state_param.is_empty() {
+            p.push(("state", state_param));
+        }
+        axum::response::Redirect::temporary(&append_query_params(redirect_uri, &p)).into_response()
+    };
+
+    if response_type != "code" {
+        return redirect_with_err("unsupported_response_type", "Only response_type=code is supported");
+    }
+    if !code_challenge.is_empty() && code_challenge_method != "S256" {
+        return redirect_with_err("invalid_request", "Only PKCE code_challenge_method=S256 is supported");
+    }
+    if client.client_type == "public" && code_challenge.is_empty() {
+        return redirect_with_err("invalid_request", "PKCE code_challenge (S256) is required for public clients");
+    }
+
+    let effective_scope = filter_requested_scopes(req_scope, &client.scopes);
+    let session_user = oauth_session_user(&st, &headers);
+    let force_login = prompt.split_whitespace().any(|p| p == "login");
+    let force_consent = prompt.split_whitespace().any(|p| p == "consent");
+    let prompt_none = prompt.split_whitespace().any(|p| p == "none");
+
+    // Silent / instant SSO for signed-in users on trusted or previously approved apps
+    if let Some((uid, ref uname, _)) = session_user {
+        if !force_login && !force_consent && (client.trusted || st.oauth.has_consent(uid, &client.client_id, &effective_scope)) {
+            st.oauth.save_consent(uid, &client.client_id, &effective_scope);
+            match st.oauth.issue_auth_code(
+                &client.client_id,
+                uid,
+                redirect_uri,
+                &effective_scope,
+                if nonce.is_empty() { None } else { Some(nonce) },
+                if code_challenge.is_empty() { None } else { Some(code_challenge) },
+                if code_challenge_method.is_empty() { None } else { Some(code_challenge_method) },
+                now_ts(),
+            ) {
+                Ok(code) => {
+                    let ip = client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies);
+                    st.db.audit(uname, "oauth_authorize_sso", "ok", Some(&client.name), Some(&ip), Some(&effective_scope));
+                    let mut p = vec![("code", code.as_str())];
+                    if !state_param.is_empty() {
+                        p.push(("state", state_param));
+                    }
+                    return axum::response::Redirect::temporary(&append_query_params(redirect_uri, &p)).into_response();
+                }
+                Err(e) => {
+                    return redirect_with_err("server_error", &e);
+                }
+            }
+        }
+    }
+
+    if prompt_none {
+        let code = if session_user.is_none() { "login_required" } else { "consent_required" };
+        return redirect_with_err(code, "User interaction is required");
+    }
+
+    let csrf = new_csrf_token();
+    let secure_attr = if is_https_req(&headers, Some(peer), &st.cfg.server.trusted_proxies) { "; Secure" } else { "" };
+    let csrf_cookie = format!("{OAUTH_CSRF_COOKIE}={csrf}; Max-Age=900; HttpOnly; SameSite=Lax; Path=/oauth{secure_attr}");
+    let user_ref = session_user.as_ref().map(|(_, u, r)| (u.as_str(), r.as_str()));
+    let html = render_authorize_page(
+        &client.name,
+        &client.client_id,
+        redirect_uri,
+        &effective_scope,
+        state_param,
+        nonce,
+        code_challenge,
+        code_challenge_method,
+        &csrf,
+        user_ref,
+        force_login,
+        login_hint,
+        None,
+        false,
+    );
+    let mut resp = html_response(StatusCode::OK, html);
+    if let Ok(hv) = HeaderValue::from_str(&csrf_cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn oauth_authorize_post(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let params_map = parse_oauth_params(&headers, &body);
+    let get_p = |k: &str| params_map.get(k).map(String::as_str).unwrap_or("").trim();
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+
+    let ip = client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies);
+    let csrf_form = get_p("csrf_token");
+    let csrf_cookie = parse_cookie(&headers, OAUTH_CSRF_COOKIE).unwrap_or_default();
+    if csrf_form.is_empty() || csrf_cookie.is_empty() || !constant_time_eq(csrf_form, &csrf_cookie) {
+        if wants_json {
+            return oauth_err(StatusCode::FORBIDDEN, "invalid_request", "Invalid or expired security token. Refresh the page and try again.");
+        }
+        return html_response(
+            StatusCode::FORBIDDEN,
+            render_error_page("Security check failed", "The authorization request expired. Please start sign-in again from the app."),
+        );
+    }
+
+    let client_id = get_p("client_id");
+    let redirect_uri = get_p("redirect_uri");
+    let state_param = params_map.get("state").map(String::as_str).unwrap_or("");
+    let nonce = get_p("nonce");
+    let req_scope = get_p("scope");
+    let code_challenge = get_p("code_challenge");
+    let code_challenge_method = get_p("code_challenge_method");
+    let action = get_p("action");
+
+    let Some(client) = st.oauth.get_client(client_id) else {
+        if wants_json { return oauth_err(StatusCode::BAD_REQUEST, "invalid_client", "Unknown client_id"); }
+        return html_response(StatusCode::BAD_REQUEST, render_error_page("Unknown application", "This client_id is not registered."));
+    };
+    if !client.enabled {
+        if wants_json { return oauth_err(StatusCode::FORBIDDEN, "unauthorized_client", "Application is disabled"); }
+        return html_response(StatusCode::FORBIDDEN, render_error_page("Application disabled", "This app has been disabled by an administrator."));
+    }
+    if redirect_uri.is_empty() || !client.redirect_uris.iter().any(|u| u == redirect_uri) {
+        if wants_json { return oauth_err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid redirect_uri"); }
+        return html_response(StatusCode::BAD_REQUEST, render_error_page("Invalid redirect URI", "The redirect URI is not registered for this app."));
+    }
+    if !code_challenge.is_empty() && code_challenge_method != "S256" {
+        if wants_json { return oauth_err(StatusCode::BAD_REQUEST, "invalid_request", "Only PKCE S256 is supported"); }
+        return html_response(StatusCode::BAD_REQUEST, render_error_page("Invalid PKCE", "Only S256 code_challenge_method is supported."));
+    }
+    if client.client_type == "public" && code_challenge.is_empty() {
+        if wants_json { return oauth_err(StatusCode::BAD_REQUEST, "invalid_request", "PKCE code_challenge is required"); }
+        return html_response(StatusCode::BAD_REQUEST, render_error_page("PKCE required", "Public apps must provide a PKCE S256 challenge."));
+    }
+
+    let effective_scope = filter_requested_scopes(if req_scope.is_empty() { "openid profile role" } else { req_scope }, &client.scopes);
+
+    let finish_redirect = |target: String, extra_cookies: Vec<String>| {
+        let mut resp = if wants_json {
+            Json(json!({ "redirect_to": target })).into_response()
+        } else {
+            axum::response::Redirect::temporary(&target).into_response()
+        };
+        for c in extra_cookies {
+            if let Ok(hv) = HeaderValue::from_str(&c) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+        }
+        resp
+    };
+
+    if action == "deny" {
+        let mut p = vec![("error", "access_denied"), ("error_description", "The user cancelled authorization")];
+        if !state_param.is_empty() {
+            p.push(("state", state_param));
+        }
+        return finish_redirect(append_query_params(redirect_uri, &p), vec![]);
+    }
+
+    let secure_attr = if is_https_req(&headers, Some(peer), &st.cfg.server.trusted_proxies) { "; Secure" } else { "" };
+    let mut cookies_to_set = Vec::new();
+    let (uid, uname) = if action == "approve" {
+        let Some((id, name, _)) = oauth_session_user(&st, &headers) else {
+            if wants_json { return oauth_err(StatusCode::UNAUTHORIZED, "login_required", "Please sign in to Alpha Cloud first."); }
+            let html = render_authorize_page(
+                &client.name, &client.client_id, redirect_uri, &effective_scope, state_param, nonce,
+                code_challenge, code_challenge_method, csrf_form, None, true, "", Some("Session expired — please sign in again."), false,
+            );
+            return html_response(StatusCode::UNAUTHORIZED, html);
+        };
+        (id, name)
+    } else if action == "login_approve" {
+        if !st.login_limiter.allow(&format!("login:{ip}")) {
+            st.db.audit("unknown", "oauth_login", "rate_limited", Some(&client.name), Some(&ip), None);
+            if wants_json { return oauth_err(StatusCode::TOO_MANY_REQUESTS, "slow_down", "Too many login attempts; wait 60s"); }
+            let html = render_authorize_page(
+                &client.name, &client.client_id, redirect_uri, &effective_scope, state_param, nonce,
+                code_challenge, code_challenge_method, csrf_form, None, true, get_p("username"), Some("Too many login attempts; wait 60s"), false,
+            );
+            return html_response(StatusCode::TOO_MANY_REQUESTS, html);
+        }
+        let username = get_p("username");
+        let password = params_map.get("password").map(String::as_str).unwrap_or("");
+        let totp_code = get_p("totp_code");
+
+        type LoginUserRow = (i64, String, String, String, i64, Option<String>, i64, Option<i64>);
+        let user_row: Option<LoginUserRow> = st
+            .db
+            .read()
+            .query_row(
+                "SELECT id, username, password_hash, role, disabled, totp_secret, COALESCE(totp_enabled, 0), last_totp_step FROM users WHERE username = ?",
+                params![username],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let fail_login = |msg: &str, need_totp: bool| {
+            if wants_json {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "invalid_grant", "error_description": msg, "totp_required": need_totp })),
+                )
+                    .into_response();
+            }
+            let html = render_authorize_page(
+                &client.name, &client.client_id, redirect_uri, &effective_scope, state_param, nonce,
+                code_challenge, code_challenge_method, csrf_form, None, true, username, Some(msg), need_totp,
+            );
+            html_response(StatusCode::UNAUTHORIZED, html)
+        };
+
+        let Some((id, name, pw_hash, _role, disabled, totp_secret, totp_enabled, last_totp_step)) = user_row else {
+            st.db.audit(username, "oauth_login", "failed", Some(&client.name), Some(&ip), None);
+            return fail_login("Invalid username or password", false);
+        };
+        let pw_check = password.to_string();
+        let hash_check = pw_hash.clone();
+        let pw_ok = tokio::task::spawn_blocking(move || verify_password(&pw_check, &hash_check))
+            .await
+            .unwrap_or(false);
+        if disabled != 0 || !pw_ok {
+            st.db.audit(username, "oauth_login", "failed", Some(&client.name), Some(&ip), None);
+            return fail_login("Invalid username or password", false);
+        }
+        if needs_rehash(&pw_hash) {
+            let pw_up = password.to_string();
+            if let Ok(Ok(new_h)) = tokio::task::spawn_blocking(move || hash_password(&pw_up)).await {
+                let _ = st.db.lock().execute("UPDATE users SET password_hash=? WHERE id=?", params![new_h, id]);
+            }
+        }
+        if totp_enabled != 0 {
+            if !st.totp_limiter.allow(&format!("totp:{id}:{ip}")) {
+                return fail_login("Too many 2FA attempts; wait 60s", true);
+            }
+            if totp_code.is_empty() {
+                return fail_login("Two-factor authenticator code required", true);
+            }
+            let stored_sec = totp_secret.as_deref().unwrap_or("");
+            let (sec, was_legacy) = decrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, stored_sec)
+                .unwrap_or((String::new(), false));
+            if was_legacy && !sec.is_empty() {
+                if let Ok(enc) = encrypt_secret(&st.cfg.paths.session_key, TOTP_SEC_CTX, &sec) {
+                    let _ = st.db.lock().execute("UPDATE users SET totp_secret=? WHERE id=?", params![enc, id]);
+                }
+            }
+            let Some(matched_step) = totp::verify_totp_step(&sec, totp_code, now_ts()) else {
+                st.db.audit(&name, "oauth_login_2fa", "failed", Some(&client.name), Some(&ip), None);
+                return fail_login("Invalid 6-digit authenticator code", true);
+            };
+            if last_totp_step.is_some_and(|prev| matched_step <= prev) {
+                return fail_login("Code already used — wait for next 30s code", true);
+            }
+            let updated = st
+                .db
+                .lock()
+                .execute(
+                    "UPDATE users SET last_totp_step=? WHERE id=? AND (last_totp_step IS NULL OR last_totp_step < ?)",
+                    params![matched_step, id, matched_step],
+                )
+                .unwrap_or(0);
+            if updated == 0 {
+                return fail_login("Code already used — wait for next 30s code", true);
+            }
+            st.totp_limiter.reset(&format!("totp:{id}:{ip}"));
+        }
+
+        // Also issue an Alpha Cloud session cookie so future sign-ins across apps are instant one-click SSO!
+        let raw_token = random_token_urlsafe(32);
+        let tok_hash = hash_token(&raw_token);
+        let sess_csrf = new_csrf_token();
+        let now = now_ts();
+        let ttl = st.cfg.server.session_ttl_seconds;
+        let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let ua_trim: String = ua.chars().take(180).collect();
+        {
+            let conn = st.db.lock();
+            let _ = conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![tok_hash, id, sess_csrf, now + ttl, now, ip, ua_trim],
+            );
+            let _ = conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", params![now, id]);
+        }
+        st.login_limiter.reset(&format!("login:{ip}"));
+        cookies_to_set.push(format!("{SESSION_COOKIE}={raw_token}; Max-Age={ttl}; HttpOnly; SameSite=Lax; Path=/{secure_attr}"));
+        (id, name)
+    } else {
+        return oauth_err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid action");
+    };
+
+    st.oauth.save_consent(uid, &client.client_id, &effective_scope);
+    let code = match st.oauth.issue_auth_code(
+        &client.client_id,
+        uid,
+        redirect_uri,
+        &effective_scope,
+        if nonce.is_empty() { None } else { Some(nonce) },
+        if code_challenge.is_empty() { None } else { Some(code_challenge) },
+        if code_challenge_method.is_empty() { None } else { Some(code_challenge_method) },
+        now_ts(),
+    ) {
+        Ok(c) => c,
+        Err(e) => return oauth_err(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e),
+    };
+    st.db.audit(&uname, "oauth_authorize", "ok", Some(&client.name), Some(&ip), Some(&effective_scope));
+    // Clear CSRF cookie after successful authorization
+    cookies_to_set.push(format!("{OAUTH_CSRF_COOKIE}=; Max-Age=0; HttpOnly; SameSite=Lax; Path=/oauth{secure_attr}"));
+
+    let mut p = vec![("code", code.as_str())];
+    if !state_param.is_empty() {
+        p.push(("state", state_param));
+    }
+    finish_redirect(append_query_params(redirect_uri, &p), cookies_to_set)
+}
+
+async fn oauth_token(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ip = client_ip_trusted(&headers, Some(peer), &st.cfg.server.trusted_proxies);
+    let params_map = parse_oauth_params(&headers, &body);
+    let get_p = |k: &str| params_map.get(k).map(String::as_str).unwrap_or("").trim();
+    let basic = parse_basic_client_auth(&headers);
+    let client_id = basic
+        .as_ref()
+        .map(|(id, _)| id.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| get_p("client_id"));
+    let client_secret = basic
+        .as_ref()
+        .map(|(_, s)| s.as_str())
+        .unwrap_or_else(|| get_p("client_secret"));
+
+    let grant_type = get_p("grant_type");
+    let Some(client) = st.oauth.get_client(client_id) else {
+        let resp = oauth_err(StatusCode::UNAUTHORIZED, "invalid_client", "Unknown client_id");
+        return oauth_apply_cors(&st, &headers, resp, false);
+    };
+    if !client.enabled {
+        let resp = oauth_err(StatusCode::FORBIDDEN, "unauthorized_client", "Client is disabled");
+        return oauth_apply_cors(&st, &headers, resp, false);
+    }
+    if client.client_type == "confidential" && !st.oauth.verify_client_secret(&client, client_secret) {
+        st.db.audit(&client.name, "oauth_token", "failed", Some("bad_secret"), Some(&ip), None);
+        let resp = oauth_err(StatusCode::UNAUTHORIZED, "invalid_client", "Invalid client_secret");
+        return oauth_apply_cors(&st, &headers, resp, false);
+    }
+
+    let issuer = oauth_issuer(&st, &headers, Some(peer));
+    let issued = match grant_type {
+        "authorization_code" => {
+            let code = get_p("code");
+            let redirect_uri = get_p("redirect_uri");
+            let verifier = params_map.get("code_verifier").map(String::as_str);
+            st.oauth.exchange_code(&issuer, &client, code, redirect_uri, verifier)
+        }
+        "refresh_token" => {
+            let rt = get_p("refresh_token");
+            st.oauth.refresh_tokens(&issuer, &client, rt)
+        }
+        _ => {
+            let resp = oauth_err(StatusCode::BAD_REQUEST, "unsupported_grant_type", "Use authorization_code or refresh_token");
+            return oauth_apply_cors(&st, &headers, resp, false);
+        }
+    };
+
+    let resp = match issued {
+        Ok(toks) => {
+            let mut body_json = json!({
+                "access_token": toks.access_token,
+                "id_token": toks.id_token,
+                "token_type": "Bearer",
+                "expires_in": toks.expires_in,
+                "scope": toks.scope,
+            });
+            if let Some(rt) = toks.refresh_token {
+                body_json["refresh_token"] = json!(rt);
+            }
+            Json(body_json).into_response()
+        }
+        Err(e) => {
+            st.db.audit(&client.name, "oauth_token", "failed", Some(grant_type), Some(&ip), Some(&e));
+            oauth_err(StatusCode::BAD_REQUEST, "invalid_grant", &e)
+        }
+    };
+    oauth_apply_cors(&st, &headers, resp, false)
+}
+
+async fn oauth_userinfo(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|a| {
+            if a.len() > 7 && a[..7].eq_ignore_ascii_case("bearer ") {
+                Some(a[7..].trim())
+            } else {
+                None
+            }
+        });
+    let Some(token) = bearer else {
+        let resp = oauth_err(StatusCode::UNAUTHORIZED, "invalid_token", "Bearer access token required");
+        return oauth_apply_cors(&st, &headers, resp, false);
+    };
+    let Some((user, _cid, scope, _exp, _iat)) = st.oauth.lookup_access_token(token) else {
+        let resp = oauth_err(StatusCode::UNAUTHORIZED, "invalid_token", "Access token invalid or expired");
+        return oauth_apply_cors(&st, &headers, resp, false);
+    };
+    let scopes: std::collections::HashSet<&str> = scope.split_whitespace().collect();
+    let mut out = json!({ "sub": format!("ac:{}", user.id) });
+    if scopes.contains("profile") {
+        out["preferred_username"] = json!(user.username);
+        out["name"] = json!(user.username);
+    }
+    if scopes.contains("role") || scopes.contains("profile") {
+        out["role"] = json!(user.role);
+    }
+    oauth_apply_cors(&st, &headers, Json(out).into_response(), false)
+}
+
+async fn oauth_revoke(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let params_map = parse_oauth_params(&headers, &body);
+    let token = params_map.get("token").map(String::as_str).unwrap_or("").trim();
+    let basic = parse_basic_client_auth(&headers);
+    let client_id = basic
+        .as_ref()
+        .map(|(id, _)| id.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| params_map.get("client_id").map(String::as_str).filter(|s| !s.is_empty()));
+    let scoped_cid = if let Some(cid) = client_id {
+        if let Some(c) = st.oauth.get_client(cid) {
+            if c.client_type == "confidential" {
+                let sec = basic.as_ref().map(|(_, s)| s.as_str()).or_else(|| params_map.get("client_secret").map(String::as_str)).unwrap_or("");
+                if !st.oauth.verify_client_secret(&c, sec) {
+                    return oauth_apply_cors(&st, &headers, oauth_err(StatusCode::UNAUTHORIZED, "invalid_client", "Invalid client credentials"), false);
+                }
+            }
+            Some(cid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    st.oauth.revoke_token(token, scoped_cid);
+    oauth_apply_cors(&st, &headers, Json(json!({ "ok": true })).into_response(), false)
+}
+
+async fn oauth_introspect(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let params_map = parse_oauth_params(&headers, &body);
+    let basic = parse_basic_client_auth(&headers);
+    let authorized = if let Some((cid, sec)) = basic.as_ref() {
+        st.oauth
+            .get_client(cid)
+            .is_some_and(|c| c.enabled && c.client_type == "confidential" && st.oauth.verify_client_secret(&c, sec))
+    } else if let (Some(cid), Some(sec)) = (params_map.get("client_id"), params_map.get("client_secret")) {
+        st.oauth
+            .get_client(cid)
+            .is_some_and(|c| c.enabled && c.client_type == "confidential" && st.oauth.verify_client_secret(&c, sec))
+    } else {
+        auth_user(&st, &headers, &Method::POST, None, true).is_ok()
+    };
+    if !authorized {
+        return oauth_err(StatusCode::UNAUTHORIZED, "invalid_client", "Confidential client credentials or admin session required");
+    }
+    let token = params_map.get("token").map(String::as_str).unwrap_or("").trim();
+    match st.oauth.lookup_access_token(token) {
+        Some((user, cid, scope, exp, iat)) => Json(json!({
+            "active": true,
+            "sub": format!("ac:{}", user.id),
+            "username": user.username,
+            "preferred_username": user.username,
+            "role": user.role,
+            "scope": scope,
+            "client_id": cid,
+            "exp": exp,
+            "iat": iat,
+            "token_type": "Bearer",
+        }))
+        .into_response(),
+        None => Json(json!({ "active": false })).into_response(),
+    }
+}
+
+// ---- Admin OAuth Client Management & User Connected Apps ----
+
+async fn admin_oauth_list(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let _u = match auth_user(&st, &headers, &Method::GET, Some(&q), true) { Ok(u) => u, Err(r) => return r };
+    let issuer = oauth_issuer(&st, &headers, Some(peer));
+    Json(json!({
+        "issuer": issuer,
+        "discovery_url": format!("{issuer}/.well-known/openid-configuration"),
+        "jwks_url": format!("{issuer}/oauth/jwks"),
+        "sdk_url": format!("{issuer}/static/alpha-auth.js"),
+        "clients": st.oauth.list_clients(),
+    }))
+    .into_response()
+}
+
+fn parse_string_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)).collect(),
+        Some(Value::String(s)) => s.split([',', '\n', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect(),
+        _ => vec![],
+    }
+}
+
+async fn admin_oauth_create(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
+    let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let ctype = b.get("client_type").and_then(|v| v.as_str()).unwrap_or("public");
+    let redirs = parse_string_list(b.get("redirect_uris"));
+    let origins = parse_string_list(b.get("allowed_origins"));
+    let scopes = b.get("scopes").and_then(|v| v.as_str()).unwrap_or("openid profile role offline_access");
+    let trusted = b.get("trusted").and_then(|v| v.as_bool()).unwrap_or(true);
+    match st.oauth.create_client(name, ctype, &redirs, &origins, scopes, trusted, u.id) {
+        Ok(res) => {
+            st.db.audit(&u.username, "oauth_client_create", "ok", Some(name), Some(&client_ip(&headers, None)), None);
+            (StatusCode::CREATED, Json(res)).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn admin_oauth_update(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxPath(client_id): AxPath<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let u = match auth_user(&st, &headers, &Method::PUT, None, true) { Ok(u) => u, Err(r) => return r };
+    let Ok(Json(b)) = body else { return api_err(StatusCode::BAD_REQUEST, "Invalid JSON body"); };
+    let name = b.get("name").and_then(|v| v.as_str());
+    let redirs_opt = b.get("redirect_uris").map(|v| parse_string_list(Some(v)));
+    let origins_opt = b.get("allowed_origins").map(|v| parse_string_list(Some(v)));
+    let scopes = b.get("scopes").and_then(|v| v.as_str());
+    let trusted = b.get("trusted").and_then(|v| v.as_bool());
+    let enabled = b.get("enabled").and_then(|v| v.as_bool());
+    match st.oauth.update_client(
+        &client_id,
+        name,
+        redirs_opt.as_deref(),
+        origins_opt.as_deref(),
+        scopes,
+        trusted,
+        enabled,
+    ) {
+        Ok(res) => {
+            st.db.audit(&u.username, "oauth_client_update", "ok", Some(&client_id), Some(&client_ip(&headers, None)), None);
+            Json(res).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn admin_oauth_rotate_secret(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxPath(client_id): AxPath<String>,
+) -> Response {
+    let u = match auth_user(&st, &headers, &Method::POST, None, true) { Ok(u) => u, Err(r) => return r };
+    match st.oauth.rotate_secret(&client_id) {
+        Ok(res) => {
+            st.db.audit(&u.username, "oauth_client_rotate", "ok", Some(&client_id), Some(&client_ip(&headers, None)), None);
+            Json(res).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn admin_oauth_delete(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxPath(client_id): AxPath<String>,
+) -> Response {
+    let u = match auth_user(&st, &headers, &Method::DELETE, None, true) { Ok(u) => u, Err(r) => return r };
+    let ok = st.oauth.delete_client(&client_id);
+    if ok {
+        st.db.audit(&u.username, "oauth_client_delete", "ok", Some(&client_id), Some(&client_ip(&headers, None)), None);
+    }
+    Json(json!({ "ok": ok })).into_response()
+}
+
+async fn auth_connected_apps(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let u = match auth_user(&st, &headers, &Method::GET, Some(&q), false) { Ok(u) => u, Err(r) => return r };
+    Json(json!({ "apps": st.oauth.list_user_connected_apps(u.id) })).into_response()
+}
+
+async fn auth_revoke_connected_app(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxPath(client_id): AxPath<String>,
+) -> Response {
+    let u = match auth_user(&st, &headers, &Method::DELETE, None, false) { Ok(u) => u, Err(r) => return r };
+    match st.oauth.revoke_user_app(u.id, &client_id) {
+        Ok(revoked) => {
+            st.db.audit(&u.username, "oauth_app_revoke", "ok", Some(&client_id), Some(&client_ip(&headers, None)), None);
+            Json(json!({ "ok": true, "revoked_tokens": revoked })).into_response()
+        }
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 // ============================================================================
@@ -4619,6 +5476,8 @@ async fn main() {
     let upload_mgr = UploadManager::new(db.clone(), storage.clone(), cfg_arc.clone());
     let backup_mgr = BackupManager::new(db.clone(), storage.clone(), cfg_arc.clone());
     let webdav_handler = WebDavHandler::new(db.clone(), storage.clone());
+    let oauth_mgr = OAuthManager::new(db.clone(), &cfg.paths.secrets)
+        .expect("Failed to initialize Alpha Cloud OAuth/OIDC signing key");
     let (post_tx, mut post_rx) = tokio::sync::mpsc::channel::<PostProcessJob>(128);
     let cctv = CctvManager::new(db.clone(), storage.clone(), &cfg);
     cctv.start_scheduled_backups(&cfg.cctv);
@@ -4788,6 +5647,7 @@ async fn main() {
         upload: upload_mgr,
         backup: backup_mgr,
         webdav: webdav_handler,
+        oauth: oauth_mgr,
         post_tx,
         cctv,
         apps,
@@ -4799,6 +5659,17 @@ async fn main() {
         zip_tokens: TtlCache::new(300, 32),
         http_client: shared_http,
     };
+
+    // Hourly OAuth/OIDC expired code & revoked token cleanup
+    {
+        let oauth_gc = state.oauth.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                oauth_gc.gc_expired();
+            }
+        });
+    }
 
     // Automatic incremental filesystem auto-indexer (15s after boot + every 180s, thermal-guarded, zero-I/O skip for unchanged files)
     {
@@ -4864,6 +5735,19 @@ async fn main() {
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(me))
+        .route("/.well-known/openid-configuration", get(oauth_discovery).options(oauth_cors_preflight))
+        .route("/oauth/jwks", get(oauth_jwks).options(oauth_cors_preflight))
+        .route("/oauth/health", get(oauth_health).options(oauth_cors_preflight))
+        .route("/oauth/authorize", get(oauth_authorize_get).post(oauth_authorize_post))
+        .route("/oauth/token", post(oauth_token).options(oauth_cors_preflight))
+        .route("/oauth/userinfo", get(oauth_userinfo).post(oauth_userinfo).options(oauth_cors_preflight))
+        .route("/oauth/revoke", post(oauth_revoke).options(oauth_cors_preflight))
+        .route("/oauth/introspect", post(oauth_introspect))
+        .route("/api/auth/connected-apps", get(auth_connected_apps))
+        .route("/api/auth/connected-apps/:client_id", delete(auth_revoke_connected_app))
+        .route("/api/admin/oauth/clients", get(admin_oauth_list).post(admin_oauth_create))
+        .route("/api/admin/oauth/clients/:client_id", put(admin_oauth_update).delete(admin_oauth_delete))
+        .route("/api/admin/oauth/clients/:client_id/rotate-secret", post(admin_oauth_rotate_secret))
         .route("/api/sync/stream", get(sync_stream))
         .route("/api/sync/state", get(sync_state))
         .route("/api/sync/changes", get(sync_changes))

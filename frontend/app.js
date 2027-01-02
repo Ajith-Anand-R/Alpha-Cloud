@@ -1565,7 +1565,7 @@ function switchTab(tab, opts = {}) {
   else if (tab === 'storage') loadStorage();
   else if (tab === 'apps') loadApps();
   else if (tab === 'devices') { loadDevices(); renderSyncFeed(); }
-  else if (tab === 'security') loadSecurity();
+  else if (tab === 'security') { loadSecurity(); if (window.V6UI && window.V6UI.loadOAuthClientsCard) window.V6UI.loadOAuthClientsCard(); }
   else if (tab === 'settings') {
     applyPrefs(prefs, false);
     const me = devicesList.find((d) => d.device_id === deviceId);
